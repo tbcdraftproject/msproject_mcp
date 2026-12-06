@@ -16,12 +16,14 @@ msproject_mcp/
 │   ├── excel_engine.py      # Motor en memoria con formualizer (cálculo y captura de errores)
 │   ├── analytics.py         # Modelos Curva S mensual, carga de recursos y exportadores xlsx/csv/md
 │   ├── project_adapter.py   # ProjectAdapterProtocol, DesktopCOMAdapter (pywin32) y ProjectOnlineCSOMAdapter
+│   ├── inspector.py         # Inspector web MCP nativo en Python (Starlette + stdio, sin Node/uv)
 │   └── gemini_client.py     # Cliente google-genai (gemini-2.0-flash), cuotas 15 RPM/1M TPM y Context Caching
 └── tests/
     ├── conftest.py
     ├── test_excel_engine.py
     ├── test_project_adapter.py
     ├── test_reports_and_resources.py
+    ├── test_inspector.py
     ├── test_server.py
     └── test_gemini_client.py
 ```
@@ -125,19 +127,31 @@ uv run pytest -v
 .\.venv\Scripts\pytest.exe -v
 ```
 
-### Guía de prueba interactiva con MCP Inspector (`mcp dev`)
+### Guía de prueba interactiva con Inspector MCP
 
-1. Asegúrate de tener Node.js disponible (requerido por la UI web de `@modelcontextprotocol/inspector` que invoca `mcp dev`).
-2. Lanza el inspector apuntando al servidor:
+#### Opción A (Recomendada en Windows): Inspector Web nativo en Python
 
-   ```bash
-   uv run mcp dev src/msproject_mcp/server.py
-   # o en Windows con venv:
-   .\.venv\Scripts\mcp.exe dev src/msproject_mcp/server.py
-   ```
+No requiere `uv` ni Node.js 22+; funciona directamente desde el entorno virtual de Python:
 
-3. Abre la URL local que imprime MCP Inspector en tu navegador, pulsa **Connect** (transporte `STDIO`).
-4. En la pestaña **Tools**:
+```powershell
+.\.venv\Scripts\msproject-inspector.exe
+```
+
+*(O en Linux/macOS / `uv`: `uv run msproject-inspector`)*. Se abrirá automáticamente `http://127.0.0.1:8765` en tu navegador con las 6 herramientas, sus ejemplos JSON precargados y los 3 recursos de solo lectura.
+
+#### Opción B: MCP Inspector oficial de npm
+
+- Si usas `uv` y Node.js >= 22:
+  ```bash
+  uv run mcp dev src/msproject_mcp/server.py
+  ```
+- Si usas **Node 20** sin `uv` en Windows PowerShell (fijando la versión `@0.15.0` compatible con Node 20):
+  ```powershell
+  npx.cmd -y @modelcontextprotocol/inspector@0.15.0 .\.venv\Scripts\python.exe -m msproject_mcp.server
+  ```
+
+#### Casos de prueba recomendados en el Inspector
+En la pestaña **Tools**:
    - Prueba `calcular_parametros_tarea_excel`:
      ```json
      {
