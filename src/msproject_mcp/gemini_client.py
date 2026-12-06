@@ -22,6 +22,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from google import genai
@@ -32,6 +33,15 @@ from mcp.client.stdio import stdio_client
 from pydantic import BaseModel, Field
 
 from msproject_mcp import configure_stderr_logging
+
+try:
+    from dotenv import load_dotenv as _load_dotenv
+except ImportError:
+    _load_dotenv = None
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if _load_dotenv is not None:
+    _load_dotenv(_REPO_ROOT / ".env", override=False)
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.gemini_client")
 
@@ -340,6 +350,8 @@ class OrchestrationResult:
     tool_calls_executed: list[dict[str, Any]] = field(default_factory=list)
     cached_content_name: str | None = None
     turns: int = 0
+    updated_history: list[Any] = field(default_factory=list)
+    pending_confirmations: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _parse_mcp_call_tool_result(result: Any) -> dict[str, Any]:
@@ -429,6 +441,7 @@ class MSProjectGeminiOrchestrator:
         max_turns: int = 8,
         confirmation_handler: ConfirmationHandler | None = None,
         static_cache_context: list[Any] | None = None,
+        history: Sequence[Any] | None = None,
     ) -> OrchestrationResult:
         """Abre una sesión MCP ``stdio`` contra ``msproject_mcp.server`` y ejecuta la consulta."""
         env = dict(os.environ)
@@ -449,6 +462,7 @@ class MSProjectGeminiOrchestrator:
                     max_turns=max_turns,
                     confirmation_handler=confirmation_handler,
                     static_cache_context=static_cache_context,
+                    history=history,
                 )
 
     async def run_with_session(
@@ -458,6 +472,7 @@ class MSProjectGeminiOrchestrator:
         max_turns: int = 8,
         confirmation_handler: ConfirmationHandler | None = None,
         static_cache_context: list[Any] | None = None,
+        history: Sequence[Any] | None = None,
     ) -> OrchestrationResult:
         """Ejecuta el bucle de razonamiento y tool-calling sobre una ``ClientSession`` activa."""
         tools_result = await session.list_tools()
@@ -476,13 +491,15 @@ class MSProjectGeminiOrchestrator:
             tools=gemini_tools,
         )
 
-        contents: list[Any] = [
+        contents: list[Any] = list(history) if history else []
+        contents.append(
             types.Content(
                 role="user",
                 parts=[types.Part.from_text(text=prompt)],
             )
-        ]
+        )
         executed_calls: list[dict[str, Any]] = []
+        pending_confirmations: list[dict[str, Any]] = []
         turns = 0
 
         for _ in range(max_turns):
@@ -516,6 +533,8 @@ class MSProjectGeminiOrchestrator:
                     tool_calls_executed=executed_calls,
                     cached_content_name=cached_name,
                     turns=turns,
+                    updated_history=contents,
+                    pending_confirmations=pending_confirmations,
                 )
 
             response_parts: list[types.Part] = []
@@ -532,39 +551,52 @@ class MSProjectGeminiOrchestrator:
                     }
                 )
 
-                # Si se dispara la compuerta Human-in-the-Loop y hay manejador interactivo
+                # Si se dispara la compuerta Human-in-the-Loop
                 if (
                     tool_name == "crear_tarea_ms_project"
                     and parsed_result.get("status") == "pending_confirmation"
-                    and confirmation_handler is not None
                 ):
-                    decision = confirmation_handler(
-                        parsed_result.get("proposed_action", tool_args)
-                    )
-                    approved = (
-                        await decision
-                        if asyncio.iscoroutine(decision)
-                        else bool(decision)
-                    )
-                    if approved:
-                        confirmed_args = {**tool_args, "confirmado": True}
-                        confirmed_raw = await session.call_tool(
-                            tool_name, arguments=confirmed_args
+                    if confirmation_handler is not None:
+                        decision = confirmation_handler(
+                            parsed_result.get("proposed_action", tool_args)
                         )
-                        parsed_result = _parse_mcp_call_tool_result(confirmed_raw)
-                        executed_calls.append(
+                        approved = (
+                            await decision
+                            if asyncio.iscoroutine(decision)
+                            else bool(decision)
+                        )
+                        if approved:
+                            confirmed_args = {**tool_args, "confirmado": True}
+                            confirmed_raw = await session.call_tool(
+                                tool_name, arguments=confirmed_args
+                            )
+                            parsed_result = _parse_mcp_call_tool_result(confirmed_raw)
+                            executed_calls.append(
+                                {
+                                    "name": tool_name,
+                                    "args": confirmed_args,
+                                    "result": parsed_result,
+                                }
+                            )
+                        else:
+                            parsed_result = {
+                                "status": "cancelled_by_user",
+                                "message": "El usuario canceló la creación de la tarea en MS Project.",
+                                "proposed_action": parsed_result.get("proposed_action"),
+                            }
+                    else:
+                        pending_confirmations.append(
                             {
-                                "name": tool_name,
-                                "args": confirmed_args,
-                                "result": parsed_result,
+                                "tool": tool_name,
+                                "proposed_action": parsed_result.get(
+                                    "proposed_action", tool_args
+                                ),
+                                "confirmed_arguments": {
+                                    **tool_args,
+                                    "confirmado": True,
+                                },
                             }
                         )
-                    else:
-                        parsed_result = {
-                            "status": "cancelled_by_user",
-                            "message": "El usuario canceló la creación de la tarea en MS Project.",
-                            "proposed_action": parsed_result.get("proposed_action"),
-                        }
 
                 response_parts.append(
                     types.Part.from_function_response(
@@ -582,6 +614,8 @@ class MSProjectGeminiOrchestrator:
             tool_calls_executed=executed_calls,
             cached_content_name=cached_name,
             turns=turns,
+            updated_history=contents,
+            pending_confirmations=pending_confirmations,
         )
 
 
@@ -592,7 +626,9 @@ def cli_main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "prompt",
-        help="Instrucción en lenguaje natural para calcular o consultar en MS Project / Excel.",
+        nargs="?",
+        default=None,
+        help="Instrucción en lenguaje natural (opcional si se usa --chat).",
     )
     parser.add_argument(
         "--model",
@@ -603,6 +639,11 @@ def cli_main(argv: list[str] | None = None) -> int:
         "--auto-confirm",
         action="store_true",
         help="Solicita confirmación interactiva por terminal ante acciones Human-in-the-Loop.",
+    )
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Inicia una sesión conversacional continua en la terminal.",
     )
     args = parser.parse_args(argv)
 
@@ -616,6 +657,36 @@ def cli_main(argv: list[str] | None = None) -> int:
         return answer in ("s", "si", "sí", "y", "yes")
 
     orchestrator = MSProjectGeminiOrchestrator(model=args.model)
+
+    if args.chat or args.prompt is None:
+        history: list[Any] = []
+        sys.stdout.write(
+            "Chat MSProject_Gemini_Bridge listo (escribe 'salir' para terminar).\n"
+        )
+        sys.stdout.flush()
+        while True:
+            try:
+                sys.stdout.write("\nTú > ")
+                sys.stdout.flush()
+                user_msg = input().strip()
+            except EOFError:
+                break
+            if not user_msg:
+                continue
+            if user_msg.lower() in ("salir", "exit", "quit"):
+                break
+            result = asyncio.run(
+                orchestrator.run_prompt(
+                    prompt=user_msg,
+                    history=history,
+                    confirmation_handler=_terminal_confirm,
+                )
+            )
+            history = result.updated_history
+            sys.stdout.write(f"\nAsistente > {result.response_text}\n")
+            sys.stdout.flush()
+        return 0
+
     result = asyncio.run(
         orchestrator.run_prompt(
             prompt=args.prompt,

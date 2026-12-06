@@ -1,9 +1,12 @@
-"""Inspector web MCP nativo en Python (sin Node.js ni ``uv``).
+"""Ventana propia de Chat en Lenguaje Natural + Inspector Web MCP en Python.
 
-Levanta una interfaz web local con Starlette + Uvicorn que se conecta al
-servidor ``msproject_mcp.server`` por transporte ``stdio`` real mediante
-``ClientSession``, permitiendo descubrir y probar las herramientas y recursos
-MCP desde el navegador con ejemplos precargados.
+Levanta una aplicación web local con Starlette + Uvicorn (y en Windows intenta
+abrirla en modo ventana de escritorio independiente ``--app=...`` con Edge/Chrome),
+ofreciendo:
+1. Un **Chat en Lenguaje Natural** con Google Gemini conectado por ``stdio`` a las
+   herramientas MCP de Microsoft Project y Excel (``formualizer``), con soporte
+   de confirmaciones interactivas Human-in-the-Loop y configuración de ``GEMINI_API_KEY``.
+2. Un **Inspector Técnico MCP** para invocar manualmente Tools y Resources.
 """
 
 from __future__ import annotations
@@ -11,15 +14,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
 import webbrowser
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import uvicorn
+from google.genai import types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from starlette.applications import Starlette
@@ -28,8 +35,29 @@ from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
 from msproject_mcp import configure_stderr_logging
+from msproject_mcp.gemini_client import (
+    DEFAULT_GEMINI_MODEL,
+    GeminiQuotaController,
+    MSProjectGeminiOrchestrator,
+)
+
+try:
+    from dotenv import load_dotenv as _load_dotenv
+except ImportError:
+    _load_dotenv = None
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_DOTENV_PATH = _REPO_ROOT / ".env"
+
+if _load_dotenv is not None:
+    _load_dotenv(_DEFAULT_DOTENV_PATH, override=False)
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.inspector")
+
+SUPPORTED_GEMINI_MODELS: list[str] = [
+    "gemini-2.0-flash",
+    "gemini-2.5-flash",
+]
 
 DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
     "calcular_parametros_tarea_excel": {
@@ -124,12 +152,84 @@ def _parse_resource_output(result: Any) -> Any:
     return parsed_items
 
 
-_INSPECTOR_HTML = """<!DOCTYPE html>
+def _mask_api_key(api_key: str | None) -> str | None:
+    if not api_key:
+        return None
+    clean = api_key.strip()
+    if len(clean) <= 4:
+        return "****"
+    return f"****{clean[-4:]}"
+
+
+def _write_dotenv_key(dotenv_path: Path, key_name: str, value: str) -> None:
+    dotenv_path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if dotenv_path.exists():
+        lines = dotenv_path.read_text(encoding="utf-8").splitlines()
+
+    new_line = f"{key_name}={value}"
+    updated = False
+    out_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(f"{key_name}="):
+            out_lines.append(new_line)
+            updated = True
+        else:
+            out_lines.append(line)
+    if not updated:
+        out_lines.append(new_line)
+
+    dotenv_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+
+def _find_windows_app_browser() -> str | None:
+    candidates: list[str] = []
+    for name in ("msedge.exe", "msedge", "chrome.exe", "chrome"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+
+    program_files = [
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        os.environ.get("LocalAppData", ""),
+    ]
+    for base in program_files:
+        if not base:
+            continue
+        candidates.append(str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
+        candidates.append(str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+
+    for path in candidates:
+        if path and Path(path).is_file():
+            return path
+    return None
+
+
+def _open_app_window(url: str) -> None:
+    """Abre la interfaz como ventana propia de escritorio (Edge/Chrome --app) en Windows."""
+    if sys.platform == "win32":
+        browser_exe = _find_windows_app_browser()
+        if browser_exe:
+            try:
+                subprocess.Popen(
+                    [browser_exe, f"--app={url}", "--window-size=1200,840"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return
+            except Exception as exc:
+                logger.warning("No se pudo abrir ventana --app con %s: %s", browser_exe, exc)
+    webbrowser.open(url)
+
+
+_INSPECTOR_HTML = r"""<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>MSProject_Gemini_Bridge — Inspector MCP</title>
+  <title>Asistente MS Project + Excel (MSProject_Gemini_Bridge)</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -139,6 +239,7 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
       --text: #e2e8f0;
       --muted: #94a3b8;
       --accent: #38bdf8;
+      --accent-dark: #0284c7;
       --ok: #22c55e;
       --err: #ef4444;
       --warn: #f59e0b;
@@ -149,37 +250,289 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
       font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
-      min-height: 100vh;
+      height: 100vh;
       display: flex;
       flex-direction: column;
+      overflow: hidden;
     }
     header {
-      padding: 14px 20px;
+      padding: 10px 18px;
       border-bottom: 1px solid var(--border);
       background: var(--panel-alt);
       display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 12px;
+      flex-wrap: wrap;
     }
-    header h1 {
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand h1 {
       margin: 0;
-      font-size: 1.05rem;
+      font-size: 1rem;
       font-weight: 600;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      background: var(--bg);
+      padding: 4px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .tab-btn {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      padding: 7px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+    .tab-btn.active {
+      background: var(--accent-dark);
+      color: #fff;
+    }
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
     }
     .badge {
       padding: 4px 10px;
       border-radius: 999px;
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       background: #1d4ed8;
       color: #fff;
     }
-    .layout {
-      display: grid;
+    .badge.warn { background: #b45309; }
+    .badge.ok { background: #15803d; }
+
+    button.primary {
+      background: var(--accent-dark);
+      color: #fff;
+      border: none;
+      padding: 9px 16px;
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 0.88rem;
+    }
+    button.primary:hover:not(:disabled) { background: #0369a1; }
+    button.primary:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.secondary {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.84rem;
+    }
+    button.secondary:hover { border-color: var(--accent); }
+    button.danger {
+      background: #991b1b;
+      color: #fff;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.approve {
+      background: #16a34a;
+      color: #fff;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    select, input[type="password"], input[type="text"] {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 0.85rem;
+    }
+
+    /* Vista Chat */
+    #chatView {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+    }
+    .config-banner {
+      background: #172554;
+      border-bottom: 1px solid #1e40af;
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 0.86rem;
+    }
+    .config-banner.hidden { display: none; }
+    .config-form {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .suggestions {
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .chip-btn {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+    .chip-btn:hover { border-color: var(--accent); color: #fff; }
+
+    .chat-messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .msg {
+      max-width: 900px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      line-height: 1.5;
+      font-size: 0.92rem;
+      border: 1px solid var(--border);
+    }
+    .msg.user {
+      align-self: flex-end;
+      background: #1d4ed8;
+      border-color: #2563eb;
+      color: #fff;
+      max-width: 75%;
+    }
+    .msg.assistant {
+      align-self: flex-start;
+      background: var(--panel);
+      width: 100%;
+    }
+    .msg.error {
+      align-self: flex-start;
+      background: #450a0a;
+      border-color: #b91c1c;
+      color: #fecaca;
+      width: 100%;
+    }
+    .msg-meta {
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .msg-body table {
+      border-collapse: collapse;
+      width: 100%;
+      margin: 10px 0;
+      font-size: 0.84rem;
+    }
+    .msg-body th, .msg-body td {
+      border: 1px solid var(--border);
+      padding: 6px 8px;
+      text-align: left;
+    }
+    .msg-body th { background: var(--panel-alt); }
+    .msg-body pre {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      overflow-x: auto;
+      font-size: 0.82rem;
+    }
+    .msg-body code {
+      background: rgba(15, 23, 42, 0.7);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.86em;
+    }
+    .hitl-card {
+      margin-top: 12px;
+      background: #422006;
+      border: 1px solid #d97706;
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .hitl-card h4 {
+      margin: 0 0 8px;
+      color: #fde68a;
+      font-size: 0.92rem;
+    }
+    .hitl-actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 10px;
+      flex-wrap: wrap;
+    }
+    details.tool-trace {
+      margin-top: 10px;
+      border-top: 1px solid var(--border);
+      padding-top: 8px;
+      font-size: 0.8rem;
+    }
+    details.tool-trace summary {
+      cursor: pointer;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .chat-composer {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--panel-alt);
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+    }
+    .chat-composer textarea {
+      flex: 1;
+      min-height: 52px;
+      max-height: 160px;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: inherit;
+      font-size: 0.93rem;
+      resize: vertical;
+    }
+
+    /* Vista Inspector Técnico */
+    #inspectorView {
+      display: none;
       grid-template-columns: 290px 1fr;
       flex: 1;
       min-height: 0;
     }
+    #inspectorView.active { display: grid; }
     aside {
       border-right: 1px solid var(--border);
       background: var(--panel-alt);
@@ -212,7 +565,7 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
       border-color: var(--accent);
       color: #fff;
     }
-    main {
+    .inspector-main {
       padding: 20px;
       display: flex;
       flex-direction: column;
@@ -234,9 +587,9 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
     }
     .title-row h2 { margin: 0; font-size: 1.05rem; }
     .desc { color: var(--muted); font-size: 0.88rem; white-space: pre-wrap; margin: 0 0 12px; }
-    textarea {
+    .inspector-main textarea {
       width: 100%;
-      min-height: 150px;
+      min-height: 145px;
       background: var(--panel-alt);
       color: #f8fafc;
       border: 1px solid var(--border);
@@ -253,25 +606,7 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
       margin-top: 10px;
       flex-wrap: wrap;
     }
-    button.primary {
-      background: #0284c7;
-      color: #fff;
-      border: none;
-      padding: 9px 16px;
-      border-radius: 6px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button.primary:hover { background: #0369a1; }
-    button.secondary {
-      background: transparent;
-      color: var(--text);
-      border: 1px solid var(--border);
-      padding: 8px 12px;
-      border-radius: 6px;
-      cursor: pointer;
-    }
-    pre {
+    .inspector-main pre {
       margin: 0;
       background: var(--panel-alt);
       border: 1px solid var(--border);
@@ -280,7 +615,7 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 0.83rem;
       overflow-x: auto;
-      max-height: 430px;
+      max-height: 410px;
       white-space: pre-wrap;
     }
     .status-line {
@@ -293,31 +628,76 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
     .pill-ok { color: var(--ok); font-weight: 600; }
     .pill-err { color: var(--err); font-weight: 600; }
     .pill-warn { color: var(--warn); font-weight: 600; }
-    details summary { cursor: pointer; color: var(--accent); font-size: 0.85rem; margin-bottom: 6px; }
     @media (max-width: 820px) {
-      .layout { grid-template-columns: 1fr; }
+      #inspectorView.active { grid-template-columns: 1fr; }
       aside { border-right: none; border-bottom: 1px solid var(--border); }
     }
   </style>
 </head>
 <body>
   <header>
-    <div>
-      <h1>MSProject_Gemini_Bridge — Inspector MCP Local</h1>
+    <div class="brand">
+      <h1>MSProject_Gemini_Bridge</h1>
+      <div class="tabs">
+        <button id="tabChatBtn" class="tab-btn active" onclick="switchTab('chat')">💬 Chat en Lenguaje Natural</button>
+        <button id="tabInspectorBtn" class="tab-btn" onclick="switchTab('inspector')">🛠️ Inspector Técnico MCP</button>
+      </div>
     </div>
-    <div style="display:flex;align-items:center;gap:10px;">
-      <span id="serverBadge" class="badge">Conectando...</span>
-      <button class="secondary" onclick="loadSchema()">Recargar esquema</button>
+    <div class="header-right">
+      <select id="modelSelect" title="Modelo Gemini">
+        <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+        <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+      </select>
+      <span id="keyStatusBadge" class="badge warn">Clave Gemini: verificando...</span>
+      <button class="secondary" onclick="toggleConfigBanner()">🔑 Clave API</button>
+      <button class="secondary" onclick="resetChat()">Nueva conversación</button>
+      <span id="serverBadge" class="badge">MCP: conectando...</span>
     </div>
   </header>
-  <div class="layout">
+
+  <section id="chatView">
+    <div id="configBanner" class="config-banner hidden">
+      <div>
+        <strong>Configura tu clave de Google Gemini</strong> (se guardará en <code>.env</code> para futuras sesiones; consíguela gratis en <code>aistudio.google.com/apikey</code>).
+      </div>
+      <div class="config-form">
+        <input id="apiKeyInput" type="password" placeholder="Pega aquí tu clave AIza..." size="34" />
+        <button class="primary" onclick="saveApiKey()">Guardar en .env</button>
+      </div>
+    </div>
+
+    <div class="suggestions">
+      <span style="font-size:0.78rem;color:var(--muted);font-weight:600;">Acciones rápidas:</span>
+      <button class="chip-btn" onclick="useSuggestion('Hazme un resumen ejecutivo del estado del proyecto activo y dime qué tareas están en ruta crítica.')">📊 Estado y ruta crítica</button>
+      <button class="chip-btn" onclick="useSuggestion('Genera el informe de evolución de producción mensual exportándolo a xlsx y dime cuál es el mes pico.')">📈 Producción mensual + Excel</button>
+      <button class="chip-btn" onclick="useSuggestion('Consulta la carga de trabajo de los recursos y dime si hay alguno sobreasignado y en qué periodos.')">👷 Carga y sobreasignaciones</button>
+      <button class="chip-btn" onclick="useSuggestion('Calcula en la hoja PBL la partida C301c1a con rendimiento 15 ud/día y prepara su creación en MS Project.')">🧱 Calcular partida + crear tarea</button>
+    </div>
+
+    <div id="chatMessages" class="chat-messages">
+      <div class="msg assistant">
+        <div class="msg-meta">Asistente MS Project + Excel</div>
+        <div class="msg-body">
+          Hola. Estoy conectado a tu servidor MCP local (<strong>Microsoft Project</strong> + motor de cálculo <strong>Excel formualizer</strong>).<br/>
+          Abre tu archivo <code>.mpp</code> en Microsoft Project y pídeme lo que necesites en lenguaje natural: informes de producción mensual, carga de recursos, cálculos presupuestarios o creación de tareas con confirmación previa.
+        </div>
+      </div>
+    </div>
+
+    <div class="chat-composer">
+      <textarea id="chatInput" placeholder="Escribe tu instrucción en lenguaje natural (Enter para enviar, Shift+Enter para nueva línea)..."></textarea>
+      <button id="sendBtn" class="primary" onclick="sendChatMessage()">Enviar</button>
+    </div>
+  </section>
+
+  <section id="inspectorView">
     <aside>
       <h2>Herramientas (Tools)</h2>
       <div id="toolsList"></div>
       <h2>Recursos (Resources)</h2>
       <div id="resourcesList"></div>
     </aside>
-    <main>
+    <div class="inspector-main">
       <div class="card">
         <div class="title-row">
           <h2 id="itemTitle">Selecciona una herramienta o recurso</h2>
@@ -335,7 +715,7 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
           <button id="presetBtn" class="secondary" onclick="resetPreset()">Restaurar ejemplo</button>
         </div>
         <details style="margin-top:12px;">
-          <summary>Ver inputSchema / metadatos</summary>
+          <summary style="cursor:pointer;color:var(--accent);font-size:0.85rem;">Ver inputSchema / metadatos</summary>
           <pre id="schemaPreview">{}</pre>
         </details>
       </div>
@@ -347,24 +727,313 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
         </div>
         <pre id="respOutput">{}</pre>
       </div>
-    </main>
-  </div>
+    </div>
+  </section>
+
   <script>
     let schemaData = { tools: [], resources: [], presets: {} };
     let selected = null;
+    const sessionId = "desktop-" + Math.random().toString(36).slice(2, 10);
 
+    function switchTab(tab) {
+      const chatView = document.getElementById("chatView");
+      const inspView = document.getElementById("inspectorView");
+      const tabChatBtn = document.getElementById("tabChatBtn");
+      const tabInspBtn = document.getElementById("tabInspectorBtn");
+      if (tab === "chat") {
+        chatView.style.display = "flex";
+        inspView.classList.remove("active");
+        tabChatBtn.classList.add("active");
+        tabInspBtn.classList.remove("active");
+      } else {
+        chatView.style.display = "none";
+        inspView.classList.add("active");
+        tabChatBtn.classList.remove("active");
+        tabInspBtn.classList.add("active");
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderSimpleMarkdown(text) {
+      let safe = escapeHtml(text || "");
+      // Bloques de código ```
+      safe = safe.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        return `<pre><code>${code}</code></pre>`;
+      });
+      // Código inline
+      safe = safe.replace(/`([^`]+)`/g, "<code>$1</code>");
+      // Negritas
+      safe = safe.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+      // Tablas markdown simples
+      const lines = safe.split("\n");
+      const out = [];
+      let inTable = false;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (line.startsWith("|") && line.endsWith("|")) {
+          const cells = line.slice(1, -1).split("|").map(c => c.trim());
+          const isSep = cells.every(c => /^:?-{2,}:?$/.test(c));
+          if (isSep) continue;
+          if (!inTable) {
+            out.push("<table><thead><tr>" + cells.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>");
+            inTable = true;
+          } else {
+            out.push("<tr>" + cells.map(c => `<td>${c}</td>`).join("") + "</tr>");
+          }
+        } else {
+          if (inTable) {
+            out.push("</tbody></table>");
+            inTable = false;
+          }
+          out.push(lines[i]);
+        }
+      }
+      if (inTable) out.push("</tbody></table>");
+      return out.join("<br/>");
+    }
+
+    function toggleConfigBanner(forceShow) {
+      const banner = document.getElementById("configBanner");
+      if (forceShow === true) banner.classList.remove("hidden");
+      else if (forceShow === false) banner.classList.add("hidden");
+      else banner.classList.toggle("hidden");
+    }
+
+    async function loadConfig() {
+      const res = await fetch("/api/config");
+      const data = await res.json();
+      const badge = document.getElementById("keyStatusBadge");
+      const sel = document.getElementById("modelSelect");
+      if (Array.isArray(data.models) && data.models.length > 0) {
+        sel.innerHTML = "";
+        for (const m of data.models) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          if (m === data.default_model) opt.selected = true;
+          sel.appendChild(opt);
+        }
+      }
+      if (data.has_api_key) {
+        badge.className = "badge ok";
+        badge.textContent = `Gemini lista (${data.masked_key || "****"})`;
+        toggleConfigBanner(false);
+      } else {
+        badge.className = "badge warn";
+        badge.textContent = "Falta clave Gemini";
+        toggleConfigBanner(true);
+      }
+    }
+
+    async function saveApiKey() {
+      const input = document.getElementById("apiKeyInput");
+      const key = input.value.trim();
+      if (!key) return;
+      const res = await fetch("/api/config/api-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: key, persist: true }),
+      });
+      const data = await res.json();
+      if (data.status === "ok") {
+        input.value = "";
+        await loadConfig();
+        appendMessage("assistant", "Clave `GEMINI_API_KEY` guardada en `.env`. Ya puedes escribir tus instrucciones abajo.", "Sistema");
+      } else {
+        appendMessage("error", data.message || "Error guardando la clave.", "Error");
+      }
+    }
+
+    function appendMessage(role, text, metaText, extraNode) {
+      const container = document.getElementById("chatMessages");
+      const box = document.createElement("div");
+      box.className = "msg " + role;
+
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      meta.textContent = metaText || (role === "user" ? "Tú" : "Asistente");
+      box.appendChild(meta);
+
+      const body = document.createElement("div");
+      body.className = "msg-body";
+      body.innerHTML = role === "user" ? escapeHtml(text).replace(/\n/g, "<br/>") : renderSimpleMarkdown(text);
+      box.appendChild(body);
+
+      if (extraNode) box.appendChild(extraNode);
+
+      container.appendChild(box);
+      container.scrollTop = container.scrollHeight;
+      return box;
+    }
+
+    function buildToolTraceAndHitl(toolCalls, pendingConfirmations) {
+      const frag = document.createDocumentFragment();
+      if (Array.isArray(pendingConfirmations) && pendingConfirmations.length > 0) {
+        for (const item of pendingConfirmations) {
+          const card = document.createElement("div");
+          card.className = "hitl-card";
+          const title = document.createElement("h4");
+          title.textContent = "Confirmación requerida antes de modificar Microsoft Project";
+          card.appendChild(title);
+
+          const pre = document.createElement("pre");
+          pre.textContent = JSON.stringify(item.proposed_action || item.confirmed_arguments, null, 2);
+          card.appendChild(pre);
+
+          const actions = document.createElement("div");
+          actions.className = "hitl-actions";
+          const approveBtn = document.createElement("button");
+          approveBtn.className = "approve";
+          approveBtn.textContent = "Confirmar y crear en MS Project";
+          const cancelBtn = document.createElement("button");
+          cancelBtn.className = "danger";
+          cancelBtn.textContent = "Cancelar";
+
+          approveBtn.onclick = async () => {
+            approveBtn.disabled = true;
+            cancelBtn.disabled = true;
+            await submitHitlDecision("approve", item, card);
+          };
+          cancelBtn.onclick = async () => {
+            approveBtn.disabled = true;
+            cancelBtn.disabled = true;
+            await submitHitlDecision("cancel", item, card);
+          };
+
+          actions.appendChild(approveBtn);
+          actions.appendChild(cancelBtn);
+          card.appendChild(actions);
+          frag.appendChild(card);
+        }
+      }
+
+      if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+        const det = document.createElement("details");
+        det.className = "tool-trace";
+        const sum = document.createElement("summary");
+        sum.textContent = `Herramientas MCP invocadas (${toolCalls.length})`;
+        det.appendChild(sum);
+        const pre = document.createElement("pre");
+        pre.textContent = JSON.stringify(toolCalls, null, 2);
+        det.appendChild(pre);
+        frag.appendChild(det);
+      }
+      return frag;
+    }
+
+    async function submitHitlDecision(decision, item, cardEl) {
+      const res = await fetch("/api/chat/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          decision: decision,
+          tool: item.tool || "crear_tarea_ms_project",
+          arguments: item.confirmed_arguments || {},
+        }),
+      });
+      const data = await res.json();
+      if (data.status === "ok" && data.decision === "approved") {
+        const out = data.output || {};
+        if (out.status === "ok") {
+          cardEl.innerHTML = `<strong style="color:#4ade80;">Tarea creada en MS Project (ID ${escapeHtml(out.task_id)}): ${escapeHtml(out.name)}</strong>`;
+        } else {
+          cardEl.innerHTML = `<strong style="color:#f87171;">Error al crear tarea: ${escapeHtml(out.message || JSON.stringify(out))}</strong>`;
+        }
+      } else {
+        cardEl.innerHTML = `<span style="color:#fde68a;">Acción cancelada por el usuario (no se modificó Microsoft Project).</span>`;
+      }
+    }
+
+    function useSuggestion(promptText) {
+      const input = document.getElementById("chatInput");
+      input.value = promptText;
+      input.focus();
+    }
+
+    async function sendChatMessage() {
+      const input = document.getElementById("chatInput");
+      const btn = document.getElementById("sendBtn");
+      const message = input.value.trim();
+      if (!message) return;
+
+      input.value = "";
+      appendMessage("user", message, "Tú");
+      btn.disabled = true;
+      const thinkingEl = appendMessage("assistant", "Consultando a Gemini y Microsoft Project...", "Procesando");
+
+      try {
+        const model = document.getElementById("modelSelect").value;
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message, session_id: sessionId, model }),
+        });
+        const data = await res.json();
+        thinkingEl.remove();
+
+        if (data.status !== "ok") {
+          if (data.error_code === "missing_api_key") {
+            toggleConfigBanner(true);
+          }
+          appendMessage("error", data.message || "Error consultando a Gemini.", "Error");
+        } else {
+          const extra = buildToolTraceAndHitl(data.tool_calls, data.pending_confirmations);
+          appendMessage(
+            "assistant",
+            data.reply || "(Sin respuesta textual)",
+            `Gemini (${model}) · ${data.elapsed_ms ?? 0} ms`,
+            extra
+          );
+        }
+      } catch (err) {
+        thinkingEl.remove();
+        appendMessage("error", String(err), "Error de conexión");
+      } finally {
+        btn.disabled = false;
+        input.focus();
+      }
+    }
+
+    async function resetChat() {
+      await fetch("/api/chat/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId }),
+      });
+      const container = document.getElementById("chatMessages");
+      container.innerHTML = "";
+      appendMessage("assistant", "Conversación reiniciada. ¿Qué deseas consultar o modificar en Microsoft Project / Excel?", "Sistema");
+    }
+
+    document.getElementById("chatInput").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        sendChatMessage();
+      }
+    });
+
+    /* Inspector Técnico MCP */
     async function loadSchema() {
       const badge = document.getElementById("serverBadge");
-      badge.textContent = "Conectando...";
+      badge.textContent = "MCP: conectando...";
       const res = await fetch("/api/schema");
       const data = await res.json();
       if (data.status !== "ok") {
-        badge.textContent = "Error";
+        badge.textContent = "MCP: error";
         document.getElementById("respOutput").textContent = JSON.stringify(data, null, 2);
         return;
       }
       schemaData = data;
-      badge.textContent = `${data.server_name} (${data.tools.length} tools · ${data.resources.length} resources)`;
+      badge.textContent = `MCP listo (${data.tools.length} tools · ${data.resources.length} res)`;
       renderSidebar();
       if (!selected && data.tools.length > 0) {
         selectTool(data.tools[0].name);
@@ -473,6 +1142,7 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
       }
     }
 
+    loadConfig();
     loadSchema();
   </script>
 </body>
@@ -480,11 +1150,220 @@ _INSPECTOR_HTML = """<!DOCTYPE html>
 """
 
 
-def create_inspector_app(server_env: dict[str, str] | None = None) -> Starlette:
-    """Crea la aplicación ASGI del Inspector MCP conectada por ``stdio``."""
+def create_inspector_app(
+    server_env: dict[str, str] | None = None,
+    orchestrator_factory: Callable[[str], Any] | None = None,
+    dotenv_path: Path | None = None,
+) -> Starlette:
+    """Crea la aplicación ASGI de Chat en lenguaje natural + Inspector Técnico MCP."""
+    target_env_file = dotenv_path or _DEFAULT_DOTENV_PATH
+    quota_controller = GeminiQuotaController()
+    chat_sessions: dict[str, list[Any]] = {}
+
+    def _current_api_key() -> str:
+        if server_env and server_env.get("GEMINI_API_KEY"):
+            return server_env["GEMINI_API_KEY"].strip()
+        return os.environ.get("GEMINI_API_KEY", "").strip()
 
     async def index(_request: Request) -> HTMLResponse:
         return HTMLResponse(_INSPECTOR_HTML)
+
+    async def api_config(_request: Request) -> JSONResponse:
+        key = _current_api_key()
+        return JSONResponse(
+            {
+                "status": "ok",
+                "has_api_key": bool(key),
+                "masked_key": _mask_api_key(key),
+                "default_model": DEFAULT_GEMINI_MODEL,
+                "models": list(SUPPORTED_GEMINI_MODELS),
+            }
+        )
+
+    async def api_save_api_key(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"status": "error", "message": "Cuerpo JSON inválido."},
+                status_code=400,
+            )
+
+        raw_key = body.get("api_key") if isinstance(body, dict) else None
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            return JSONResponse(
+                {"status": "error", "message": "Debe especificarse una clave GEMINI_API_KEY válida."},
+                status_code=400,
+            )
+
+        clean_key = raw_key.strip()
+        persist = bool(body.get("persist", True))
+        os.environ["GEMINI_API_KEY"] = clean_key
+        if persist:
+            _write_dotenv_key(target_env_file, "GEMINI_API_KEY", clean_key)
+
+        return JSONResponse(
+            {
+                "status": "ok",
+                "has_api_key": True,
+                "masked_key": _mask_api_key(clean_key),
+                "persisted": persist,
+            }
+        )
+
+    async def api_chat(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"status": "error", "message": "Cuerpo JSON inválido."},
+                status_code=400,
+            )
+
+        if not isinstance(body, dict) or not isinstance(body.get("message"), str) or not body["message"].strip():
+            return JSONResponse(
+                {"status": "error", "message": "El campo 'message' no puede estar vacío."},
+                status_code=400,
+            )
+
+        message = body["message"].strip()
+        session_id = str(body.get("session_id") or "default").strip() or "default"
+        model = str(body.get("model") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+        api_key = _current_api_key()
+        if orchestrator_factory is None and not api_key:
+            return JSONResponse(
+                {
+                    "status": "error",
+                    "error_code": "missing_api_key",
+                    "message": "Falta configurar GEMINI_API_KEY. Pégala en el panel superior y guárdala en .env.",
+                },
+                status_code=400,
+            )
+
+        t0 = time.perf_counter()
+        try:
+            orchestrator = (
+                orchestrator_factory(model)
+                if orchestrator_factory is not None
+                else MSProjectGeminiOrchestrator(
+                    api_key=api_key,
+                    model=model,
+                    quota_controller=quota_controller,
+                    server_env=server_env,
+                )
+            )
+            history = chat_sessions.get(session_id, [])
+            result = await orchestrator.run_prompt(prompt=message, history=history)
+            chat_sessions[session_id] = list(result.updated_history)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "session_id": session_id,
+                    "reply": result.response_text,
+                    "tool_calls": result.tool_calls_executed,
+                    "pending_confirmations": result.pending_confirmations,
+                    "turns": result.turns,
+                    "elapsed_ms": elapsed_ms,
+                }
+            )
+        except Exception as exc:
+            logger.exception("Error ejecutando turno de chat con Gemini")
+            return JSONResponse(
+                {"status": "error", "message": str(exc)},
+                status_code=500,
+            )
+
+    async def api_chat_confirm(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"status": "error", "message": "Cuerpo JSON inválido."},
+                status_code=400,
+            )
+
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"status": "error", "message": "Se esperaba un objeto JSON."},
+                status_code=400,
+            )
+
+        session_id = str(body.get("session_id") or "default").strip() or "default"
+        decision = str(body.get("decision") or "").strip().lower()
+        tool_name = str(body.get("tool") or "crear_tarea_ms_project").strip()
+        arguments = dict(body.get("arguments") or {})
+
+        if decision not in ("approve", "cancel"):
+            return JSONResponse(
+                {"status": "error", "message": "El campo 'decision' debe ser 'approve' o 'cancel'."},
+                status_code=400,
+            )
+
+        if decision == "cancel":
+            chat_sessions.setdefault(session_id, []).append(
+                types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text=f"El usuario canceló la ejecución pendiente de {tool_name}."
+                        )
+                    ],
+                )
+            )
+            return JSONResponse({"status": "ok", "decision": "cancelled"})
+
+        arguments["confirmado"] = True
+        try:
+            async with _mcp_session(server_env) as (session, _init_res):
+                result = await session.call_tool(tool_name, arguments=arguments)
+            parsed = _parse_tool_output(result)
+            chat_sessions.setdefault(session_id, []).extend(
+                [
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_text(
+                                text=f"El usuario confirmó ejecutar {tool_name} con {json.dumps(arguments, ensure_ascii=False)}."
+                            )
+                        ],
+                    ),
+                    types.Content(
+                        role="model",
+                        parts=[
+                            types.Part.from_text(
+                                text=f"Resultado confirmado de {tool_name}: {json.dumps(parsed, ensure_ascii=False)}"
+                            )
+                        ],
+                    ),
+                ]
+            )
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "decision": "approved",
+                    "is_error": bool(getattr(result, "isError", False)),
+                    "output": parsed,
+                }
+            )
+        except Exception as exc:
+            logger.exception("Error confirmando acción HITL en %s", tool_name)
+            return JSONResponse(
+                {"status": "error", "message": str(exc)},
+                status_code=500,
+            )
+
+    async def api_chat_reset(request: Request) -> JSONResponse:
+        session_id = "default"
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and body.get("session_id"):
+                session_id = str(body["session_id"]).strip() or "default"
+        except Exception:
+            pass
+        chat_sessions.pop(session_id, None)
+        return JSONResponse({"status": "ok", "session_id": session_id})
 
     async def api_schema(_request: Request) -> JSONResponse:
         try:
@@ -610,6 +1489,11 @@ def create_inspector_app(server_env: dict[str, str] | None = None) -> Starlette:
 
     routes = [
         Route("/", endpoint=index, methods=["GET"]),
+        Route("/api/config", endpoint=api_config, methods=["GET"]),
+        Route("/api/config/api-key", endpoint=api_save_api_key, methods=["POST"]),
+        Route("/api/chat", endpoint=api_chat, methods=["POST"]),
+        Route("/api/chat/confirm", endpoint=api_chat_confirm, methods=["POST"]),
+        Route("/api/chat/reset", endpoint=api_chat_reset, methods=["POST"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),
         Route("/api/call-tool", endpoint=api_call_tool, methods=["POST"]),
         Route("/api/read-resource", endpoint=api_read_resource, methods=["POST"]),
@@ -618,9 +1502,9 @@ def create_inspector_app(server_env: dict[str, str] | None = None) -> Starlette:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Inicia el Inspector Web MCP nativo en Python."""
+    """Inicia la ventana propia de Chat + Inspector MCP nativo en Python."""
     parser = argparse.ArgumentParser(
-        description="Inspector Web MCP nativo para MSProject_Gemini_Bridge (sin Node.js ni uv)."
+        description="Ventana de Chat en lenguaje natural e Inspector MCP para MSProject_Gemini_Bridge."
     )
     parser.add_argument(
         "--host",
@@ -636,15 +1520,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--no-browser",
         action="store_true",
-        help="No abre automáticamente el navegador web al arrancar.",
+        help="No abre automáticamente la ventana al arrancar.",
     )
     args = parser.parse_args(argv)
 
     url = f"http://{args.host}:{args.port}"
-    logger.info("Iniciando Inspector MCP nativo en %s", url)
+    logger.info("Iniciando Asistente MSProject_Gemini_Bridge en %s", url)
 
     if not args.no_browser:
-        timer = threading.Timer(0.8, lambda: webbrowser.open(url))
+        timer = threading.Timer(0.8, lambda: _open_app_window(url))
         timer.daemon = True
         timer.start()
 

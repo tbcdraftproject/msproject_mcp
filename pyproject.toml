@@ -26,6 +26,7 @@ dependencies = [
 [project.scripts]
 msproject-mcp = "msproject_mcp.server:main"
 msproject-inspector = "msproject_mcp.inspector:main"
+msproject-chat = "msproject_mcp.inspector:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/msproject_mcp"]

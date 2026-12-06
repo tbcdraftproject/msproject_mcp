@@ -106,16 +106,32 @@ uv run python -m msproject_mcp.server --transport streamable-http --host 127.0.0
 
 > **Nota de transporte**: todos los logs del servidor se escriben exclusivamente hacia `sys.stderr` (en UTF-8) para mantener limpio el canal JSON-RPC en `sys.stdout`.
 
-### 2. Ejecutar el Cliente Orquestador Gemini (`gemini-2.0-flash`)
+### 2. Ventana Propia de Chat en Lenguaje Natural (Recomendada)
+
+Abre una ventana de escritorio propia en Windows haciendo **doble clic** en `Iniciar_Chat_MSProject.bat`, o desde PowerShell:
+
+```powershell
+.\.venv\Scripts\msproject-chat.exe
+```
+
+*(O en Linux/macOS / `uv`: `uv run msproject-chat`)*. Incluye:
+- Pestaña **💬 Chat en Lenguaje Natural** con Google Gemini (`gemini-2.0-flash` / `gemini-2.5-flash`), configuración en 1 clic de `GEMINI_API_KEY` guardada en `.env`, acciones rápidas, historial continuo y confirmación interactiva Human-in-the-Loop antes de modificar Microsoft Project.
+- Pestaña **🛠️ Inspector Técnico MCP** con las 6 herramientas y 3 recursos.
+
+### 3. Modo CLI en Consola (`gemini_client`)
 
 ```bash
 export GEMINI_API_KEY="tu_clave_de_gemini"
+# Consulta única:
 uv run python -m msproject_mcp.gemini_client \
   "Genera el informe de evolución de producción mensual y revisa si hay recursos sobreasignados en el plan." \
   --auto-confirm
+
+# O conversación continua en terminal:
+uv run python -m msproject_mcp.gemini_client --chat
 ```
 
-## Pruebas Unitarias y Depuración con MCP Inspector
+## Pruebas Unitarias y Depuración con Inspector MCP
 
 ### Suite automatizada (`pytest`)
 
@@ -129,15 +145,17 @@ uv run pytest -v
 
 ### Guía de prueba interactiva con Inspector MCP
 
-#### Opción A (Recomendada en Windows): Inspector Web nativo en Python
+#### Opción A (Recomendada en Windows): Ventana Nativa Chat + Inspector en Python
 
-No requiere `uv` ni Node.js 22+; funciona directamente desde el entorno virtual de Python:
+No requiere `uv` ni Node.js 22+; funciona directamente desde el entorno virtual de Python o haciendo doble clic en `Iniciar_Chat_MSProject.bat`:
 
 ```powershell
+.\.venv\Scripts\msproject-chat.exe
+# o bien:
 .\.venv\Scripts\msproject-inspector.exe
 ```
 
-*(O en Linux/macOS / `uv`: `uv run msproject-inspector`)*. Se abrirá automáticamente `http://127.0.0.1:8765` en tu navegador con las 6 herramientas, sus ejemplos JSON precargados y los 3 recursos de solo lectura.
+*(O en Linux/macOS / `uv`: `uv run msproject-chat`)*. Se abrirá automáticamente `http://127.0.0.1:8765` en ventana independiente con el **Chat en Lenguaje Natural** y el **Inspector Técnico MCP**.
 
 #### Opción B: MCP Inspector oficial de npm
 
