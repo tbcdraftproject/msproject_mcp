@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+from google.genai import errors as genai_errors
 from google.genai import types
 
 from msproject_mcp.gemini_client import MSProjectGeminiOrchestrator
@@ -292,3 +293,90 @@ async def test_chat_config_multi_turn_and_hitl_confirm(
         reset_res = await client.post("/api/chat/reset", json={"session_id": "s1"})
         assert reset_res.status_code == 200
         assert reset_res.json()["status"] == "ok"
+
+
+class _InspectorSimulatedGroup(Exception):
+    def __init__(self, message: str, exceptions: tuple[BaseException, ...]) -> None:
+        super().__init__(message)
+        self.exceptions = exceptions
+
+
+@pytest.mark.asyncio
+async def test_inspector_chat_unwraps_taskgroup_errors_and_reports_model_fallback(
+    xlsm_path: Path,
+) -> None:
+    server_env = {
+        "MSPROJECT_EXCEL_PATH": str(xlsm_path),
+        "MSPROJECT_DISABLE_COM": "1",
+    }
+
+    class FailingOrchestrator:
+        model = "gemini-3.8-flash"
+
+        async def run_prompt(self, **_kwargs: Any) -> Any:
+            raise _InspectorSimulatedGroup(
+                "unhandled errors in a TaskGroup (1 sub-exception)",
+                (genai_errors.APIError(403, {"error": {"message": "API_KEY_INVALID"}}),),
+            )
+
+    app_err = create_inspector_app(
+        server_env=server_env,
+        orchestrator_factory=lambda _model: FailingOrchestrator(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_err), base_url="http://test"
+    ) as client_err:
+        err_res = await client_err.post("/api/chat", json={"message": "Hola"})
+        assert err_res.status_code == 500
+        err_payload = err_res.json()
+        assert err_payload["status"] == "error"
+        assert "TaskGroup" not in err_payload["message"]
+        assert "GEMINI_API_KEY" in err_payload["message"]
+        assert "API_KEY_INVALID" in err_payload["message"]
+
+    def fallback_generate_content(model: str, contents: Any, config: Any) -> Any:
+        if model == "gemini-2.0-flash":
+            raise genai_errors.APIError(
+                404,
+                {"error": {"message": "This model models/gemini-2.0-flash is no longer available"}},
+            )
+        text = "Ok usando gemini-3.8-flash."
+        return SimpleNamespace(
+            function_calls=[],
+            text=text,
+            candidates=[
+                SimpleNamespace(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part.from_text(text=text)],
+                    )
+                )
+            ],
+            usage_metadata=SimpleNamespace(total_token_count=100),
+        )
+
+    fake_client_fb = SimpleNamespace(
+        models=SimpleNamespace(generate_content=fallback_generate_content),
+        caches=SimpleNamespace(create=lambda model, config: None),
+    )
+    app_fb = create_inspector_app(
+        server_env=server_env,
+        orchestrator_factory=lambda m: MSProjectGeminiOrchestrator(
+            model=m,
+            genai_client=fake_client_fb,
+            server_env=server_env,
+            in_process=True,
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_fb), base_url="http://test"
+    ) as client_fb:
+        ok_res = await client_fb.post(
+            "/api/chat",
+            json={"model": "gemini-2.0-flash", "message": "Resume el estado"},
+        )
+        assert ok_res.status_code == 200
+        ok_payload = ok_res.json()
+        assert ok_payload["status"] == "ok"
+        assert ok_payload["model_used"] == "gemini-3.8-flash"
+        assert "gemini-3.8-flash" in ok_payload["reply"]

@@ -1,6 +1,6 @@
 # MSProject MCP Bridge (`msproject_mcp`)
 
-Servidor **Model Context Protocol (MCP)** para **Microsoft Project** conectado a **Google Gemini** (`gemini-2.0-flash`) y apoyado en un motor de cálculo presupuestario auxiliar en Excel (**`formualizer`** en Rust).
+Servidor **Model Context Protocol (MCP)** para **Microsoft Project** conectado a **Google Gemini** (`gemini-3.8-flash`) y apoyado en un motor de cálculo presupuestario auxiliar en Excel (**`formualizer`** en Rust).
 
 ## Arquitectura del Proyecto
 
@@ -16,8 +16,8 @@ msproject_mcp/
 │   ├── excel_engine.py      # Motor en memoria con formualizer (cálculo y captura de errores)
 │   ├── analytics.py         # Modelos Curva S mensual, carga de recursos y exportadores xlsx/csv/md
 │   ├── project_adapter.py   # ProjectAdapterProtocol, DesktopCOMAdapter (pywin32) y ProjectOnlineCSOMAdapter
-│   ├── inspector.py         # Inspector web MCP nativo en Python (Starlette + stdio, sin Node/uv)
-│   └── gemini_client.py     # Cliente google-genai (gemini-2.0-flash), cuotas 15 RPM/1M TPM y Context Caching
+│   ├── inspector.py         # Chat + Inspector web MCP nativo en Python (Starlette + sesión en memoria, sin Node/uv)
+│   └── gemini_client.py     # Cliente google-genai (gemini-3.8-flash), cuotas 15 RPM/1M TPM, fallback y Context Caching
 └── tests/
     ├── conftest.py
     ├── test_excel_engine.py
@@ -80,7 +80,7 @@ python -m venv .venv
 
 | Variable | Obligatoria | Valor por defecto | Uso |
 | :--- | :---: | :--- | :--- |
-| `GEMINI_API_KEY` | Sí (para `gemini_client.py`) | — | Clave de API de Google Gemini (`gemini-2.0-flash`). |
+| `GEMINI_API_KEY` | Sí (para `gemini_client.py`) | — | Clave de API de Google Gemini (`gemini-3.8-flash`). |
 | `MSPROJECT_EXCEL_PATH` | No | `data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm` | Ruta alternativa a otro libro `.xlsx` / `.xlsm`. |
 | `MSPROJECT_MCP_TRANSPORT` | No | `stdio` | Transporte MCP (`stdio`, `streamable-http` o `sse`). |
 | `MSPROJECT_MCP_HOST` | No | `127.0.0.1` | Host cuando se usa `streamable-http`. |
@@ -115,7 +115,7 @@ Abre una ventana de escritorio propia en Windows haciendo **doble clic** en `Ini
 ```
 
 *(O en Linux/macOS / `uv`: `uv run msproject-chat`)*. Incluye:
-- Pestaña **💬 Chat en Lenguaje Natural** con Google Gemini (`gemini-2.0-flash` / `gemini-2.5-flash`), configuración en 1 clic de `GEMINI_API_KEY` guardada en `.env`, acciones rápidas, historial continuo y confirmación interactiva Human-in-the-Loop antes de modificar Microsoft Project.
+- Pestaña **💬 Chat en Lenguaje Natural** con Google Gemini (`gemini-3.8-flash` / `gemini-3.5-flash-lite`), configuración en 1 clic de `GEMINI_API_KEY` guardada en `.env`, acciones rápidas, historial continuo y confirmación interactiva Human-in-the-Loop antes de modificar Microsoft Project.
 - Pestaña **🛠️ Inspector Técnico MCP** con las 6 herramientas y 3 recursos.
 
 ### 3. Modo CLI en Consola (`gemini_client`)

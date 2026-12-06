@@ -42,20 +42,25 @@ mcp = FastMCP(
 )
 
 _excel_engine: ExcelCalculationEngine | None = None
+_excel_engine_injected: bool = False
 _project_adapter: ProjectAdapterProtocol | None = None
 
 
 def set_excel_engine(engine: ExcelCalculationEngine | None) -> None:
     """Inyecta o reinicia la instancia de ``ExcelCalculationEngine`` usada por el servidor."""
-    global _excel_engine
+    global _excel_engine, _excel_engine_injected
     _excel_engine = engine
+    _excel_engine_injected = engine is not None
 
 
 def get_excel_engine() -> ExcelCalculationEngine:
     """Obtiene la instancia activa de ``ExcelCalculationEngine`` (carga diferida)."""
     global _excel_engine
-    if _excel_engine is None:
-        _excel_engine = ExcelCalculationEngine()
+    if _excel_engine_injected and _excel_engine is not None:
+        return _excel_engine
+    expected_path = ExcelCalculationEngine._resolve_workbook_path(None)
+    if _excel_engine is None or _excel_engine.workbook_path != expected_path:
+        _excel_engine = ExcelCalculationEngine(expected_path)
     return _excel_engine
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,7 +18,10 @@ from msproject_mcp.gemini_client import (
     GeminiQuotaController,
     MSProjectGeminiOrchestrator,
     QuotaConfig,
+    extract_primary_exception,
+    format_exception_message,
     mcp_tools_to_gemini_tools,
+    unwrap_exceptions,
 )
 from msproject_mcp.server import mcp
 
@@ -283,3 +287,195 @@ async def test_orchestrator_loop_with_human_in_the_loop_approval() -> None:
     ]
     assert session.calls[1][1]["confirmado"] is False
     assert session.calls[2][1]["confirmado"] is True
+
+
+class _SimulatedGroup(Exception):
+    def __init__(self, message: str, exceptions: tuple[BaseException, ...]) -> None:
+        super().__init__(message)
+        self.exceptions = exceptions
+
+
+class _CollateralStreamError(Exception):
+    pass
+
+
+_CollateralStreamError.__name__ = "BrokenResourceError"
+
+
+def test_exception_group_unwrapping_and_formatting() -> None:
+    root_403 = genai_errors.APIError(403, {"error": {"message": "API_KEY_INVALID"}})
+    nested = _SimulatedGroup(
+        "unhandled errors in a TaskGroup (1 sub-exception)",
+        (
+            _SimulatedGroup(
+                "unhandled errors in a TaskGroup (2 sub-exceptions)",
+                (_CollateralStreamError("stream closed"), root_403),
+            ),
+        ),
+    )
+
+    leaves = unwrap_exceptions(nested)
+    assert len(leaves) == 2
+    assert extract_primary_exception(nested) is root_403
+
+    msg_403 = format_exception_message(nested)
+    assert "TaskGroup" not in msg_403
+    assert "GEMINI_API_KEY" in msg_403
+    assert "API_KEY_INVALID" in msg_403
+
+    # También prueba ExceptionGroup nativo cuando esté disponible (Python >= 3.11 o backport)
+    exc_group_cls = getattr(__builtins__, "ExceptionGroup", None) if isinstance(__builtins__, dict) else getattr(__builtins__, "ExceptionGroup", None)
+    if exc_group_cls is not None:
+        native_eg = exc_group_cls(
+            "unhandled errors in a TaskGroup (1 sub-exception)",
+            [genai_errors.APIError(400, {"error": {"message": "API key not valid"}})],
+        )
+        formatted = format_exception_message(native_eg)
+        assert "TaskGroup" not in formatted
+        assert "GEMINI_API_KEY" in formatted
+
+    root_404 = genai_errors.APIError(
+        404, {"error": {"message": "This model models/gemini-2.0-flash is no longer available"}}
+    )
+    msg_404 = format_exception_message(_SimulatedGroup("unhandled errors in a TaskGroup", (root_404,)))
+    assert "TaskGroup" not in msg_404
+    assert "gemini-3.8-flash" in msg_404
+
+    root_429 = genai_errors.APIError(429, {"error": {"message": "RESOURCE_EXHAUSTED"}})
+    msg_429 = format_exception_message(root_429)
+    assert "429" in msg_429
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_falls_back_automatically_when_model_returns_404() -> None:
+    mcp_tools = await mcp.list_tools()
+
+    class FakeSession:
+        async def list_tools(self) -> Any:
+            return SimpleNamespace(tools=mcp_tools)
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            raise AssertionError(f"No se esperaba llamada a herramienta: {name}")
+
+    models_tried: list[str] = []
+
+    def fake_generate_content(model: str, contents: Any, config: Any) -> Any:
+        models_tried.append(model)
+        if model == "gemini-2.0-flash":
+            raise genai_errors.APIError(
+                404,
+                {"error": {"message": "This model models/gemini-2.0-flash is no longer available"}},
+            )
+        text = "Respuesta generada tras cambiar automáticamente a gemini-3.8-flash."
+        return SimpleNamespace(
+            function_calls=[],
+            text=text,
+            candidates=[
+                SimpleNamespace(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part.from_text(text=text)],
+                    )
+                )
+            ],
+            usage_metadata=SimpleNamespace(total_token_count=120),
+        )
+
+    fake_client = SimpleNamespace(
+        models=SimpleNamespace(generate_content=fake_generate_content),
+        caches=SimpleNamespace(create=lambda model, config: None),
+    )
+
+    orchestrator = MSProjectGeminiOrchestrator(
+        model="gemini-2.0-flash",
+        genai_client=fake_client,
+    )
+    result = await orchestrator.run_with_session(
+        session=FakeSession(),
+        prompt="Prueba fallback de modelo",
+    )
+
+    assert models_tried == ["gemini-2.0-flash", "gemini-3.8-flash"]
+    assert result.model_used == "gemini-3.8-flash"
+    assert "gemini-3.8-flash" in result.response_text
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_in_process_executes_tools_and_unwraps_errors(
+    xlsm_path: Path,
+) -> None:
+    turn_idx = 0
+
+    def fake_generate_content(model: str, contents: Any, config: Any) -> Any:
+        nonlocal turn_idx
+        turn_idx += 1
+        if turn_idx == 1:
+            fc = SimpleNamespace(
+                name="calcular_parametros_tarea_excel",
+                args={
+                    "hoja": "PBL ",
+                    "parametros_entrada": {"codigo": "C301c1a", "rendimiento_diario": 10},
+                },
+            )
+            return SimpleNamespace(
+                function_calls=[fc],
+                candidates=[
+                    SimpleNamespace(
+                        content=types.Content(
+                            role="model",
+                            parts=[types.Part.from_function_call(name=fc.name, args=fc.args)],
+                        )
+                    )
+                ],
+                usage_metadata=SimpleNamespace(total_token_count=200),
+            )
+        text = "Partida C301c1a calculada en memoria correctamente."
+        return SimpleNamespace(
+            function_calls=[],
+            text=text,
+            candidates=[
+                SimpleNamespace(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part.from_text(text=text)],
+                    )
+                )
+            ],
+            usage_metadata=SimpleNamespace(total_token_count=250),
+        )
+
+    fake_client_ok = SimpleNamespace(
+        models=SimpleNamespace(generate_content=fake_generate_content),
+        caches=SimpleNamespace(create=lambda model, config: None),
+    )
+    server_env = {
+        "MSPROJECT_EXCEL_PATH": str(xlsm_path),
+        "MSPROJECT_DISABLE_COM": "1",
+    }
+
+    orchestrator_ok = MSProjectGeminiOrchestrator(
+        genai_client=fake_client_ok,
+        server_env=server_env,
+        in_process=True,
+    )
+    res = await orchestrator_ok.run_prompt(prompt="Calcula la partida C301c1a.")
+    assert res.model_used == DEFAULT_GEMINI_MODEL
+    assert len(res.tool_calls_executed) == 1
+    assert res.tool_calls_executed[0]["result"]["duracion_dias"] == pytest.approx(13.5)
+
+    def failing_generate_content(model: str, contents: Any, config: Any) -> Any:
+        raise genai_errors.APIError(403, {"error": {"message": "API_KEY_INVALID"}})
+
+    fake_client_err = SimpleNamespace(
+        models=SimpleNamespace(generate_content=failing_generate_content),
+        caches=SimpleNamespace(create=lambda model, config: None),
+    )
+    orchestrator_err = MSProjectGeminiOrchestrator(
+        genai_client=fake_client_err,
+        server_env=server_env,
+        in_process=True,
+    )
+    with pytest.raises(genai_errors.APIError) as exc_info:
+        await orchestrator_err.run_prompt(prompt="Esto debe propagar APIError sin TaskGroup.")
+    assert not hasattr(exc_info.value, "exceptions")
+    assert "API_KEY_INVALID" in str(exc_info.value)

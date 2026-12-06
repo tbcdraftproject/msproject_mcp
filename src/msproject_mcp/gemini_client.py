@@ -1,10 +1,11 @@
-"""Cliente y orquestador Google Gemini (``gemini-2.0-flash``) conectado al servidor MCP.
+"""Cliente y orquestador Google Gemini (``gemini-3.8-flash``) conectado al servidor MCP.
 
 Incluye:
-- Conexión MCP por ``stdio`` mediante ``ClientSession`` + ``stdio_client``.
+- Conexión MCP por ``stdio`` o sesión en memoria (``create_in_process_mcp_session``).
+- Desempaquetado recursivo de ``ExceptionGroup`` / ``TaskGroup`` para mensajes claros.
 - Conversión automática de esquemas MCP ``Tool`` a ``google.genai.types.Tool``.
 - Control estricto de cuotas (15 RPM / 1M TPM) con ventana deslizante y reintentos
-  con retardo exponencial ante errores transitorios (429 / 5xx).
+  con retardo exponencial ante errores transitorios (429 / 5xx) y fallback de modelo (404).
 - Preparación de **Context Caching** (``client.caches.create`` +
   ``GenerateContentConfig(cached_content=...)``) para instrucciones y esquemas
   repetitivos, con fallback automático si no se supera el umbral mínimo de tokens.
@@ -18,18 +19,22 @@ import json
 import os
 import random
 import sys
+import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import anyio
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.shared.memory import create_client_server_memory_streams
 from pydantic import BaseModel, Field
 
 from msproject_mcp import configure_stderr_logging
@@ -45,7 +50,13 @@ if _load_dotenv is not None:
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.gemini_client")
 
-DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+FALLBACK_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-2.5-flash-lite",
+)
 
 DEFAULT_SYSTEM_INSTRUCTION = (
     "Eres un asistente de Dirección de Proyectos de Ingeniería Civil conectado a "
@@ -65,6 +76,82 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "haber mostrado el resumen de `confirmado=False` y obtenido confirmación "
     "explícita del usuario."
 )
+
+_COLLATERAL_EXCEPTION_NAMES = frozenset(
+    {"BrokenResourceError", "ClosedResourceError", "EndOfStream", "CancelledError"}
+)
+
+
+def unwrap_exceptions(exc: BaseException) -> list[BaseException]:
+    """Extrae recursivamente todas las excepciones hoja de un ``ExceptionGroup``."""
+    sub = getattr(exc, "exceptions", None)
+    if isinstance(sub, (tuple, list)) and len(sub) > 0:
+        leaves: list[BaseException] = []
+        for item in sub:
+            if isinstance(item, BaseException):
+                leaves.extend(unwrap_exceptions(item))
+        if leaves:
+            return leaves
+    return [exc]
+
+
+def extract_primary_exception(exc: BaseException) -> BaseException:
+    """Devuelve la excepción raíz principal ignorando errores colaterales de cierre de stream."""
+    leaves = unwrap_exceptions(exc)
+    non_collateral = [
+        item for item in leaves if type(item).__name__ not in _COLLATERAL_EXCEPTION_NAMES
+    ]
+    if non_collateral:
+        return non_collateral[0]
+    return leaves[0]
+
+
+def _is_model_not_found(exc: BaseException) -> bool:
+    primary = extract_primary_exception(exc)
+    code = getattr(primary, "code", None) or getattr(primary, "status_code", None)
+    raw = str(primary).strip()
+    upper = raw.upper()
+    if code == 404:
+        return True
+    return "404" in raw and any(
+        tok in upper
+        for tok in ("NOT_FOUND", "NO LONGER AVAILABLE", "NOT FOUND", "RETIRED", "DEPRECATED")
+    )
+
+
+def format_exception_message(exc: BaseException) -> str:
+    """Formatea errores (incluyendo ``TaskGroup`` / ``ExceptionGroup``) en mensajes claros."""
+    primary = extract_primary_exception(exc)
+    code = getattr(primary, "code", None) or getattr(primary, "status_code", None)
+    raw = str(primary).strip()
+    upper = raw.upper()
+
+    if (
+        code in (401, 403)
+        or (code == 400 and ("API_KEY" in upper or "API KEY" in upper))
+        or "API_KEY_INVALID" in upper
+        or "API KEY NOT VALID" in upper
+    ):
+        return (
+            "Clave GEMINI_API_KEY inválida o sin permisos. Revísala en el botón "
+            "'🔑 Clave API' (consíguela en aistudio.google.com/apikey). Detalle: "
+            + raw
+        )
+    if _is_model_not_found(primary):
+        return (
+            "El modelo de Gemini seleccionado no está disponible o fue retirado por Google. "
+            "Selecciona 'gemini-3.8-flash' o 'gemini-3.5-flash-lite'. Detalle: "
+            + raw
+        )
+    if code == 429 or "RESOURCE_EXHAUSTED" in upper:
+        return (
+            "Límite de cuota de Google Gemini alcanzado (429). Espera unos segundos y "
+            "vuelve a intentarlo. Detalle: "
+            + raw
+        )
+    if raw and "unhandled errors in a TaskGroup" not in raw:
+        return raw
+    return f"{type(primary).__name__}: {raw}" if raw else type(primary).__name__
 
 
 class QuotaConfig(BaseModel):
@@ -161,12 +248,13 @@ class GeminiQuotaController:
             await self._sleep_fn(wait_seconds)
 
     @staticmethod
-    def is_retryable_error(exc: Exception) -> bool:
+    def is_retryable_error(exc: BaseException) -> bool:
         """Determina si una excepción de Gemini corresponde a cuota (429) o fallo transitorio (5xx)."""
-        code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        target = extract_primary_exception(exc)
+        code = getattr(target, "code", None) or getattr(target, "status_code", None)
         if isinstance(code, int) and code in (429, 500, 502, 503, 504):
             return True
-        text = str(exc).upper()
+        text = str(target).upper()
         return any(
             token in text
             for token in ("429", "RESOURCE_EXHAUSTED", "RATE_LIMIT", "503", "UNAVAILABLE")
@@ -324,18 +412,21 @@ class ContextCacheManager:
         self,
         system_instruction: str,
         tools: list[types.Tool],
-        temperature: float = 0.1,
+        temperature: float | None = None,
     ) -> types.GenerateContentConfig:
         """Construye ``GenerateContentConfig`` usando ``cached_content`` si está disponible."""
+        kwargs: dict[str, Any] = {}
+        if temperature is not None:
+            kwargs["temperature"] = temperature
         if self.cached_content_name:
             return types.GenerateContentConfig(
                 cached_content=self.cached_content_name,
-                temperature=temperature,
+                **kwargs,
             )
         return types.GenerateContentConfig(
             system_instruction=system_instruction,
             tools=tools or None,
-            temperature=temperature,
+            **kwargs,
         )
 
 
@@ -352,6 +443,69 @@ class OrchestrationResult:
     turns: int = 0
     updated_history: list[Any] = field(default_factory=list)
     pending_confirmations: list[dict[str, Any]] = field(default_factory=list)
+    model_used: str = ""
+
+
+_ENV_LOCK = threading.RLock()
+_ENV_MISSING = object()
+
+
+@contextmanager
+def _temporary_environ(overrides: dict[str, str] | None) -> Iterator[None]:
+    """Aplica temporalmente variables de entorno y restaura sus valores originales al salir."""
+    if not overrides:
+        yield
+        return
+
+    with _ENV_LOCK:
+        previous: dict[str, Any] = {}
+        for key, value in overrides.items():
+            previous[key] = os.environ.get(key, _ENV_MISSING)
+            os.environ[key] = value
+        try:
+            yield
+        finally:
+            for key, old_val in previous.items():
+                if old_val is _ENV_MISSING:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old_val
+
+
+@asynccontextmanager
+async def create_in_process_mcp_session(
+    server_env: dict[str, str] | None = None,
+) -> AsyncIterator[tuple[ClientSession, Any]]:
+    """Abre una sesión MCP ``ClientSession`` en memoria conectada directamente a ``FastMCP``."""
+    from msproject_mcp.server import mcp as fastmcp_server
+
+    lowlevel_server = fastmcp_server._mcp_server
+    try:
+        with _temporary_environ(server_env):
+            async with create_client_server_memory_streams() as (client_streams, server_streams):
+                client_read, client_write = client_streams
+                server_read, server_write = server_streams
+
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(
+                        lowlevel_server.run,
+                        server_read,
+                        server_write,
+                        lowlevel_server.create_initialization_options(),
+                        False,
+                    )
+                    try:
+                        async with ClientSession(client_read, client_write) as client_session:
+                            init_res = await client_session.initialize()
+                            yield client_session, init_res
+                    finally:
+                        tg.cancel_scope.cancel()
+    except BaseException as exc:
+        if hasattr(exc, "exceptions"):
+            primary = extract_primary_exception(exc)
+            if isinstance(primary, Exception):
+                raise primary from exc
+        raise
 
 
 def _parse_mcp_call_tool_result(result: Any) -> dict[str, Any]:
@@ -403,7 +557,7 @@ def _extract_response_content(response: Any) -> types.Content | None:
 
 
 class MSProjectGeminiOrchestrator:
-    """Orquestador de ``google-genai`` (``gemini-2.0-flash``) sobre sesión MCP ``stdio``."""
+    """Orquestador de ``google-genai`` sobre sesión MCP (``stdio`` o en memoria)."""
 
     def __init__(
         self,
@@ -416,6 +570,8 @@ class MSProjectGeminiOrchestrator:
         server_command: str | None = None,
         server_args: list[str] | None = None,
         server_env: dict[str, str] | None = None,
+        in_process: bool = False,
+        allow_model_fallback: bool = True,
     ) -> None:
         self.model = model
         self.system_instruction = system_instruction
@@ -424,6 +580,8 @@ class MSProjectGeminiOrchestrator:
         self.server_command = server_command or sys.executable
         self.server_args = server_args or ["-m", "msproject_mcp.server"]
         self.server_env = server_env
+        self.in_process = in_process
+        self.allow_model_fallback = allow_model_fallback
 
         if genai_client is not None:
             self._client = genai_client
@@ -443,19 +601,9 @@ class MSProjectGeminiOrchestrator:
         static_cache_context: list[Any] | None = None,
         history: Sequence[Any] | None = None,
     ) -> OrchestrationResult:
-        """Abre una sesión MCP ``stdio`` contra ``msproject_mcp.server`` y ejecuta la consulta."""
-        env = dict(os.environ)
-        if self.server_env:
-            env.update(self.server_env)
-
-        server_params = StdioServerParameters(
-            command=self.server_command,
-            args=self.server_args,
-            env=env,
-        )
-        async with stdio_client(server_params) as (read_stream, write_stream):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
+        """Abre una sesión MCP (en memoria o ``stdio``) contra ``msproject_mcp.server`` y ejecuta la consulta."""
+        if self.in_process:
+            async with create_in_process_mcp_session(self.server_env) as (session, _init):
                 return await self.run_with_session(
                     session=session,
                     prompt=prompt,
@@ -464,6 +612,35 @@ class MSProjectGeminiOrchestrator:
                     static_cache_context=static_cache_context,
                     history=history,
                 )
+
+        env = dict(os.environ)
+        if self.server_env:
+            env.update(self.server_env)
+
+        server_params = StdioServerParameters(
+            command=self.server_command,
+            args=self.server_args,
+            env=env,
+            encoding_error_handler="replace",
+        )
+        try:
+            async with stdio_client(server_params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    return await self.run_with_session(
+                        session=session,
+                        prompt=prompt,
+                        max_turns=max_turns,
+                        confirmation_handler=confirmation_handler,
+                        static_cache_context=static_cache_context,
+                        history=history,
+                    )
+        except BaseException as exc:
+            if hasattr(exc, "exceptions"):
+                primary = extract_primary_exception(exc)
+                if isinstance(primary, Exception):
+                    raise primary from exc
+            raise
 
     async def run_with_session(
         self,
@@ -479,9 +656,12 @@ class MSProjectGeminiOrchestrator:
         mcp_tools = getattr(tools_result, "tools", tools_result)
         gemini_tools = mcp_tools_to_gemini_tools(mcp_tools)
 
+        active_model = self.model
+        fallback_queue = [m for m in FALLBACK_GEMINI_MODELS if m != active_model]
+
         cached_name = await self.cache_manager.prepare_cache(
             client=self._client,
-            model=self.model,
+            model=active_model,
             system_instruction=self.system_instruction,
             tools=gemini_tools,
             static_contents=static_cache_context,
@@ -509,18 +689,44 @@ class MSProjectGeminiOrchestrator:
                 system_instruction=None if cached_name else self.system_instruction,
             )
 
-            async def _invoke_model() -> Any:
-                return await asyncio.to_thread(
-                    self._client.models.generate_content,
-                    model=self.model,
-                    contents=contents,
-                    config=gen_config,
-                )
+            while True:
+                async def _invoke_model() -> Any:
+                    return await asyncio.to_thread(
+                        self._client.models.generate_content,
+                        model=active_model,
+                        contents=contents,
+                        config=gen_config,
+                    )
 
-            response = await self.quota_controller.execute_with_retry(
-                _invoke_model,
-                estimated_tokens=estimated_tokens,
-            )
+                try:
+                    response = await self.quota_controller.execute_with_retry(
+                        _invoke_model,
+                        estimated_tokens=estimated_tokens,
+                    )
+                    break
+                except Exception as exc:
+                    if (
+                        self.allow_model_fallback
+                        and fallback_queue
+                        and _is_model_not_found(exc)
+                    ):
+                        next_model = fallback_queue.pop(0)
+                        logger.warning(
+                            "El modelo Gemini %r no está disponible (404); cambiando automáticamente a %r.",
+                            active_model,
+                            next_model,
+                        )
+                        active_model = next_model
+                        self.model = next_model
+                        cached_name = None
+                        self.cache_manager.cached_content_name = None
+                        gen_config = self.cache_manager.build_generate_config(
+                            system_instruction=self.system_instruction,
+                            tools=gemini_tools,
+                        )
+                        continue
+                    raise
+
             model_content = _extract_response_content(response)
             if model_content is not None:
                 contents.append(model_content)
@@ -535,6 +741,7 @@ class MSProjectGeminiOrchestrator:
                     turns=turns,
                     updated_history=contents,
                     pending_confirmations=pending_confirmations,
+                    model_used=active_model,
                 )
 
             response_parts: list[types.Part] = []
@@ -616,13 +823,14 @@ class MSProjectGeminiOrchestrator:
             turns=turns,
             updated_history=contents,
             pending_confirmations=pending_confirmations,
+            model_used=active_model,
         )
 
 
 def cli_main(argv: list[str] | None = None) -> int:
     """Punto de entrada CLI de ejemplo para consultar el puente MCP con Gemini."""
     parser = argparse.ArgumentParser(
-        description="Cliente orquestador Gemini 2.0 Flash para MS Project MCP."
+        description="Cliente orquestador Gemini para MS Project MCP."
     )
     parser.add_argument(
         "prompt",
@@ -675,24 +883,34 @@ def cli_main(argv: list[str] | None = None) -> int:
                 continue
             if user_msg.lower() in ("salir", "exit", "quit"):
                 break
-            result = asyncio.run(
-                orchestrator.run_prompt(
-                    prompt=user_msg,
-                    history=history,
-                    confirmation_handler=_terminal_confirm,
+            try:
+                result = asyncio.run(
+                    orchestrator.run_prompt(
+                        prompt=user_msg,
+                        history=history,
+                        confirmation_handler=_terminal_confirm,
+                    )
                 )
-            )
+            except Exception as exc:
+                sys.stderr.write(f"\n[Error] {format_exception_message(exc)}\n")
+                sys.stderr.flush()
+                continue
             history = result.updated_history
             sys.stdout.write(f"\nAsistente > {result.response_text}\n")
             sys.stdout.flush()
         return 0
 
-    result = asyncio.run(
-        orchestrator.run_prompt(
-            prompt=args.prompt,
-            confirmation_handler=_terminal_confirm if args.auto_confirm else None,
+    try:
+        result = asyncio.run(
+            orchestrator.run_prompt(
+                prompt=args.prompt,
+                confirmation_handler=_terminal_confirm if args.auto_confirm else None,
+            )
         )
-    )
+    except Exception as exc:
+        sys.stderr.write(f"[Error] {format_exception_message(exc)}\n")
+        sys.stderr.flush()
+        return 1
     sys.stdout.write(result.response_text + "\n")
     sys.stdout.flush()
     return 0

@@ -3,9 +3,10 @@
 Levanta una aplicación web local con Starlette + Uvicorn (y en Windows intenta
 abrirla en modo ventana de escritorio independiente ``--app=...`` con Edge/Chrome),
 ofreciendo:
-1. Un **Chat en Lenguaje Natural** con Google Gemini conectado por ``stdio`` a las
-   herramientas MCP de Microsoft Project y Excel (``formualizer``), con soporte
-   de confirmaciones interactivas Human-in-the-Loop y configuración de ``GEMINI_API_KEY``.
+1. Un **Chat en Lenguaje Natural** con Google Gemini conectado mediante protocolo MCP
+   (sesión en memoria sin subprocesos frágiles en Windows) a las herramientas de
+   Microsoft Project y Excel (``formualizer``), con confirmaciones interactivas
+   Human-in-the-Loop y configuración de ``GEMINI_API_KEY``.
 2. Un **Inspector Técnico MCP** para invocar manualmente Tools y Resources.
 """
 
@@ -27,8 +28,7 @@ from typing import Any
 
 import uvicorn
 from google.genai import types
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp import ClientSession
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
@@ -39,6 +39,8 @@ from msproject_mcp.gemini_client import (
     DEFAULT_GEMINI_MODEL,
     GeminiQuotaController,
     MSProjectGeminiOrchestrator,
+    create_in_process_mcp_session,
+    format_exception_message,
 )
 
 try:
@@ -55,8 +57,10 @@ if _load_dotenv is not None:
 logger = configure_stderr_logging(logger_name="msproject_mcp.inspector")
 
 SUPPORTED_GEMINI_MODELS: list[str] = [
-    "gemini-2.0-flash",
-    "gemini-2.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
 ]
 
 DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
@@ -97,19 +101,8 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
 async def _mcp_session(
     server_env: dict[str, str] | None = None,
 ) -> AsyncIterator[tuple[ClientSession, Any]]:
-    env = dict(os.environ)
-    if server_env:
-        env.update(server_env)
-
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "msproject_mcp.server"],
-        env=env,
-    )
-    async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            init_result = await session.initialize()
-            yield session, init_result
+    async with create_in_process_mcp_session(server_env) as (session, init_result):
+        yield session, init_result
 
 
 def _parse_tool_output(result: Any) -> Any:
@@ -645,8 +638,10 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="header-right">
       <select id="modelSelect" title="Modelo Gemini">
-        <option value="gemini-2.0-flash">gemini-2.0-flash</option>
-        <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+        <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+        <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+        <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
       </select>
       <span id="keyStatusBadge" class="badge warn">Clave Gemini: verificando...</span>
       <button class="secondary" onclick="toggleConfigBanner()">🔑 Clave API</button>
@@ -808,28 +803,33 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     }
 
     async function loadConfig() {
-      const res = await fetch("/api/config");
-      const data = await res.json();
       const badge = document.getElementById("keyStatusBadge");
-      const sel = document.getElementById("modelSelect");
-      if (Array.isArray(data.models) && data.models.length > 0) {
-        sel.innerHTML = "";
-        for (const m of data.models) {
-          const opt = document.createElement("option");
-          opt.value = m;
-          opt.textContent = m;
-          if (m === data.default_model) opt.selected = true;
-          sel.appendChild(opt);
+      try {
+        const res = await fetch("/api/config");
+        const data = await res.json();
+        const sel = document.getElementById("modelSelect");
+        if (Array.isArray(data.models) && data.models.length > 0) {
+          sel.innerHTML = "";
+          for (const m of data.models) {
+            const opt = document.createElement("option");
+            opt.value = m;
+            opt.textContent = m;
+            if (m === data.default_model) opt.selected = true;
+            sel.appendChild(opt);
+          }
         }
-      }
-      if (data.has_api_key) {
-        badge.className = "badge ok";
-        badge.textContent = `Gemini lista (${data.masked_key || "****"})`;
-        toggleConfigBanner(false);
-      } else {
+        if (data.has_api_key) {
+          badge.className = "badge ok";
+          badge.textContent = `Gemini lista (${data.masked_key || "****"})`;
+          toggleConfigBanner(false);
+        } else {
+          badge.className = "badge warn";
+          badge.textContent = "Falta clave Gemini";
+          toggleConfigBanner(true);
+        }
+      } catch (err) {
         badge.className = "badge warn";
-        badge.textContent = "Falta clave Gemini";
-        toggleConfigBanner(true);
+        badge.textContent = "Config no disponible";
       }
     }
 
@@ -986,11 +986,16 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           }
           appendMessage("error", data.message || "Error consultando a Gemini.", "Error");
         } else {
+          const usedModel = data.model_used || model;
+          const sel = document.getElementById("modelSelect");
+          if (usedModel && Array.from(sel.options).some(o => o.value === usedModel)) {
+            sel.value = usedModel;
+          }
           const extra = buildToolTraceAndHitl(data.tool_calls, data.pending_confirmations);
           appendMessage(
             "assistant",
             data.reply || "(Sin respuesta textual)",
-            `Gemini (${model}) · ${data.elapsed_ms ?? 0} ms`,
+            `Gemini (${usedModel}) · ${data.elapsed_ms ?? 0} ms`,
             extra
           );
         }
@@ -1025,18 +1030,23 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     async function loadSchema() {
       const badge = document.getElementById("serverBadge");
       badge.textContent = "MCP: conectando...";
-      const res = await fetch("/api/schema");
-      const data = await res.json();
-      if (data.status !== "ok") {
-        badge.textContent = "MCP: error";
-        document.getElementById("respOutput").textContent = JSON.stringify(data, null, 2);
-        return;
-      }
-      schemaData = data;
-      badge.textContent = `MCP listo (${data.tools.length} tools · ${data.resources.length} res)`;
-      renderSidebar();
-      if (!selected && data.tools.length > 0) {
-        selectTool(data.tools[0].name);
+      try {
+        const res = await fetch("/api/schema");
+        const data = await res.json();
+        if (data.status !== "ok") {
+          badge.textContent = "MCP: error";
+          document.getElementById("respOutput").textContent = JSON.stringify(data, null, 2);
+          return;
+        }
+        schemaData = data;
+        badge.textContent = `MCP listo (${data.tools.length} tools · ${data.resources.length} res)`;
+        renderSidebar();
+        if (!selected && data.tools.length > 0) {
+          selectTool(data.tools[0].name);
+        }
+      } catch (err) {
+        badge.textContent = "MCP: error de red";
+        document.getElementById("respOutput").textContent = String(err);
       }
     }
 
@@ -1251,6 +1261,7 @@ def create_inspector_app(
                     model=model,
                     quota_controller=quota_controller,
                     server_env=server_env,
+                    in_process=True,
                 )
             )
             history = chat_sessions.get(session_id, [])
@@ -1262,6 +1273,7 @@ def create_inspector_app(
                     "status": "ok",
                     "session_id": session_id,
                     "reply": result.response_text,
+                    "model_used": result.model_used or orchestrator.model,
                     "tool_calls": result.tool_calls_executed,
                     "pending_confirmations": result.pending_confirmations,
                     "turns": result.turns,
@@ -1271,7 +1283,7 @@ def create_inspector_app(
         except Exception as exc:
             logger.exception("Error ejecutando turno de chat con Gemini")
             return JSONResponse(
-                {"status": "error", "message": str(exc)},
+                {"status": "error", "message": format_exception_message(exc)},
                 status_code=500,
             )
 
@@ -1302,15 +1314,25 @@ def create_inspector_app(
             )
 
         if decision == "cancel":
-            chat_sessions.setdefault(session_id, []).append(
-                types.Content(
-                    role="user",
-                    parts=[
-                        types.Part.from_text(
-                            text=f"El usuario canceló la ejecución pendiente de {tool_name}."
-                        )
-                    ],
-                )
+            chat_sessions.setdefault(session_id, []).extend(
+                [
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_text(
+                                text=f"El usuario canceló la ejecución pendiente de {tool_name}."
+                            )
+                        ],
+                    ),
+                    types.Content(
+                        role="model",
+                        parts=[
+                            types.Part.from_text(
+                                text="Entendido, operación cancelada sin modificar Microsoft Project."
+                            )
+                        ],
+                    ),
+                ]
             )
             return JSONResponse({"status": "ok", "decision": "cancelled"})
 
@@ -1350,7 +1372,7 @@ def create_inspector_app(
         except Exception as exc:
             logger.exception("Error confirmando acción HITL en %s", tool_name)
             return JSONResponse(
-                {"status": "error", "message": str(exc)},
+                {"status": "error", "message": format_exception_message(exc)},
                 status_code=500,
             )
 
@@ -1401,7 +1423,7 @@ def create_inspector_app(
         except Exception as exc:
             logger.exception("Error consultando esquema MCP en el inspector")
             return JSONResponse(
-                {"status": "error", "message": str(exc)},
+                {"status": "error", "message": format_exception_message(exc)},
                 status_code=500,
             )
 
@@ -1447,7 +1469,11 @@ def create_inspector_app(
         except Exception as exc:
             logger.exception("Error ejecutando tool %s en el inspector", tool_name)
             return JSONResponse(
-                {"status": "error", "tool": tool_name, "message": str(exc)},
+                {
+                    "status": "error",
+                    "tool": tool_name,
+                    "message": format_exception_message(exc),
+                },
                 status_code=500,
             )
 
@@ -1483,7 +1509,11 @@ def create_inspector_app(
         except Exception as exc:
             logger.exception("Error leyendo recurso %s en el inspector", uri)
             return JSONResponse(
-                {"status": "error", "uri": uri, "message": str(exc)},
+                {
+                    "status": "error",
+                    "uri": uri,
+                    "message": format_exception_message(exc),
+                },
                 status_code=500,
             )
 
