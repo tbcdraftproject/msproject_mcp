@@ -1,0 +1,169 @@
+"""Pruebas unitarias e integración ``stdio`` del servidor ``FastMCP``."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from msproject_mcp.excel_engine import ExcelCalculationEngine
+from msproject_mcp.project_adapter import DesktopCOMAdapter
+from msproject_mcp.server import (
+    calcular_parametros_tarea_excel,
+    crear_tarea_ms_project,
+    generar_informe_estado_proyecto,
+    obtener_resumen_estado_proyecto,
+    set_excel_engine,
+    set_project_adapter,
+)
+from tests.conftest import FakeCOMApplication, FakeCOMProject
+
+
+def test_tools_and_resource_with_mocked_com(
+    excel_engine: ExcelCalculationEngine,
+    sample_com_app: FakeCOMApplication,
+    sample_com_project: FakeCOMProject,
+) -> None:
+    set_excel_engine(excel_engine)
+    set_project_adapter(DesktopCOMAdapter(com_loader=lambda: sample_com_app))
+    try:
+        # 1. Calcular parámetros desde Excel real
+        calc = calcular_parametros_tarea_excel(
+            hoja="PBL ",
+            parametros_entrada={"codigo": "C301c1a", "rendimiento_diario": 10.0},
+        )
+        assert calc["status"] == "ok"
+        assert calc["duracion_dias"] == pytest.approx(13.5)
+        assert calc["coste"] == pytest.approx(1772.55)
+
+        # 2. Compuerta Human-in-the-Loop (confirmado=False NO modifica el plan)
+        initial_tasks = len([t for t in sample_com_project.Tasks if t is not None])
+        preview = crear_tarea_ms_project(
+            nombre="Desmontaje de señal vertical",
+            duracion_dias=calc["duracion_dias"],
+            predecesora_id=3,
+            confirmado=False,
+            coste=calc["coste"],
+        )
+        assert preview["status"] == "pending_confirmation"
+        assert preview["requires_user_confirmation"] is True
+        assert preview["proposed_action"]["nombre"] == "Desmontaje de señal vertical"
+        assert len([t for t in sample_com_project.Tasks if t is not None]) == initial_tasks
+
+        # 3. Ejecución confirmada (confirmado=True)
+        created = crear_tarea_ms_project(
+            nombre="Desmontaje de señal vertical",
+            duracion_dias=calc["duracion_dias"],
+            predecesora_id=3,
+            confirmado=True,
+            coste=calc["coste"],
+        )
+        assert created["status"] == "ok"
+        assert created["task_id"] == 5
+        assert created["predecessors"] == [3]
+
+        # 4. Informe de estado y recurso estático
+        report_json = generar_informe_estado_proyecto()
+        report = json.loads(report_json)
+        assert report["status"] == "ok"
+        assert report["total_tasks"] == 4
+
+        resource_json = obtener_resumen_estado_proyecto()
+        assert json.loads(resource_json) == report
+    finally:
+        set_excel_engine(None)
+        set_project_adapter(None)
+
+
+def test_tools_return_structured_error_without_active_project() -> None:
+    set_project_adapter(
+        DesktopCOMAdapter(com_loader=lambda: FakeCOMApplication(active_project=None))
+    )
+    try:
+        err_create = crear_tarea_ms_project(
+            nombre="Prueba sin proyecto",
+            duracion_dias=2.0,
+            confirmado=True,
+        )
+        assert err_create["status"] == "error"
+        assert err_create["error_code"] == "no_active_project"
+
+        err_report = json.loads(generar_informe_estado_proyecto())
+        assert err_report["status"] == "error"
+        assert err_report["error_code"] == "no_active_project"
+    finally:
+        set_project_adapter(None)
+
+
+@pytest.mark.asyncio
+async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
+    """Verifica el servidor MCP real arrancado como subproceso sobre transporte stdio."""
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "msproject_mcp.server"],
+        env={
+            "MSPROJECT_EXCEL_PATH": str(xlsm_path),
+            "PATH": "",
+        },
+    )
+
+    async with stdio_client(server_params) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            init_res = await session.initialize()
+            assert init_res.serverInfo.name == "MSProject_Gemini_Bridge"
+
+            tools_res = await session.list_tools()
+            tool_names = {t.name for t in tools_res.tools}
+            assert tool_names == {
+                "calcular_parametros_tarea_excel",
+                "crear_tarea_ms_project",
+                "generar_informe_estado_proyecto",
+            }
+
+            resources_res = await session.list_resources()
+            resource_uris = {str(r.uri) for r in resources_res.resources}
+            assert "project://estado/resumen" in resource_uris
+
+            # Llamada real a calcular_parametros_tarea_excel vía JSON-RPC stdio
+            calc_call = await session.call_tool(
+                "calcular_parametros_tarea_excel",
+                arguments={
+                    "hoja": "PBL ",
+                    "parametros_entrada": {
+                        "codigo": "C301c1a",
+                        "rendimiento_diario": 10.0,
+                    },
+                },
+            )
+            assert calc_call.isError is False
+            calc_payload = json.loads(calc_call.content[0].text)
+            assert calc_payload["status"] == "ok"
+            assert calc_payload["duracion_dias"] == pytest.approx(13.5)
+            assert calc_payload["coste"] == pytest.approx(1772.55)
+
+            # Llamada Human-in-the-Loop con confirmado=False por stdio
+            hitl_call = await session.call_tool(
+                "crear_tarea_ms_project",
+                arguments={
+                    "nombre": "Desmontaje de señal vertical",
+                    "duracion_dias": 13.5,
+                    "confirmado": False,
+                },
+            )
+            hitl_payload = json.loads(hitl_call.content[0].text)
+            assert hitl_payload["status"] == "pending_confirmation"
+            assert hitl_payload["requires_user_confirmation"] is True
+
+            # En Linux sin MS Project, debe devolver error JSON limpio sin romper stdio
+            status_call = await session.call_tool("generar_informe_estado_proyecto", arguments={})
+            status_payload = json.loads(status_call.content[0].text)
+            assert status_payload["status"] == "error"
+            assert status_payload["error_code"] == "msproject_not_running"
+
+            read_res = await session.read_resource("project://estado/resumen")
+            res_payload = json.loads(read_res.contents[0].text)
+            assert res_payload["status"] == "error"

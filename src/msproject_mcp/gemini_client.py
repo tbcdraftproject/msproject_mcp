@@ -1,0 +1,625 @@
+"""Cliente y orquestador Google Gemini (``gemini-2.0-flash``) conectado al servidor MCP.
+
+Incluye:
+- Conexión MCP por ``stdio`` mediante ``ClientSession`` + ``stdio_client``.
+- Conversión automática de esquemas MCP ``Tool`` a ``google.genai.types.Tool``.
+- Control estricto de cuotas (15 RPM / 1M TPM) con ventana deslizante y reintentos
+  con retardo exponencial ante errores transitorios (429 / 5xx).
+- Preparación de **Context Caching** (``client.caches.create`` +
+  ``GenerateContentConfig(cached_content=...)``) para instrucciones y esquemas
+  repetitivos, con fallback automático si no se supera el umbral mínimo de tokens.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import random
+import sys
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from pydantic import BaseModel, Field
+
+from msproject_mcp import configure_stderr_logging
+
+logger = configure_stderr_logging(logger_name="msproject_mcp.gemini_client")
+
+DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+
+DEFAULT_SYSTEM_INSTRUCTION = (
+    "Eres un asistente de Dirección de Proyectos de Ingeniería Civil conectado a "
+    "Microsoft Project y a un libro presupuestario Excel mediante herramientas MCP.\n"
+    "Reglas operativas:\n"
+    "1. Utiliza `calcular_parametros_tarea_excel` para obtener duraciones en días "
+    "y costes (con Costes Indirectos) recalculando fórmulas en memoria con formualizer.\n"
+    "2. Utiliza `generar_informe_estado_proyecto` para consultar métricas agregadas y "
+    "ruta crítica sin sobrecargar el contexto.\n"
+    "3. Nunca ejecutes `crear_tarea_ms_project` con `confirmado=True` sin antes "
+    "haber mostrado el resumen de `confirmado=False` y obtenido confirmación "
+    "explícita del usuario."
+)
+
+
+class QuotaConfig(BaseModel):
+    """Parámetros de límite de cuota y backoff exponencial para Gemini."""
+
+    rpm_limit: int = Field(default=15, ge=1)
+    tpm_limit: int = Field(default=1_000_000, ge=1)
+    window_seconds: float = Field(default=60.0, gt=0)
+    max_retries: int = Field(default=5, ge=0)
+    base_backoff_seconds: float = Field(default=1.0, gt=0)
+    max_backoff_seconds: float = Field(default=32.0, gt=0)
+    jitter_ratio: float = Field(default=0.15, ge=0.0, le=1.0)
+
+
+@dataclass
+class _UsageEntry:
+    timestamp: float
+    tokens: int
+
+
+class GeminiQuotaController:
+    """Controlador de tasa (15 RPM / 1M TPM) con ventana deslizante y backoff exponencial."""
+
+    def __init__(
+        self,
+        config: QuotaConfig | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.config = config or QuotaConfig()
+        self._clock = clock or time.monotonic
+        self._sleep_fn = sleep_fn or asyncio.sleep
+        self._rng = rng or random.Random()
+        self._entries: deque[_UsageEntry] = deque()
+        self._lock = asyncio.Lock()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.config.window_seconds
+        while self._entries and self._entries[0].timestamp <= cutoff:
+            self._entries.popleft()
+
+    def _current_tpm(self) -> int:
+        return sum(item.tokens for item in self._entries)
+
+    async def acquire(self, estimated_tokens: int = 1024) -> _UsageEntry:
+        """Espera si se alcanzan los límites de RPM o TPM y registra la petición."""
+        est_tokens = max(1, int(estimated_tokens))
+        while True:
+            wait_seconds = 0.0
+            async with self._lock:
+                now = self._clock()
+                self._prune(now)
+
+                if len(self._entries) >= self.config.rpm_limit:
+                    oldest = self._entries[0]
+                    wait_seconds = max(
+                        wait_seconds,
+                        (oldest.timestamp + self.config.window_seconds) - now + 0.001,
+                    )
+
+                current_tpm = self._current_tpm()
+                if (
+                    est_tokens <= self.config.tpm_limit
+                    and current_tpm + est_tokens > self.config.tpm_limit
+                    and self._entries
+                ):
+                    freed = 0
+                    needed = (current_tpm + est_tokens) - self.config.tpm_limit
+                    for entry in self._entries:
+                        freed += entry.tokens
+                        if freed >= needed:
+                            wait_seconds = max(
+                                wait_seconds,
+                                (entry.timestamp + self.config.window_seconds)
+                                - now
+                                + 0.001,
+                            )
+                            break
+
+                if wait_seconds <= 0.0:
+                    entry = _UsageEntry(timestamp=now, tokens=est_tokens)
+                    self._entries.append(entry)
+                    return entry
+
+            logger.info(
+                "Cuota Gemini alcanzada (RPM=%d/%d, TPM=%d/%d). Esperando %.3fs...",
+                len(self._entries),
+                self.config.rpm_limit,
+                self._current_tpm(),
+                self.config.tpm_limit,
+                wait_seconds,
+            )
+            await self._sleep_fn(wait_seconds)
+
+    @staticmethod
+    def is_retryable_error(exc: Exception) -> bool:
+        """Determina si una excepción de Gemini corresponde a cuota (429) o fallo transitorio (5xx)."""
+        code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        if isinstance(code, int) and code in (429, 500, 502, 503, 504):
+            return True
+        text = str(exc).upper()
+        return any(
+            token in text
+            for token in ("429", "RESOURCE_EXHAUSTED", "RATE_LIMIT", "503", "UNAVAILABLE")
+        )
+
+    def compute_backoff(self, attempt: int) -> float:
+        """Calcula retardo exponencial acotado con jitter positivo."""
+        raw_delay = min(
+            self.config.max_backoff_seconds,
+            self.config.base_backoff_seconds * (2**attempt),
+        )
+        jitter = raw_delay * self.config.jitter_ratio * self._rng.random()
+        return round(raw_delay + jitter, 4)
+
+    async def execute_with_retry(
+        self,
+        operation: Callable[[], Awaitable[Any]],
+        estimated_tokens: int = 1024,
+    ) -> Any:
+        """Ejecuta una llamada a Gemini respetando RPM/TPM y reintentos exponenciales."""
+        last_exc: Exception | None = None
+        for attempt in range(self.config.max_retries + 1):
+            entry = await self.acquire(estimated_tokens=estimated_tokens)
+            try:
+                result = await operation()
+                usage = getattr(result, "usage_metadata", None)
+                total_tokens = getattr(usage, "total_token_count", None)
+                if isinstance(total_tokens, int) and total_tokens > 0:
+                    entry.tokens = total_tokens
+                return result
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self.config.max_retries or not self.is_retryable_error(exc):
+                    raise
+                delay = self.compute_backoff(attempt)
+                logger.warning(
+                    "Error transitorio en Gemini (intento %d/%d): %s. Reintentando en %.2fs.",
+                    attempt + 1,
+                    self.config.max_retries,
+                    exc,
+                    delay,
+                )
+                await self._sleep_fn(delay)
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Fallo inesperado en GeminiQuotaController.execute_with_retry")
+
+
+def _normalize_json_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    if not schema:
+        return {"type": "object", "properties": {}}
+    cleaned = {k: v for k, v in schema.items() if k != "$schema"}
+    if "type" not in cleaned and "properties" in cleaned:
+        cleaned["type"] = "object"
+    return cleaned
+
+
+def mcp_tools_to_gemini_tools(mcp_tools: Sequence[Any]) -> list[types.Tool]:
+    """Convierte definiciones ``mcp.types.Tool`` en ``google.genai.types.Tool``."""
+    declarations: list[types.FunctionDeclaration] = []
+    for tool in mcp_tools:
+        input_schema = getattr(tool, "inputSchema", None)
+        if input_schema is None and isinstance(tool, dict):
+            input_schema = tool.get("inputSchema")
+        name = getattr(tool, "name", None) or (tool.get("name") if isinstance(tool, dict) else "")
+        description = (
+            getattr(tool, "description", None)
+            or (tool.get("description") if isinstance(tool, dict) else "")
+            or ""
+        )
+        declarations.append(
+            types.FunctionDeclaration(
+                name=str(name),
+                description=str(description),
+                parameters_json_schema=_normalize_json_schema(input_schema),
+            )
+        )
+    if not declarations:
+        return []
+    return [types.Tool(function_declarations=declarations)]
+
+
+def estimate_prompt_tokens(
+    contents: Sequence[Any],
+    system_instruction: str | None = None,
+) -> int:
+    """Estima conservadoramente tokens de entrada (~4 caracteres/token) para TPM."""
+    chars = len(system_instruction or "")
+    for item in contents:
+        chars += len(str(item))
+    return max(256, (chars // 4) + 256)
+
+
+class ContextCacheConfig(BaseModel):
+    """Configuración para Context Caching de instrucciones y esquemas MCP."""
+
+    enabled: bool = True
+    ttl: str = "3600s"
+    display_name: str = "msproject-mcp-bridge-cache"
+
+
+class ContextCacheManager:
+    """Gestiona caché explícito de contexto en Gemini con fallback seguro."""
+
+    def __init__(self, config: ContextCacheConfig | None = None) -> None:
+        self.config = config or ContextCacheConfig()
+        self.cached_content_name: str | None = None
+
+    async def prepare_cache(
+        self,
+        client: Any,
+        model: str,
+        system_instruction: str,
+        tools: list[types.Tool],
+        static_contents: list[Any] | None = None,
+    ) -> str | None:
+        """Crea o reutiliza un recurso ``CachedContent`` en Gemini."""
+        if not self.config.enabled:
+            return None
+        if self.cached_content_name is not None:
+            return self.cached_content_name
+
+        caches_api = getattr(client, "caches", None)
+        if caches_api is None:
+            return None
+
+        cache_cfg = types.CreateCachedContentConfig(
+            display_name=self.config.display_name,
+            system_instruction=system_instruction,
+            tools=tools or None,
+            contents=static_contents,
+            ttl=self.config.ttl,
+        )
+
+        try:
+            created = await asyncio.to_thread(
+                caches_api.create,
+                model=model,
+                config=cache_cfg,
+            )
+            name = getattr(created, "name", None)
+            if isinstance(name, str) and name:
+                self.cached_content_name = name
+                logger.info("Context Cache creado en Gemini: %s", name)
+                return name
+        except Exception as exc:
+            logger.info(
+                "Context Caching no aplicado (se usará configuración inline): %s",
+                exc,
+            )
+        return None
+
+    def build_generate_config(
+        self,
+        system_instruction: str,
+        tools: list[types.Tool],
+        temperature: float = 0.1,
+    ) -> types.GenerateContentConfig:
+        """Construye ``GenerateContentConfig`` usando ``cached_content`` si está disponible."""
+        if self.cached_content_name:
+            return types.GenerateContentConfig(
+                cached_content=self.cached_content_name,
+                temperature=temperature,
+            )
+        return types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            tools=tools or None,
+            temperature=temperature,
+        )
+
+
+ConfirmationHandler = Callable[[dict[str, Any]], bool | Awaitable[bool]]
+
+
+@dataclass
+class OrchestrationResult:
+    """Resultado completo de una interacción con Gemini + herramientas MCP."""
+
+    response_text: str
+    tool_calls_executed: list[dict[str, Any]] = field(default_factory=list)
+    cached_content_name: str | None = None
+    turns: int = 0
+
+
+def _parse_mcp_call_tool_result(result: Any) -> dict[str, Any]:
+    structured = getattr(result, "structuredContent", None)
+    if isinstance(structured, dict):
+        if "result" in structured and len(structured) == 1 and isinstance(structured["result"], dict):
+            return structured["result"]
+        return structured
+
+    content = getattr(result, "content", None) or []
+    texts: list[str] = []
+    for item in content:
+        txt = getattr(item, "text", None)
+        if isinstance(txt, str):
+            texts.append(txt)
+    joined = "\n".join(texts).strip()
+    if joined:
+        try:
+            parsed = json.loads(joined)
+            if isinstance(parsed, dict):
+                return parsed
+            return {"result": parsed}
+        except json.JSONDecodeError:
+            return {"text": joined}
+    return {"isError": bool(getattr(result, "isError", False))}
+
+
+def _extract_function_calls(response: Any) -> list[Any]:
+    direct = getattr(response, "function_calls", None)
+    if direct:
+        return list(direct)
+    calls: list[Any] = []
+    for cand in getattr(response, "candidates", None) or []:
+        content = getattr(cand, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                calls.append(fc)
+    return calls
+
+
+def _extract_response_content(response: Any) -> types.Content | None:
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        content = getattr(candidates[0], "content", None)
+        if content is not None:
+            return content
+    return None
+
+
+class MSProjectGeminiOrchestrator:
+    """Orquestador de ``google-genai`` (``gemini-2.0-flash``) sobre sesión MCP ``stdio``."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = DEFAULT_GEMINI_MODEL,
+        genai_client: Any | None = None,
+        quota_controller: GeminiQuotaController | None = None,
+        cache_manager: ContextCacheManager | None = None,
+        system_instruction: str = DEFAULT_SYSTEM_INSTRUCTION,
+        server_command: str | None = None,
+        server_args: list[str] | None = None,
+        server_env: dict[str, str] | None = None,
+    ) -> None:
+        self.model = model
+        self.system_instruction = system_instruction
+        self.quota_controller = quota_controller or GeminiQuotaController()
+        self.cache_manager = cache_manager or ContextCacheManager()
+        self.server_command = server_command or sys.executable
+        self.server_args = server_args or ["-m", "msproject_mcp.server"]
+        self.server_env = server_env
+
+        if genai_client is not None:
+            self._client = genai_client
+        else:
+            resolved_key = api_key or os.environ.get("GEMINI_API_KEY")
+            if not resolved_key:
+                raise ValueError(
+                    "Falta la variable de entorno GEMINI_API_KEY para inicializar google-genai."
+                )
+            self._client = genai.Client(api_key=resolved_key)
+
+    async def run_prompt(
+        self,
+        prompt: str,
+        max_turns: int = 8,
+        confirmation_handler: ConfirmationHandler | None = None,
+        static_cache_context: list[Any] | None = None,
+    ) -> OrchestrationResult:
+        """Abre una sesión MCP ``stdio`` contra ``msproject_mcp.server`` y ejecuta la consulta."""
+        env = dict(os.environ)
+        if self.server_env:
+            env.update(self.server_env)
+
+        server_params = StdioServerParameters(
+            command=self.server_command,
+            args=self.server_args,
+            env=env,
+        )
+        async with stdio_client(server_params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                return await self.run_with_session(
+                    session=session,
+                    prompt=prompt,
+                    max_turns=max_turns,
+                    confirmation_handler=confirmation_handler,
+                    static_cache_context=static_cache_context,
+                )
+
+    async def run_with_session(
+        self,
+        session: Any,
+        prompt: str,
+        max_turns: int = 8,
+        confirmation_handler: ConfirmationHandler | None = None,
+        static_cache_context: list[Any] | None = None,
+    ) -> OrchestrationResult:
+        """Ejecuta el bucle de razonamiento y tool-calling sobre una ``ClientSession`` activa."""
+        tools_result = await session.list_tools()
+        mcp_tools = getattr(tools_result, "tools", tools_result)
+        gemini_tools = mcp_tools_to_gemini_tools(mcp_tools)
+
+        cached_name = await self.cache_manager.prepare_cache(
+            client=self._client,
+            model=self.model,
+            system_instruction=self.system_instruction,
+            tools=gemini_tools,
+            static_contents=static_cache_context,
+        )
+        gen_config = self.cache_manager.build_generate_config(
+            system_instruction=self.system_instruction,
+            tools=gemini_tools,
+        )
+
+        contents: list[Any] = [
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=prompt)],
+            )
+        ]
+        executed_calls: list[dict[str, Any]] = []
+        turns = 0
+
+        for _ in range(max_turns):
+            turns += 1
+            estimated_tokens = estimate_prompt_tokens(
+                contents,
+                system_instruction=None if cached_name else self.system_instruction,
+            )
+
+            async def _invoke_model() -> Any:
+                return await asyncio.to_thread(
+                    self._client.models.generate_content,
+                    model=self.model,
+                    contents=contents,
+                    config=gen_config,
+                )
+
+            response = await self.quota_controller.execute_with_retry(
+                _invoke_model,
+                estimated_tokens=estimated_tokens,
+            )
+            model_content = _extract_response_content(response)
+            if model_content is not None:
+                contents.append(model_content)
+
+            function_calls = _extract_function_calls(response)
+            if not function_calls:
+                text = getattr(response, "text", None) or ""
+                return OrchestrationResult(
+                    response_text=text,
+                    tool_calls_executed=executed_calls,
+                    cached_content_name=cached_name,
+                    turns=turns,
+                )
+
+            response_parts: list[types.Part] = []
+            for fc in function_calls:
+                tool_name = str(getattr(fc, "name", ""))
+                tool_args = dict(getattr(fc, "args", None) or {})
+                raw_result = await session.call_tool(tool_name, arguments=tool_args)
+                parsed_result = _parse_mcp_call_tool_result(raw_result)
+                executed_calls.append(
+                    {
+                        "name": tool_name,
+                        "args": tool_args,
+                        "result": parsed_result,
+                    }
+                )
+
+                # Si se dispara la compuerta Human-in-the-Loop y hay manejador interactivo
+                if (
+                    tool_name == "crear_tarea_ms_project"
+                    and parsed_result.get("status") == "pending_confirmation"
+                    and confirmation_handler is not None
+                ):
+                    decision = confirmation_handler(
+                        parsed_result.get("proposed_action", tool_args)
+                    )
+                    approved = (
+                        await decision
+                        if asyncio.iscoroutine(decision)
+                        else bool(decision)
+                    )
+                    if approved:
+                        confirmed_args = {**tool_args, "confirmado": True}
+                        confirmed_raw = await session.call_tool(
+                            tool_name, arguments=confirmed_args
+                        )
+                        parsed_result = _parse_mcp_call_tool_result(confirmed_raw)
+                        executed_calls.append(
+                            {
+                                "name": tool_name,
+                                "args": confirmed_args,
+                                "result": parsed_result,
+                            }
+                        )
+                    else:
+                        parsed_result = {
+                            "status": "cancelled_by_user",
+                            "message": "El usuario canceló la creación de la tarea en MS Project.",
+                            "proposed_action": parsed_result.get("proposed_action"),
+                        }
+
+                response_parts.append(
+                    types.Part.from_function_response(
+                        name=tool_name,
+                        response=parsed_result,
+                    )
+                )
+
+            contents.append(types.Content(role="user", parts=response_parts))
+
+        return OrchestrationResult(
+            response_text=(
+                "Se alcanzó el límite máximo de turnos de llamadas a herramientas MCP."
+            ),
+            tool_calls_executed=executed_calls,
+            cached_content_name=cached_name,
+            turns=turns,
+        )
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    """Punto de entrada CLI de ejemplo para consultar el puente MCP con Gemini."""
+    parser = argparse.ArgumentParser(
+        description="Cliente orquestador Gemini 2.0 Flash para MS Project MCP."
+    )
+    parser.add_argument(
+        "prompt",
+        help="Instrucción en lenguaje natural para calcular o consultar en MS Project / Excel.",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_GEMINI_MODEL,
+        help=f"Modelo Gemini a usar (por defecto {DEFAULT_GEMINI_MODEL}).",
+    )
+    parser.add_argument(
+        "--auto-confirm",
+        action="store_true",
+        help="Solicita confirmación interactiva por terminal ante acciones Human-in-the-Loop.",
+    )
+    args = parser.parse_args(argv)
+
+    def _terminal_confirm(proposed: dict[str, Any]) -> bool:
+        sys.stderr.write(
+            f"\n[CONFIRMACIÓN REQUERIDA] Acción propuesta: {json.dumps(proposed, ensure_ascii=False)}\n"
+            "¿Autorizas ejecutar esta modificación en MS Project? [s/N]: "
+        )
+        sys.stderr.flush()
+        answer = input().strip().lower()
+        return answer in ("s", "si", "sí", "y", "yes")
+
+    orchestrator = MSProjectGeminiOrchestrator(model=args.model)
+    result = asyncio.run(
+        orchestrator.run_prompt(
+            prompt=args.prompt,
+            confirmation_handler=_terminal_confirm if args.auto_confirm else None,
+        )
+    )
+    sys.stdout.write(result.response_text + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli_main())

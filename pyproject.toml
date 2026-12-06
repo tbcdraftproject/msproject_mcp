@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "msproject-mcp"
+version = "0.1.0"
+description = "Servidor MCP para Microsoft Project con motor de cálculo auxiliar en Excel (formualizer) y cliente Google Gemini."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "TBC Draft Project" },
+]
+keywords = ["mcp", "microsoft-project", "excel", "formualizer", "gemini", "com"]
+dependencies = [
+    "mcp[cli]>=1.8.0,<2.0.0",
+    "pywin32>=306; sys_platform == 'win32'",
+    "formualizer>=0.1.0",
+    "google-genai>=1.0.0",
+    "pydantic>=2.7.0",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+msproject-mcp = "msproject_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/msproject_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra"
