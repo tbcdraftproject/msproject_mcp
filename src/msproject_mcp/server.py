@@ -32,9 +32,12 @@ mcp = FastMCP(
     "MSProject_Gemini_Bridge",
     instructions=(
         "Puente MCP entre Microsoft Project y un motor de cálculo presupuestario "
-        "en Excel (formualizer). Antes de ejecutar crear_tarea_ms_project con "
-        "confirmado=True, solicita primero una vista previa con confirmado=False "
-        "y obtén autorización explícita del usuario."
+        "en Excel (formualizer). Permite calcular duraciones/costes en Excel, "
+        "generar informes de evolución de producción mensual (Curva S con exportación "
+        "a xlsx/csv/markdown), consultar carga de trabajo y sobreasignaciones de "
+        "recursos, y crear tareas en MS Project. Antes de ejecutar "
+        "crear_tarea_ms_project con confirmado=True, solicita primero una vista "
+        "previa con confirmado=False y obtén autorización explícita del usuario."
     ),
 )
 
@@ -245,6 +248,178 @@ def generar_informe_estado_proyecto() -> str:
     return _build_project_status_json()
 
 
+@mcp.tool()
+def generar_informe_evolucion_produccion_mensual(
+    fecha_inicio: str | None = None,
+    fecha_fin: str | None = None,
+    capitulo_id: int | None = None,
+    incluir_desglose_tareas: bool = False,
+    formato_exportacion: Literal["ninguno", "xlsx", "csv", "markdown"] = "ninguno",
+    ruta_archivo_salida: str | None = None,
+) -> dict[str, Any]:
+    """Genera el informe de evolución de producción mensual y Curva S de MS Project.
+
+    Extrae las series temporales mensuales desde Microsoft Project (usando
+    ``TimeScaleData`` vía COM cuando está disponible o prorrateo por días
+    laborables) calculando producción planificada mensual y acumulada, línea base,
+    producción ejecutada (Valor Ganado / EV), coste real (AC), desviaciones,
+    índices SPI/CPI acumulados y horas de trabajo. Opcionalmente exporta el
+    informe a ``.xlsx``, ``.csv`` o ``.md``.
+
+    Args:
+        fecha_inicio: Mes o fecha inicial del horizonte (ej. ``'2026-06'`` o ``'2026-06-01'``).
+        fecha_fin: Mes o fecha final del horizonte (ej. ``'2026-12'`` o ``'2026-12-31'``).
+        capitulo_id: ID de una tarea resumen (capítulo) o tarea individual para
+            acotar el análisis a esa rama del cronograma.
+        incluir_desglose_tareas: Si es ``True``, incluye en cada mes el detalle de
+            contribución de cada tarea activa.
+        formato_exportacion: Exporta opcionalmente el resultado a disco en
+            ``'xlsx'``, ``'csv'`` o ``'markdown'`` (por defecto ``'ninguno'``).
+        ruta_archivo_salida: Ruta destino personalizada cuando se exporta a archivo.
+
+    Returns:
+        Diccionario JSON estructurado con totales, mes pico, serie mensual Curva S
+        y ruta del archivo exportado si aplica.
+    """
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_monthly_production_report(
+            fecha_inicio=fecha_inicio,
+            fecha_fin=fecha_fin,
+            capitulo_id=capitulo_id,
+            incluir_desglose_tareas=incluir_desglose_tareas,
+            formato_exportacion=formato_exportacion,
+            ruta_archivo_salida=ruta_archivo_salida,
+        )
+        return report.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Error controlado generando informe de producción mensual: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en generar_informe_evolucion_produccion_mensual")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def consultar_carga_trabajo_recursos(
+    tipo_recurso: Literal["trabajo", "material", "coste", "todos"] = "trabajo",
+    solo_sobreasignados: bool = False,
+    grupo: str | None = None,
+    escala_temporal: Literal["mensual", "semanal", "ninguna"] = "mensual",
+    fecha_inicio: str | None = None,
+    fecha_fin: str | None = None,
+) -> dict[str, Any]:
+    """Consulta la carga de trabajo, capacidad disponible y sobreasignaciones de recursos.
+
+    Inspecciona el catálogo de recursos del proyecto activo y sus asignaciones
+    (protegiendo automáticamente los atributos no válidos en recursos materiales
+    o de coste), calculando horas asignadas, reales, restantes, capacidad
+    disponible, porcentaje de utilización, coste y evolución temporal.
+
+    Args:
+        tipo_recurso: Filtra por ``'trabajo'`` (personas/maquinaria), ``'material'``,
+            ``'coste'`` o ``'todos'``.
+        solo_sobreasignados: Si es ``True``, devuelve únicamente recursos con
+            sobreasignación detectada.
+        grupo: Nombre de grupo de recursos opcional para filtrar (insensible a
+            mayúsculas y acentos).
+        escala_temporal: Granularidad de la serie de ocupación: ``'mensual'``,
+            ``'semanal'`` o ``'ninguna'``.
+        fecha_inicio: Fecha o mes inicial opcional del análisis (``'YYYY-MM'`` o ``'YYYY-MM-DD'``).
+        fecha_fin: Fecha o mes final opcional del análisis.
+
+    Returns:
+        Diccionario JSON con métricas agregadas del equipo y el detalle por recurso.
+    """
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_resource_workload(
+            tipo_recurso=tipo_recurso,
+            solo_sobreasignados=solo_sobreasignados,
+            grupo=grupo,
+            escala_temporal=escala_temporal,
+            fecha_inicio=fecha_inicio,
+            fecha_fin=fecha_fin,
+        )
+        return report.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Error controlado consultando carga de trabajo de recursos: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en consultar_carga_trabajo_recursos")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def consultar_detalle_asignaciones_recurso(
+    recurso_id: int | None = None,
+    nombre_recurso: str | None = None,
+    escala_temporal: Literal["mensual", "semanal", "diaria"] = "mensual",
+    fecha_inicio: str | None = None,
+    fecha_fin: str | None = None,
+    solo_tareas_pendientes: bool = False,
+) -> dict[str, Any]:
+    """Consulta las tareas asignadas y los cuellos de botella temporales de un recurso.
+
+    Permite localizar el recurso por ID o nombre y obtener todas sus asignaciones
+    (unidades, horas planificadas/reales/restantes, coste, criticidad) junto con
+    los periodos exactos donde está sobreasignado y las tareas concurrentes.
+
+    Args:
+        recurso_id: ID numérico del recurso en Microsoft Project.
+        nombre_recurso: Nombre completo o fragmento único del recurso si no se
+            indica ``recurso_id``.
+        escala_temporal: Granularidad de análisis temporal: ``'mensual'``,
+            ``'semanal'`` o ``'diaria'``.
+        fecha_inicio: Fecha o mes inicial opcional para el perfil temporal.
+        fecha_fin: Fecha o mes final opcional para el perfil temporal.
+        solo_tareas_pendientes: Si es ``True``, devuelve únicamente asignaciones
+            con trabajo restante pendiente.
+
+    Returns:
+        Diccionario JSON con el resumen del recurso, sus asignaciones y la lista
+        de ``overallocated_periods`` con las tareas concurrentes en cada periodo.
+    """
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_resource_assignments_detail(
+            recurso_id=recurso_id,
+            nombre_recurso=nombre_recurso,
+            escala_temporal=escala_temporal,
+            fecha_inicio=fecha_inicio,
+            fecha_fin=fecha_fin,
+            solo_tareas_pendientes=solo_tareas_pendientes,
+        )
+        return report.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Error controlado consultando asignaciones de recurso: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en consultar_detalle_asignaciones_recurso")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
 @mcp.resource(
     "project://estado/resumen",
     name="Resumen Ejecutivo de Microsoft Project",
@@ -254,6 +429,60 @@ def generar_informe_estado_proyecto() -> str:
 def obtener_resumen_estado_proyecto() -> str:
     """Recurso MCP estático de solo lectura con el informe de estado del proyecto."""
     return _build_project_status_json()
+
+
+@mcp.resource(
+    "project://produccion/mensual",
+    name="Evolución de Producción Mensual",
+    description="Curva S y serie mensual de producción planificada, ejecutada y coste real del proyecto activo.",
+    mime_type="application/json",
+)
+def obtener_informe_produccion_mensual_recurso() -> str:
+    """Recurso MCP de solo lectura con la evolución mensual de producción."""
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_monthly_production_report()
+        return json.dumps(report.model_dump(mode="json"), ensure_ascii=False)
+    except MSProjectAdapterError as exc:
+        logger.warning("Error leyendo recurso project://produccion/mensual: %s", exc.message)
+        return json.dumps(exc.to_error_dict(), ensure_ascii=False)
+    except Exception as exc:
+        logger.exception("Error inesperado en project://produccion/mensual")
+        return json.dumps(
+            {
+                "status": "error",
+                "error_code": "unexpected_msproject_error",
+                "message": str(exc),
+            },
+            ensure_ascii=False,
+        )
+
+
+@mcp.resource(
+    "project://recursos/carga",
+    name="Carga de Trabajo de Recursos",
+    description="Resumen de ocupación, capacidad y sobreasignación de los recursos de trabajo del proyecto activo.",
+    mime_type="application/json",
+)
+def obtener_carga_recursos_recurso() -> str:
+    """Recurso MCP de solo lectura con la carga de trabajo de recursos."""
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_resource_workload()
+        return json.dumps(report.model_dump(mode="json"), ensure_ascii=False)
+    except MSProjectAdapterError as exc:
+        logger.warning("Error leyendo recurso project://recursos/carga: %s", exc.message)
+        return json.dumps(exc.to_error_dict(), ensure_ascii=False)
+    except Exception as exc:
+        logger.exception("Error inesperado en project://recursos/carga")
+        return json.dumps(
+            {
+                "status": "error",
+                "error_code": "unexpected_msproject_error",
+                "message": str(exc),
+            },
+            ensure_ascii=False,
+        )
 
 
 def main(argv: list[str] | None = None) -> None:

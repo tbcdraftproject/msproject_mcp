@@ -25,6 +25,12 @@ def configure_stderr_logging(
     íntegramente para mensajes JSON-RPC; cualquier salida accidental a ``stdout``
     corrompería el protocolo.
     """
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     logger = logging.getLogger(logger_name)
     logger.setLevel(level)
     logger.propagate = False

@@ -7,7 +7,7 @@ name = "msproject-mcp"
 version = "0.1.0"
 description = "Servidor MCP para Microsoft Project con motor de cálculo auxiliar en Excel (formualizer) y cliente Google Gemini."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
     { name = "TBC Draft Project" },

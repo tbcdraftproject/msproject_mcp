@@ -11,15 +11,17 @@ msproject_mcp/
 ├── data/
 │   └── 216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm
 ├── src/msproject_mcp/
-│   ├── __init__.py          # Versión y logging exclusivo a sys.stderr
-│   ├── server.py            # Servidor FastMCP ("MSProject_Gemini_Bridge"), tools y resource
+│   ├── __init__.py          # Versión y logging UTF-8 exclusivo a sys.stderr
+│   ├── server.py            # Servidor FastMCP ("MSProject_Gemini_Bridge"), tools y resources
 │   ├── excel_engine.py      # Motor en memoria con formualizer (cálculo y captura de errores)
+│   ├── analytics.py         # Modelos Curva S mensual, carga de recursos y exportadores xlsx/csv/md
 │   ├── project_adapter.py   # ProjectAdapterProtocol, DesktopCOMAdapter (pywin32) y ProjectOnlineCSOMAdapter
 │   └── gemini_client.py     # Cliente google-genai (gemini-2.0-flash), cuotas 15 RPM/1M TPM y Context Caching
 └── tests/
     ├── conftest.py
     ├── test_excel_engine.py
     ├── test_project_adapter.py
+    ├── test_reports_and_resources.py
     ├── test_server.py
     └── test_gemini_client.py
 ```
@@ -47,25 +49,29 @@ El repositorio incluye el presupuesto real en `data/216_2023.CON_PRESUPUESTO_Con
 | Tool | `calcular_parametros_tarea_excel(hoja, parametros_entrada)` | Muta celdas en memoria, ejecuta `recalc()` con `formualizer` y devuelve `duracion_dias`, `coste` (con CI) y `coste_pem`. |
 | Tool | `crear_tarea_ms_project(nombre, duracion_dias, predecesora_id=None, confirmado=False, coste=None)` | Añade la tarea al `ActiveProject` y vincula predecesora (`LinkPredecessors()`). Con `confirmado=False` **no modifica el plan** y exige confirmación explícita (Human-in-the-Loop). |
 | Tool | `generar_informe_estado_proyecto()` | Agrega métricas en Python (total tareas sin resúmenes, completadas, avance ponderado, coste total y ruta crítica) devolviendo un JSON compacto. |
+| Tool | `generar_informe_evolucion_produccion_mensual(fecha_inicio=None, fecha_fin=None, capitulo_id=None, incluir_desglose_tareas=False, formato_exportacion="ninguno", ruta_archivo_salida=None)` | Genera la Curva S mensual (`TimeScaleData` o prorrateo laboral) con producción planificada, línea base, valor ganado (EV), coste real (AC), SPI/CPI y exportación opcional a `.xlsx`, `.csv` o `.md`. |
+| Tool | `consultar_carga_trabajo_recursos(tipo_recurso="trabajo", solo_sobreasignados=False, grupo=None, escala_temporal="mensual", fecha_inicio=None, fecha_fin=None)` | Consulta ocupación horaria, capacidad disponible, sobreasignaciones y desglose mensual/semanal del equipo y maquinaria. |
+| Tool | `consultar_detalle_asignaciones_recurso(recurso_id=None, nombre_recurso=None, escala_temporal="mensual", fecha_inicio=None, fecha_fin=None, solo_tareas_pendientes=False)` | Inspecciona tareas asignadas, trabajo restante y periodos exactos de cuello de botella con tareas concurrentes para un recurso. |
 | Resource | `project://estado/resumen` | Recurso estático de solo lectura (`application/json`) con el resumen ejecutivo del proyecto activo. |
+| Resource | `project://produccion/mensual` | Recurso estático de solo lectura (`application/json`) con la evolución mensual de producción y Curva S. |
+| Resource | `project://recursos/carga` | Recurso estático de solo lectura (`application/json`) con la carga de trabajo y sobreasignación de recursos. |
 
 ## Requisitos e Instalación
 
-- **Python 3.11+**
-- **uv** (recomendado) o `pip`
+- **Python 3.10+**
+- **uv** o **pip** (`venv`)
 - En **Windows** (para automatización COM local): Microsoft Project Desktop instalado (`pywin32` se instala automáticamente mediante marcador de plataforma `sys_platform == 'win32'`).
 
 ```bash
-# Clonar e instalar dependencias con uv
+# Opción 1: con uv
 uv sync
 ```
 
-O con `pip` tradicional:
+O con `pip` tradicional (por ejemplo en PowerShell de Windows):
 
-```bash
+```powershell
 python -m venv .venv
-source .venv/bin/activate  # En Windows: .venv\Scripts\activate
-pip install -e .
+.\.venv\Scripts\pip.exe install -e .
 ```
 
 ## Variables de Entorno
@@ -77,6 +83,8 @@ pip install -e .
 | `MSPROJECT_MCP_TRANSPORT` | No | `stdio` | Transporte MCP (`stdio`, `streamable-http` o `sse`). |
 | `MSPROJECT_MCP_HOST` | No | `127.0.0.1` | Host cuando se usa `streamable-http`. |
 | `MSPROJECT_MCP_PORT` | No | `8000` | Puerto cuando se usa `streamable-http`. |
+| `MSPROJECT_ALLOW_DISPATCH_FALLBACK` | No | `1` | Con `0`/`false`, conecta solo a instancias ya abiertas (`GetActiveObject`) sin abrir una nueva vía `Dispatch`. |
+| `MSPROJECT_DISABLE_COM` | No | `0` | Con `1`/`true`, deshabilita llamadas COM reales (útil en tests automatizados en Windows). |
 
 ## Ejecución del Servidor y Cliente Gemini
 
@@ -84,8 +92,8 @@ pip install -e .
 
 ```bash
 uv run msproject-mcp
-# o bien:
-uv run python -m msproject_mcp.server
+# o en Windows sin uv:
+.\.venv\Scripts\python.exe -m msproject_mcp.server
 ```
 
 Para prepararlo en modo HTTP (`streamable-http`):
@@ -94,14 +102,14 @@ Para prepararlo en modo HTTP (`streamable-http`):
 uv run python -m msproject_mcp.server --transport streamable-http --host 127.0.0.1 --port 8000
 ```
 
-> **Nota de transporte**: todos los logs del servidor se escriben exclusivamente hacia `sys.stderr` para mantener limpio el canal JSON-RPC en `sys.stdout`.
+> **Nota de transporte**: todos los logs del servidor se escriben exclusivamente hacia `sys.stderr` (en UTF-8) para mantener limpio el canal JSON-RPC en `sys.stdout`.
 
 ### 2. Ejecutar el Cliente Orquestador Gemini (`gemini-2.0-flash`)
 
 ```bash
 export GEMINI_API_KEY="tu_clave_de_gemini"
 uv run python -m msproject_mcp.gemini_client \
-  "Calcula duración y coste de la partida C301c1a en PBL con rendimiento 10 ud/día y prepara su alta en MS Project." \
+  "Genera el informe de evolución de producción mensual y revisa si hay recursos sobreasignados en el plan." \
   --auto-confirm
 ```
 
@@ -109,10 +117,12 @@ uv run python -m msproject_mcp.gemini_client \
 
 ### Suite automatizada (`pytest`)
 
-Las pruebas ejecutan `formualizer` real contra el archivo `.xlsm`, mockean COM para entornos CI sin Microsoft Project, verifican el transporte `stdio` extremo a extremo con `ClientSession`, y prueban el limitador de cuotas (`15 RPM / 1M TPM`) y `Context Caching` de Gemini:
+Las pruebas ejecutan `formualizer` real contra el archivo `.xlsm`, mockean COM para entornos CI sin Microsoft Project, verifican informes de producción mensual (incluyendo exportación `.xlsx`, `.csv` y `.md`) y carga de trabajo de recursos, prueban el transporte `stdio` extremo a extremo con `ClientSession`, y validan el limitador de cuotas (`15 RPM / 1M TPM`) y `Context Caching` de Gemini:
 
 ```bash
 uv run pytest -v
+# o en Windows con venv:
+.\.venv\Scripts\pytest.exe -v
 ```
 
 ### Guía de prueba interactiva con MCP Inspector (`mcp dev`)
@@ -122,11 +132,13 @@ uv run pytest -v
 
    ```bash
    uv run mcp dev src/msproject_mcp/server.py
+   # o en Windows con venv:
+   .\.venv\Scripts\mcp.exe dev src/msproject_mcp/server.py
    ```
 
 3. Abre la URL local que imprime MCP Inspector en tu navegador, pulsa **Connect** (transporte `STDIO`).
 4. En la pestaña **Tools**:
-   - Prueba `calcular_parametros_tarea_excel` con:
+   - Prueba `calcular_parametros_tarea_excel`:
      ```json
      {
        "hoja": "PBL ",
@@ -136,7 +148,21 @@ uv run pytest -v
        }
      }
      ```
-     Comprueba que devuelve `duracion_dias: 13.5`, `coste: 1772.55` y `coste_pem: 1672.65`.
-   - Prueba `crear_tarea_ms_project` primero con `confirmado: false` para verificar la respuesta `pending_confirmation`, y en Windows con MS Project abierto repite con `confirmado: true`.
-   - Prueba `generar_informe_estado_proyecto` para obtener el JSON ejecutivo o un error controlado si MS Project no está abierto.
-5. En la pestaña **Resources**, selecciona `project://estado/resumen` para validar la lectura directa de solo lectura.
+   - Prueba `generar_informe_evolucion_produccion_mensual` (exportando opcionalmente a Excel):
+     ```json
+     {
+       "incluir_desglose_tareas": true,
+       "formato_exportacion": "xlsx"
+     }
+     ```
+   - Prueba `consultar_carga_trabajo_recursos` para detectar sobreasignaciones:
+     ```json
+     {
+       "tipo_recurso": "trabajo",
+       "solo_sobreasignados": false,
+       "escala_temporal": "mensual"
+     }
+     ```
+   - Prueba `consultar_detalle_asignaciones_recurso` pasando `recurso_id` o `nombre_recurso` (por ejemplo `"Jefe de Obra"`).
+   - Prueba `crear_tarea_ms_project` primero con `confirmado: false` para verificar `pending_confirmation`, y repite con `confirmado: true` para escribir en el `.mpp` activo.
+5. En la pestaña **Resources**, inspecciona `project://estado/resumen`, `project://produccion/mensual` y `project://recursos/carga`.

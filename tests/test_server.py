@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -106,8 +107,9 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
         command=sys.executable,
         args=["-m", "msproject_mcp.server"],
         env={
+            **os.environ,
             "MSPROJECT_EXCEL_PATH": str(xlsm_path),
-            "PATH": "",
+            "MSPROJECT_DISABLE_COM": "1",
         },
     )
 
@@ -122,11 +124,18 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 "calcular_parametros_tarea_excel",
                 "crear_tarea_ms_project",
                 "generar_informe_estado_proyecto",
+                "generar_informe_evolucion_produccion_mensual",
+                "consultar_carga_trabajo_recursos",
+                "consultar_detalle_asignaciones_recurso",
             }
 
             resources_res = await session.list_resources()
             resource_uris = {str(r.uri) for r in resources_res.resources}
-            assert "project://estado/resumen" in resource_uris
+            assert {
+                "project://estado/resumen",
+                "project://produccion/mensual",
+                "project://recursos/carga",
+            }.issubset(resource_uris)
 
             # Llamada real a calcular_parametros_tarea_excel vía JSON-RPC stdio
             calc_call = await session.call_tool(
@@ -158,12 +167,23 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             assert hitl_payload["status"] == "pending_confirmation"
             assert hitl_payload["requires_user_confirmation"] is True
 
-            # En Linux sin MS Project, debe devolver error JSON limpio sin romper stdio
-            status_call = await session.call_tool("generar_informe_estado_proyecto", arguments={})
-            status_payload = json.loads(status_call.content[0].text)
-            assert status_payload["status"] == "error"
-            assert status_payload["error_code"] == "msproject_not_running"
+            # Sin COM activo, todas las herramientas MS Project devuelven JSON de error limpio
+            for tool_name, tool_args in [
+                ("generar_informe_estado_proyecto", {}),
+                ("generar_informe_evolucion_produccion_mensual", {}),
+                ("consultar_carga_trabajo_recursos", {}),
+                ("consultar_detalle_asignaciones_recurso", {"recurso_id": 1}),
+            ]:
+                call_res = await session.call_tool(tool_name, arguments=tool_args)
+                payload = json.loads(call_res.content[0].text)
+                assert payload["status"] == "error"
+                assert payload["error_code"] == "msproject_not_running"
 
-            read_res = await session.read_resource("project://estado/resumen")
-            res_payload = json.loads(read_res.contents[0].text)
-            assert res_payload["status"] == "error"
+            for uri in (
+                "project://estado/resumen",
+                "project://produccion/mensual",
+                "project://recursos/carga",
+            ):
+                read_res = await session.read_resource(uri)
+                res_payload = json.loads(read_res.contents[0].text)
+                assert res_payload["status"] == "error"

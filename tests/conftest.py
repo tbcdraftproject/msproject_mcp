@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,80 @@ FakeCOMError.__name__ = "com_error"
 
 
 @dataclass
+class FakeTimeScaleValue:
+    """Simula un objeto ``TimeScaleValue`` de MS Project COM."""
+
+    StartDate: datetime | str
+    EndDate: datetime | str
+    Value: Any
+
+
+@dataclass
+class FakeCOMAssignment:
+    """Simula un objeto ``MSProject.Assignment``."""
+
+    UniqueID: int
+    TaskID: int
+    TaskName: str
+    ResourceID: int
+    ResourceName: str
+    Units: float = 1.0
+    Work: float = 480.0
+    ActualWork: float = 0.0
+    RemainingWork: float | None = None
+    PercentWorkComplete: float | None = None
+    Cost: float = 0.0
+    ActualCost: float = 0.0
+    Start: str = "2026-06-01T08:00:00"
+    Finish: str = "2026-06-05T17:00:00"
+
+
+@dataclass
+class FakeCOMResource:
+    """Simula un objeto ``MSProject.Resource`` (soporta Work, Material y error COM 1101)."""
+
+    ID: int
+    UniqueID: int
+    Name: str
+    Type: int = 0
+    Group: str = ""
+    MaxUnits: Any = 1.0
+    PeakUnits: Any = 0.0
+    Overallocated: bool = False
+    Work: float = 0.0
+    ActualWork: float = 0.0
+    RemainingWork: float | None = None
+    OvertimeWork: float = 0.0
+    Cost: float = 0.0
+    ActualCost: float = 0.0
+    RemainingCost: float | None = None
+    Start: str | None = None
+    Finish: str | None = None
+    Assignments: list[FakeCOMAssignment | None] = field(default_factory=list)
+    timescale_map: dict[tuple[int, int], list[FakeTimeScaleValue]] | None = None
+    raise_on_max_units: bool = False
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in ("MaxUnits", "PeakUnits") and object.__getattribute__(
+            self, "raise_on_max_units"
+        ):
+            raise FakeCOMError(1101, "Property not applicable to material resource")
+        return object.__getattribute__(self, name)
+
+    def TimeScaleData(
+        self,
+        start_dt: Any,
+        end_dt: Any,
+        data_type: int,
+        timescale_unit: int,
+    ) -> list[FakeTimeScaleValue]:
+        ts_map = object.__getattribute__(self, "timescale_map")
+        if ts_map is None:
+            raise NotImplementedError("TimeScaleData no configurado en este mock")
+        return list(ts_map.get((int(data_type), int(timescale_unit)), []))
+
+
+@dataclass
 class FakeCOMTask:
     """Representa un objeto COM ``MSProject.Task`` simulado."""
 
@@ -33,11 +108,19 @@ class FakeCOMTask:
     Duration: float = 480.0
     PercentComplete: float = 0.0
     Cost: float = 0.0
+    BaselineCost: float = 0.0
+    ActualCost: float = 0.0
+    BCWP: float = 0.0
+    Work: float = 0.0
+    ActualWork: float = 0.0
     Critical: bool = False
     Summary: bool = False
+    OutlineLevel: int = 1
     Start: str = "2026-06-01T08:00:00"
     Finish: str = "2026-06-01T17:00:00"
     Predecessors: str = ""
+    Assignments: list[FakeCOMAssignment | None] = field(default_factory=list)
+    timescale_map: dict[tuple[int, int], list[FakeTimeScaleValue]] | None = None
     linked_predecessor_ids: list[int] = field(default_factory=list)
 
     def LinkPredecessors(self, pred_task: FakeCOMTask) -> None:
@@ -45,6 +128,17 @@ class FakeCOMTask:
         if pred_id not in self.linked_predecessor_ids:
             self.linked_predecessor_ids.append(pred_id)
         self.Predecessors = ",".join(str(i) for i in self.linked_predecessor_ids)
+
+    def TimeScaleData(
+        self,
+        start_dt: Any,
+        end_dt: Any,
+        data_type: int,
+        timescale_unit: int,
+    ) -> list[FakeTimeScaleValue]:
+        if self.timescale_map is None:
+            raise NotImplementedError("TimeScaleData no configurado en este mock")
+        return list(self.timescale_map.get((int(data_type), int(timescale_unit)), []))
 
 
 class FakeCOMTasksCollection:
@@ -79,10 +173,18 @@ class FakeCOMProject:
         name: str = "Metro_Granada_Churriana.mpp",
         hours_per_day: float = 8.0,
         tasks: list[FakeCOMTask | None] | None = None,
+        resources: list[FakeCOMResource | None] | None = None,
+        start: str = "2026-06-01T08:00:00",
+        finish: str = "2026-08-31T17:00:00",
+        project_summary_task: FakeCOMTask | None = None,
     ) -> None:
         self.Name = name
         self.HoursPerDay = hours_per_day
         self.Tasks = FakeCOMTasksCollection(tasks)
+        self.Resources = list(resources or [])
+        self.Start = start
+        self.Finish = finish
+        self.ProjectSummaryTask = project_summary_task
 
 
 class FakeCOMApplication:
@@ -107,6 +209,68 @@ def excel_engine(xlsm_path: Path) -> ExcelCalculationEngine:
 
 @pytest.fixture()
 def sample_com_project() -> FakeCOMProject:
+    asg_jefe_t2 = FakeCOMAssignment(
+        UniqueID=5001,
+        TaskID=2,
+        TaskName="Desmontaje de señal vertical",
+        ResourceID=1,
+        ResourceName="Jefe de Obra",
+        Units=1.0,
+        Work=4800.0,  # 80 h
+        ActualWork=4800.0,  # 80 h
+        RemainingWork=0.0,
+        PercentWorkComplete=100.0,
+        Cost=1772.55,
+        ActualCost=1772.55,
+        Start="2026-06-01T08:00:00",
+        Finish="2026-06-12T17:00:00",
+    )
+    asg_jefe_t3 = FakeCOMAssignment(
+        UniqueID=5002,
+        TaskID=3,
+        TaskName="Excavación en cajeado",
+        ResourceID=1,
+        ResourceName="Jefe de Obra",
+        Units=1.0,
+        Work=9600.0,  # 160 h
+        ActualWork=4800.0,  # 80 h
+        RemainingWork=4800.0,
+        PercentWorkComplete=50.0,
+        Cost=80000.0,
+        ActualCost=40000.0,
+        Start="2026-06-01T08:00:00",
+        Finish="2026-06-26T17:00:00",
+    )
+    asg_topografo_t4 = FakeCOMAssignment(
+        UniqueID=5003,
+        TaskID=4,
+        TaskName="Señalización provisional",
+        ResourceID=2,
+        ResourceName="Topógrafo",
+        Units=0.5,
+        Work=1200.0,  # 20 h
+        ActualWork=0.0,
+        RemainingWork=1200.0,
+        PercentWorkComplete=0.0,
+        Cost=2500.0,
+        ActualCost=0.0,
+        Start="2026-07-01T08:00:00",
+        Finish="2026-07-07T17:00:00",
+    )
+    asg_hormigon_t3 = FakeCOMAssignment(
+        UniqueID=5004,
+        TaskID=3,
+        TaskName="Excavación en cajeado",
+        ResourceID=3,
+        ResourceName="Hormigón HA-25",
+        Units=1.0,
+        Work=0.0,
+        ActualWork=0.0,
+        Cost=89321.86,
+        Start="2026-06-01T08:00:00",
+        Finish="2026-06-26T17:00:00",
+    )
+
     tasks: list[FakeCOMTask | None] = [
         FakeCOMTask(
             ID=1,
@@ -117,6 +281,9 @@ def sample_com_project() -> FakeCOMProject:
             Cost=999999.0,  # Debe excluirse al ser Summary=True
             Critical=True,
             Summary=True,
+            OutlineLevel=1,
+            Start="2026-06-01T08:00:00",
+            Finish="2026-06-26T17:00:00",
         ),
         None,  # Fila vacía intermedia en el Gantt de MS Project
         FakeCOMTask(
@@ -126,8 +293,16 @@ def sample_com_project() -> FakeCOMProject:
             Duration=4800.0,  # 10 días (8h/día)
             PercentComplete=100.0,
             Cost=1772.55,
+            BaselineCost=1700.0,
+            ActualCost=1772.55,
+            Work=4800.0,
+            ActualWork=4800.0,
             Critical=True,
             Summary=False,
+            OutlineLevel=2,
+            Start="2026-06-01T08:00:00",
+            Finish="2026-06-12T17:00:00",
+            Assignments=[asg_jefe_t2],
         ),
         FakeCOMTask(
             ID=3,
@@ -136,9 +311,17 @@ def sample_com_project() -> FakeCOMProject:
             Duration=9600.0,  # 20 días
             PercentComplete=50.0,
             Cost=169321.86,
+            BaselineCost=160000.0,
+            ActualCost=85000.0,
+            Work=9600.0,
+            ActualWork=4800.0,
             Critical=True,
             Summary=False,
+            OutlineLevel=2,
+            Start="2026-06-01T08:00:00",
+            Finish="2026-06-26T17:00:00",
             Predecessors="2",
+            Assignments=[asg_jefe_t3, asg_hormigon_t3],
         ),
         FakeCOMTask(
             ID=4,
@@ -147,11 +330,71 @@ def sample_com_project() -> FakeCOMProject:
             Duration=2400.0,  # 5 días
             PercentComplete=0.0,
             Cost=5000.0,
+            BaselineCost=5000.0,
+            ActualCost=0.0,
+            Work=1200.0,
+            ActualWork=0.0,
             Critical=False,
             Summary=False,
+            OutlineLevel=1,
+            Start="2026-07-01T08:00:00",
+            Finish="2026-07-07T17:00:00",
+            Assignments=[asg_topografo_t4],
         ),
     ]
-    return FakeCOMProject(tasks=tasks)
+
+    resources: list[FakeCOMResource | None] = [
+        None,  # MS Project permite huecos None en Resources
+        FakeCOMResource(
+            ID=1,
+            UniqueID=201,
+            Name="Jefe de Obra",
+            Type=0,
+            Group="Dirección Técnica",
+            MaxUnits=1.0,
+            PeakUnits=2.0,
+            Overallocated=True,
+            Work=14400.0,  # 240 h (solape 80h + 160h en junio > 176h capacidad)
+            ActualWork=9600.0,
+            RemainingWork=4800.0,
+            OvertimeWork=480.0,
+            Cost=81772.55,
+            ActualCost=41772.55,
+            Assignments=[asg_jefe_t2, asg_jefe_t3],
+        ),
+        FakeCOMResource(
+            ID=2,
+            UniqueID=202,
+            Name="Topógrafo",
+            Type=0,
+            Group="Topografía",
+            MaxUnits=1.0,
+            PeakUnits=0.5,
+            Overallocated=False,
+            Work=1200.0,  # 20 h en julio (sin sobreasignación)
+            ActualWork=0.0,
+            RemainingWork=1200.0,
+            Cost=2500.0,
+            Assignments=[asg_topografo_t4],
+        ),
+        FakeCOMResource(
+            ID=3,
+            UniqueID=203,
+            Name="Hormigón HA-25",
+            Type=1,  # Material: MaxUnits dispara FakeCOMError(1101) si se consulta
+            Group="Materiales",
+            Cost=89321.86,
+            Assignments=[asg_hormigon_t3],
+            raise_on_max_units=True,
+        ),
+    ]
+
+    return FakeCOMProject(
+        tasks=tasks,
+        resources=resources,
+        start="2026-06-01T08:00:00",
+        finish="2026-07-31T17:00:00",
+    )
 
 
 @pytest.fixture()

@@ -33,6 +33,9 @@ async def test_mcp_tools_convert_to_gemini_tool_declarations() -> None:
         "calcular_parametros_tarea_excel",
         "crear_tarea_ms_project",
         "generar_informe_estado_proyecto",
+        "generar_informe_evolucion_produccion_mensual",
+        "consultar_carga_trabajo_recursos",
+        "consultar_detalle_asignaciones_recurso",
     }
 
 
