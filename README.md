@@ -51,14 +51,16 @@ El repositorio incluye el presupuesto real en `data/216_2023.CON_PRESUPUESTO_Con
 | Tool | `calcular_parametros_tarea_excel(hoja, parametros_entrada)` | Muta celdas en memoria, ejecuta `recalc()` con `formualizer` y devuelve `duracion_dias`, `coste` (con CI) y `coste_pem`. |
 | Tool | `crear_tarea_ms_project(nombre, duracion_dias, predecesora_id=None, confirmado=False, coste=None)` | Añade la tarea al `ActiveProject` y vincula predecesora (`LinkPredecessors()`). Con `confirmado=False` **no modifica el plan** y exige confirmación explícita (Human-in-the-Loop). |
 | Tool | `generar_informe_estado_proyecto()` | Agrega métricas en Python (total tareas sin resúmenes, completadas, avance ponderado, coste total y ruta crítica) devolviendo un JSON compacto. |
-| Tool | `analizar_ruta_critica(umbral_holgura_dias=5.0, capitulo_id=None, incluir_casi_criticas=True, solo_pendientes=False)` | Calcula red CPM, holgura total y libre, tareas casi críticas, cadena conductora paso a paso y desviación frente a la línea base. |
+| Tool | `analizar_ruta_critica(umbral_holgura_dias=5.0, capitulo_id=None, incluir_casi_criticas=True, solo_pendientes=False)` | Calcula red CPM, holgura total y libre, tareas casi críticas, cadena conductora paso a paso, equipos asociados con sus costes y desviación frente a la línea base. |
 | Tool | `generar_informe_evolucion_produccion_mensual(fecha_inicio=None, fecha_fin=None, capitulo_id=None, incluir_desglose_tareas=False, formato_exportacion="ninguno", ruta_archivo_salida=None)` | Genera la Curva S mensual (`TimeScaleData` o prorrateo laboral) con producción planificada, línea base, valor ganado (EV), coste real (AC), SPI/CPI y exportación opcional a `.xlsx`, `.csv` o `.md`. |
 | Tool | `consultar_carga_trabajo_recursos(tipo_recurso="trabajo", solo_sobreasignados=False, grupo=None, escala_temporal="mensual", fecha_inicio=None, fecha_fin=None)` | Consulta ocupación horaria, capacidad disponible, sobreasignaciones y desglose mensual/semanal del equipo y maquinaria. |
 | Tool | `consultar_detalle_asignaciones_recurso(recurso_id=None, nombre_recurso=None, escala_temporal="mensual", fecha_inicio=None, fecha_fin=None, solo_tareas_pendientes=False)` | Inspecciona tareas asignadas, trabajo restante y periodos exactos de cuello de botella con tareas concurrentes para un recurso. |
+| Tool | `consultar_equipos_y_costes(tarea_id=None, nombre_tarea=None, capitulo_id=None, solo_ruta_critica=False, tipo_recurso="todos", grupo=None, incluir_detalle_por_tarea=True)` | Obtiene los equipos, operarios, maquinaria y materiales asociados a tareas o ruta crítica junto con tarifas, coste de equipos y coste fijo. |
 | Resource | `project://estado/resumen` | Recurso estático de solo lectura (`application/json`) con el resumen ejecutivo del proyecto activo. |
-| Resource | `project://ruta-critica/analisis` | Recurso estático de solo lectura (`application/json`) con el análisis CPM de ruta crítica, holguras y comparativa con línea base. |
+| Resource | `project://ruta-critica/analisis` | Recurso estático de solo lectura (`application/json`) con el análisis CPM de ruta crítica, holguras, equipos asociados y comparativa con línea base. |
 | Resource | `project://produccion/mensual` | Recurso estático de solo lectura (`application/json`) con la evolución mensual de producción y Curva S. |
 | Resource | `project://recursos/carga` | Recurso estático de solo lectura (`application/json`) con la carga de trabajo y sobreasignación de recursos. |
+| Resource | `project://equipos/costes` | Recurso estático de solo lectura (`application/json`) con los equipos asociados y el desglose de sus costes por tarea y totales. |
 
 ## Requisitos e Instalación
 

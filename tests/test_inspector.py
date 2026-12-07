@@ -48,6 +48,7 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
             "generar_informe_evolucion_produccion_mensual",
             "consultar_carga_trabajo_recursos",
             "consultar_detalle_asignaciones_recurso",
+            "consultar_equipos_y_costes",
         }
         resource_uris = {r["uri"] for r in schema_payload["resources"]}
         assert {
@@ -55,6 +56,7 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
             "project://ruta-critica/analisis",
             "project://produccion/mensual",
             "project://recursos/carga",
+            "project://equipos/costes",
         }.issubset(resource_uris)
 
         # 3. Invocación real de calcular_parametros_tarea_excel

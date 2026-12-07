@@ -128,6 +128,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 "generar_informe_evolucion_produccion_mensual",
                 "consultar_carga_trabajo_recursos",
                 "consultar_detalle_asignaciones_recurso",
+                "consultar_equipos_y_costes",
             }
 
             resources_res = await session.list_resources()
@@ -137,6 +138,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 "project://ruta-critica/analisis",
                 "project://produccion/mensual",
                 "project://recursos/carga",
+                "project://equipos/costes",
             }.issubset(resource_uris)
 
             # Llamada real a calcular_parametros_tarea_excel vía JSON-RPC stdio
@@ -176,6 +178,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 ("generar_informe_evolucion_produccion_mensual", {}),
                 ("consultar_carga_trabajo_recursos", {}),
                 ("consultar_detalle_asignaciones_recurso", {"recurso_id": 1}),
+                ("consultar_equipos_y_costes", {}),
             ]:
                 call_res = await session.call_tool(tool_name, arguments=tool_args)
                 payload = json.loads(call_res.content[0].text)
@@ -187,6 +190,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 "project://ruta-critica/analisis",
                 "project://produccion/mensual",
                 "project://recursos/carga",
+                "project://equipos/costes",
             ):
                 read_res = await session.read_resource(uri)
                 res_payload = json.loads(read_res.contents[0].text)

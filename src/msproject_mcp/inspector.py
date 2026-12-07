@@ -100,6 +100,11 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "escala_temporal": "mensual",
         "solo_tareas_pendientes": False,
     },
+    "consultar_equipos_y_costes": {
+        "solo_ruta_critica": False,
+        "tipo_recurso": "todos",
+        "incluir_detalle_por_tarea": True,
+    },
 }
 
 
@@ -673,6 +678,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button class="chip-btn" onclick="useSuggestion('Analiza en profundidad la ruta crítica: cadena conductora, holguras, tareas casi críticas (menos de 5 días) y desviaciones respecto a la línea base.')">⛓️ Ruta crítica y holguras</button>
       <button class="chip-btn" onclick="useSuggestion('Genera el informe de evolución de producción mensual exportándolo a xlsx y dime cuál es el mes pico.')">📈 Producción mensual + Excel</button>
       <button class="chip-btn" onclick="useSuggestion('Consulta la carga de trabajo de los recursos y dime si hay alguno sobreasignado y en qué periodos.')">👷 Carga y sobreasignaciones</button>
+      <button class="chip-btn" onclick="useSuggestion('Muéstrame los equipos asociados a las tareas del proyecto y a la ruta crítica, detallando tarifas y costes de cada equipo.')">🚜 Equipos asociados y costes</button>
       <button class="chip-btn" onclick="useSuggestion('Calcula en la hoja PBL la partida C301c1a con rendimiento 15 ud/día y prepara su creación en MS Project.')">🧱 Calcular partida + crear tarea</button>
     </div>
 

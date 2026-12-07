@@ -34,11 +34,13 @@ mcp = FastMCP(
         "Puente MCP entre Microsoft Project y un motor de cálculo presupuestario "
         "en Excel (formualizer). Permite calcular duraciones/costes en Excel, "
         "analizar en profundidad la ruta crítica y holguras CPM (analizar_ruta_critica), "
-        "generar informes de evolución de producción mensual (Curva S con exportación "
-        "a xlsx/csv/markdown), consultar carga de trabajo y sobreasignaciones de "
-        "recursos, y crear tareas en MS Project. Antes de ejecutar "
-        "crear_tarea_ms_project con confirmado=True, solicita primero una vista "
-        "previa con confirmado=False y obtén autorización explícita del usuario."
+        "obtener los equipos asociados y su desglose de tarifas/costes "
+        "(consultar_equipos_y_costes), generar informes de evolución de producción "
+        "mensual (Curva S con exportación a xlsx/csv/markdown), consultar carga de "
+        "trabajo y sobreasignaciones de recursos, y crear tareas en MS Project. "
+        "Antes de ejecutar crear_tarea_ms_project con confirmado=True, solicita "
+        "primero una vista previa con confirmado=False y obtén autorización explícita "
+        "del usuario."
     ),
 )
 
@@ -476,6 +478,66 @@ def consultar_detalle_asignaciones_recurso(
         }
 
 
+@mcp.tool()
+def consultar_equipos_y_costes(
+    tarea_id: int | None = None,
+    nombre_tarea: str | None = None,
+    capitulo_id: int | None = None,
+    solo_ruta_critica: bool = False,
+    tipo_recurso: Literal["trabajo", "material", "coste", "todos"] = "todos",
+    grupo: str | None = None,
+    incluir_detalle_por_tarea: bool = True,
+) -> dict[str, Any]:
+    """Obtiene los equipos/recursos asociados a tareas y el desglose detallado de sus costes.
+
+    Permite consultar qué equipos, operarios, maquinaria, materiales o subcontratas
+    están asignados a una tarea concreta (por ID o nombre), a un capítulo, a las
+    tareas de la ruta crítica o a todo el proyecto, devolviendo tarifas estándar/extra,
+    coste por uso, tabla de tasas, unidades asignadas, horas y desglose económico
+    (coste de equipos vs coste fijo, real, restante y línea base).
+
+    Args:
+        tarea_id: ID numérico opcional de una tarea o resumen concreto.
+        nombre_tarea: Nombre completo o fragmento único de la tarea si no se
+            indica ``tarea_id``.
+        capitulo_id: ID de una tarea resumen (capítulo) para acotar el informe.
+        solo_ruta_critica: Si es ``True``, restringe el desglose únicamente a las
+            tareas pertenecientes a la ruta crítica.
+        tipo_recurso: Filtra asignaciones por ``'trabajo'``, ``'material'``,
+            ``'coste'`` o ``'todos'`` (por defecto ``'todos'``).
+        grupo: Filtro opcional por grupo de recursos/equipos (insensible a
+            mayúsculas, tildes y coincidencias parciales).
+        incluir_detalle_por_tarea: Si es ``True``, incluye ``tasks_breakdown`` con
+            los equipos asociados de cada tarea evaluada.
+
+    Returns:
+        Diccionario JSON con ``equipment_summary`` (ranking por equipo),
+        ``cost_by_resource_type``, ``cost_by_group`` y ``tasks_breakdown``.
+    """
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_equipment_and_costs(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            capitulo_id=capitulo_id,
+            solo_ruta_critica=solo_ruta_critica,
+            tipo_recurso=tipo_recurso,
+            grupo=grupo,
+            incluir_detalle_por_tarea=incluir_detalle_por_tarea,
+        )
+        return report.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning("Error controlado consultando equipos y costes: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en consultar_equipos_y_costes")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
 @mcp.resource(
     "project://estado/resumen",
     name="Resumen Ejecutivo de Microsoft Project",
@@ -558,6 +620,33 @@ def obtener_carga_recursos_recurso() -> str:
         return json.dumps(exc.to_error_dict(), ensure_ascii=False)
     except Exception as exc:
         logger.exception("Error inesperado en project://recursos/carga")
+        return json.dumps(
+            {
+                "status": "error",
+                "error_code": "unexpected_msproject_error",
+                "message": str(exc),
+            },
+            ensure_ascii=False,
+        )
+
+
+@mcp.resource(
+    "project://equipos/costes",
+    name="Equipos Asociados y Costes del Proyecto",
+    description="Resumen de equipos, maquinaria y recursos asociados a las tareas del proyecto activo con sus tarifas y desglose de costes.",
+    mime_type="application/json",
+)
+def obtener_equipos_y_costes_recurso() -> str:
+    """Recurso MCP estático de solo lectura con equipos asociados y costes."""
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_equipment_and_costs()
+        return json.dumps(report.model_dump(mode="json"), ensure_ascii=False)
+    except MSProjectAdapterError as exc:
+        logger.warning("Error leyendo recurso project://equipos/costes: %s", exc.message)
+        return json.dumps(exc.to_error_dict(), ensure_ascii=False)
+    except Exception as exc:
+        logger.exception("Error inesperado en project://equipos/costes")
         return json.dumps(
             {
                 "status": "error",

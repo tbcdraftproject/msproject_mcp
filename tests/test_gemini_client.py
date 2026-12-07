@@ -41,6 +41,7 @@ async def test_mcp_tools_convert_to_gemini_tool_declarations() -> None:
         "generar_informe_evolucion_produccion_mensual",
         "consultar_carga_trabajo_recursos",
         "consultar_detalle_asignaciones_recurso",
+        "consultar_equipos_y_costes",
     }
 
 

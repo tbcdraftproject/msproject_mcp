@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import unicodedata
 import urllib.error
@@ -28,7 +29,9 @@ from pydantic import BaseModel, Field
 
 from msproject_mcp import configure_stderr_logging
 from msproject_mcp.analytics import (
+    AggregatedEquipmentCostItem,
     CriticalPathReport,
+    EquipmentCostsReport,
     MonthlyBucketAccum,
     MonthlyProductionReport,
     ResourceAssignmentDetail,
@@ -36,8 +39,11 @@ from msproject_mcp.analytics import (
     ResourceWorkloadItem,
     ResourceWorkloadReport,
     TaskCriticalInput,
+    TaskEquipmentAssignmentCost,
+    TaskEquipmentInput,
     TaskProductionInput,
     build_critical_path_report,
+    build_equipment_costs_report,
     build_monthly_production_report,
     build_resource_timephased_points,
     count_business_days,
@@ -45,6 +51,7 @@ from msproject_mcp.analytics import (
     iter_day_buckets,
     iter_month_buckets,
     iter_week_buckets,
+    normalize_search_text,
     parse_project_date,
     prorate_tasks_to_months,
 )
@@ -312,6 +319,18 @@ class ProjectAdapterProtocol(Protocol):
     ) -> CriticalPathReport:
         """Analiza la ruta crítica, holguras, cadena conductora y desviación vs línea base."""
 
+    def get_equipment_and_costs(
+        self,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        capitulo_id: int | None = None,
+        solo_ruta_critica: bool = False,
+        tipo_recurso: Literal["trabajo", "material", "coste", "todos"] = "todos",
+        grupo: str | None = None,
+        incluir_detalle_por_tarea: bool = True,
+    ) -> EquipmentCostsReport:
+        """Obtiene los equipos/recursos asociados a tareas y el desglose de sus costes."""
+
 
 def _format_project_date(value: Any) -> str | None:
     if value is None:
@@ -377,9 +396,54 @@ def _safe_units(value: Any, default: float = 1.0) -> float:
     return _safe_float(value, default)
 
 
+_RATE_NUM_RE = re.compile(r"[-+]?\d[\d.,]*")
+
+
+def _parse_rate_value(raw: Any) -> tuple[float | None, str | None]:
+    """Extrae tarifa numérica y etiqueta legible desde valores COM/CSOM localizados."""
+    if raw is None:
+        return None, None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return round(float(raw), 4), None
+    text = str(raw).strip()
+    if not text or text.upper() in ("NA", "N/A", "N/D", "NODISP", "NONE"):
+        return None, None
+    match = _RATE_NUM_RE.search(text)
+    if not match:
+        return None, text
+    token = match.group(0)
+    if "," in token and "." in token:
+        if token.rfind(",") > token.rfind("."):
+            normalized = token.replace(".", "").replace(",", ".")
+        else:
+            normalized = token.replace(",", "")
+    elif "," in token:
+        if token.count(",") > 1:
+            normalized = token.replace(",", "")
+        else:
+            normalized = token.replace(",", ".")
+    else:
+        normalized = token
+    try:
+        return round(float(normalized), 4), text
+    except ValueError:
+        return None, text
+
+
+def _format_cost_rate_table(raw: Any) -> str:
+    """Normaliza ``CostRateTable`` (0..4 o 'A'..'E') a letra mayúscula."""
+    if raw is None:
+        return "A"
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return {0: "A", 1: "B", 2: "C", 3: "D", 4: "E"}.get(raw, "A")
+    text = str(raw).strip().upper()
+    if text in ("A", "B", "C", "D", "E"):
+        return text
+    return {"0": "A", "1": "B", "2": "C", "3": "D", "4": "E"}.get(text, "A")
+
+
 def _normalize_search_text(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", text.strip().casefold())
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return normalize_search_text(text)
 
 
 def _map_resource_type(raw_type: Any) -> Literal["trabajo", "material", "coste"]:
@@ -1028,11 +1092,112 @@ class DesktopCOMAdapter:
         except NotImplementedError:
             return None
 
+    def _collect_resource_catalog(self, project: Any) -> dict[int, dict[str, Any]]:
+        """Construye catálogo seguro de recursos con tarifas y etiquetas por tipo."""
+        catalog: dict[int, dict[str, Any]] = {}
+        for res in self._iter_collection(_safe_getattr(project, "Resources", [])):
+            if res is None:
+                continue
+            rid = int(_safe_getattr(res, "ID", 0))
+            if rid <= 0:
+                continue
+            res_type = _map_resource_type(_safe_getattr(res, "Type", PJ_RESOURCE_TYPE_WORK))
+            group = str(_safe_getattr(res, "Group", "") or "")
+            material_label = (
+                str(_safe_getattr(res, "MaterialLabel", "") or "")
+                if res_type == "material"
+                else ""
+            )
+            max_units = (
+                round(_safe_units(_safe_getattr(res, "MaxUnits", 1.0), 1.0), 4)
+                if res_type == "trabajo"
+                else 0.0
+            )
+            std_rate, std_label = (
+                _parse_rate_value(_safe_getattr(res, "StandardRate", None))
+                if res_type in ("trabajo", "material")
+                else (None, None)
+            )
+            ovt_rate, _ = (
+                _parse_rate_value(_safe_getattr(res, "OvertimeRate", None))
+                if res_type == "trabajo"
+                else (None, None)
+            )
+            cpu_rate, _ = (
+                _parse_rate_value(_safe_getattr(res, "CostPerUse", None))
+                if res_type in ("trabajo", "material")
+                else (None, None)
+            )
+            raw_base_cost = _safe_getattr(res, "BaselineCost", None)
+            base_cost = (
+                round(_safe_float(raw_base_cost, 0.0), 2)
+                if raw_base_cost is not None
+                and not (isinstance(raw_base_cost, str) and not raw_base_cost.strip())
+                else None
+            )
+            catalog[rid] = {
+                "resource_id": rid,
+                "unique_id": _safe_getattr(res, "UniqueID", None),
+                "name": str(_safe_getattr(res, "Name", "") or f"Recurso {rid}"),
+                "resource_type": res_type,
+                "group": group,
+                "material_label": material_label,
+                "max_units": max_units,
+                "standard_rate": std_rate,
+                "standard_rate_label": std_label,
+                "overtime_rate": ovt_rate,
+                "cost_per_use": cpu_rate,
+                "baseline_cost": base_cost,
+            }
+        return catalog
+
+    @staticmethod
+    def _assignments_by_task(
+        assignments_by_res: dict[int, list[ResourceAssignmentDetail]],
+    ) -> dict[int, list[TaskEquipmentAssignmentCost]]:
+        """Agrupa asignaciones enriquecidas por ``task_id`` para análisis económico."""
+        by_task: dict[int, list[TaskEquipmentAssignmentCost]] = {}
+        for res_list in assignments_by_res.values():
+            for asg in res_list:
+                by_task.setdefault(asg.task_id, []).append(
+                    TaskEquipmentAssignmentCost(
+                        resource_id=asg.resource_id,
+                        resource_name=asg.resource_name,
+                        resource_type=asg.resource_type,
+                        group=asg.resource_group,
+                        material_label=asg.material_label,
+                        units=asg.units,
+                        units_pct=asg.units_pct,
+                        work_hours=asg.work_hours,
+                        actual_work_hours=asg.actual_work_hours,
+                        remaining_work_hours=asg.remaining_work_hours,
+                        standard_rate=asg.standard_rate,
+                        standard_rate_label=asg.standard_rate_label,
+                        overtime_rate=asg.overtime_rate,
+                        cost_per_use=asg.cost_per_use,
+                        cost_rate_table=asg.cost_rate_table,
+                        planned_cost=asg.cost,
+                        actual_cost=asg.actual_cost,
+                        remaining_cost=asg.remaining_cost,
+                        baseline_cost=asg.baseline_cost,
+                        cost_variance=asg.cost_variance,
+                    )
+                )
+        for tid in by_task:
+            by_task[tid].sort(key=lambda it: (-it.planned_cost, it.resource_id))
+        return by_task
+
     def _collect_project_assignments(
         self,
         project: Any,
+        resource_catalog: dict[int, dict[str, Any]] | None = None,
     ) -> tuple[dict[int, list[ResourceAssignmentDetail]], dict[int, bool]]:
         """Recopila asignaciones por ``resource_id`` cruzando ``Resources`` y ``Tasks``."""
+        catalog = (
+            resource_catalog
+            if resource_catalog is not None
+            else self._collect_resource_catalog(project)
+        )
         task_critical: dict[int, bool] = {}
         task_dates: dict[int, tuple[str | None, str | None, str]] = {}
         assignments_by_res: dict[int, list[ResourceAssignmentDetail]] = {}
@@ -1060,12 +1225,29 @@ class DesktopCOMAdapter:
                 task_id_raw = _safe_getattr(asg_task_obj, "ID", None)
             task_id = int(task_id_raw) if task_id_raw is not None else int(fallback_task_id or 0)
 
+            cat = catalog.get(res_id, {})
             res_name = str(
                 _safe_getattr(asg, "ResourceName", None)
+                or cat.get("name")
                 or _safe_getattr(asg_res_obj, "Name", None)
                 or fallback_res_name
                 or f"Recurso {res_id}"
             )
+            res_type: Literal["trabajo", "material", "coste"] = (
+                cat.get("resource_type")
+                or _map_resource_type(_safe_getattr(asg_res_obj, "Type", PJ_RESOURCE_TYPE_WORK))
+            )
+            res_group = str(cat.get("group") or _safe_getattr(asg_res_obj, "Group", "") or "")
+            mat_label = str(
+                cat.get("material_label")
+                or (
+                    _safe_getattr(asg_res_obj, "MaterialLabel", "")
+                    if res_type == "material"
+                    else ""
+                )
+                or ""
+            )
+
             t_info = task_dates.get(task_id, (None, None, ""))
             task_name = str(
                 _safe_getattr(asg, "TaskName", None)
@@ -1097,6 +1279,25 @@ class DesktopCOMAdapter:
             else:
                 pct_work = 0.0
 
+            cost_val = round(_safe_float(_safe_getattr(asg, "Cost", 0.0), 0.0), 2)
+            actual_cost_val = round(_safe_float(_safe_getattr(asg, "ActualCost", 0.0), 0.0), 2)
+            rem_cost_raw = _safe_getattr(asg, "RemainingCost", None)
+            rem_cost_val = (
+                round(_safe_float(rem_cost_raw, 0.0), 2)
+                if rem_cost_raw is not None
+                else round(max(0.0, cost_val - actual_cost_val), 2)
+            )
+            base_cost_raw = _safe_getattr(asg, "BaselineCost", None)
+            base_cost_val = (
+                round(_safe_float(base_cost_raw, 0.0), 2)
+                if base_cost_raw is not None
+                and not (isinstance(base_cost_raw, str) and not base_cost_raw.strip())
+                else None
+            )
+            cost_var_val = (
+                round(cost_val - base_cost_val, 2) if base_cost_val is not None else None
+            )
+            units_val = _safe_units(_safe_getattr(asg, "Units", 1.0), 1.0)
             start_str = _format_project_date(_safe_getattr(asg, "Start", None)) or t_info[0]
             finish_str = _format_project_date(_safe_getattr(asg, "Finish", None)) or t_info[1]
 
@@ -1107,14 +1308,27 @@ class DesktopCOMAdapter:
                     task_name=task_name,
                     resource_id=res_id,
                     resource_name=res_name,
-                    units=round(_safe_units(_safe_getattr(asg, "Units", 1.0), 1.0), 4),
-                    units_pct=round(_safe_units(_safe_getattr(asg, "Units", 1.0), 1.0) * 100.0, 2),
+                    resource_type=res_type,
+                    resource_group=res_group,
+                    material_label=mat_label,
+                    units=round(units_val, 4),
+                    units_pct=round(units_val * 100.0, 2),
                     work_hours=work_hrs,
                     actual_work_hours=actual_hrs,
                     remaining_work_hours=rem_hrs,
                     percent_work_complete=pct_work,
-                    cost=round(_safe_float(_safe_getattr(asg, "Cost", 0.0), 0.0), 2),
-                    actual_cost=round(_safe_float(_safe_getattr(asg, "ActualCost", 0.0), 0.0), 2),
+                    standard_rate=cat.get("standard_rate"),
+                    standard_rate_label=cat.get("standard_rate_label"),
+                    overtime_rate=cat.get("overtime_rate"),
+                    cost_per_use=cat.get("cost_per_use"),
+                    cost_rate_table=_format_cost_rate_table(
+                        _safe_getattr(asg, "CostRateTable", None)
+                    ),
+                    cost=cost_val,
+                    actual_cost=actual_cost_val,
+                    remaining_cost=rem_cost_val,
+                    baseline_cost=base_cost_val,
+                    cost_variance=cost_var_val,
                     start=start_str,
                     finish=finish_str,
                     critical_task=bool(task_critical.get(task_id, False)),
@@ -1168,6 +1382,11 @@ class DesktopCOMAdapter:
         name = str(_safe_getattr(res, "Name", "") or "")
         res_type = _map_resource_type(_safe_getattr(res, "Type", PJ_RESOURCE_TYPE_WORK))
         group = str(_safe_getattr(res, "Group", "") or "")
+        material_label = (
+            str(_safe_getattr(res, "MaterialLabel", "") or "")
+            if res_type == "material"
+            else ""
+        )
 
         if res_type == "trabajo":
             max_units = round(_safe_units(_safe_getattr(res, "MaxUnits", 1.0), 1.0), 4)
@@ -1177,6 +1396,22 @@ class DesktopCOMAdapter:
             max_units = 0.0
             peak_units = 0.0
             overallocated_flag = False
+
+        std_rate, std_label = (
+            _parse_rate_value(_safe_getattr(res, "StandardRate", None))
+            if res_type in ("trabajo", "material")
+            else (None, None)
+        )
+        ovt_rate, _ = (
+            _parse_rate_value(_safe_getattr(res, "OvertimeRate", None))
+            if res_type == "trabajo"
+            else (None, None)
+        )
+        cpu_rate, _ = (
+            _parse_rate_value(_safe_getattr(res, "CostPerUse", None))
+            if res_type in ("trabajo", "material")
+            else (None, None)
+        )
 
         work_hrs = round(_safe_float(_safe_getattr(res, "Work", 0.0), 0.0) / 60.0, 2)
         if work_hrs == 0.0 and assignments:
@@ -1203,6 +1438,17 @@ class DesktopCOMAdapter:
             round(_safe_float(rem_cost_raw, 0.0), 2)
             if rem_cost_raw is not None
             else round(max(0.0, cost - actual_cost), 2)
+        )
+        res_base_raw = _safe_getattr(res, "BaselineCost", None)
+        if res_base_raw is not None and not (
+            isinstance(res_base_raw, str) and not res_base_raw.strip()
+        ):
+            res_base_cost: float | None = round(_safe_float(res_base_raw, 0.0), 2)
+        else:
+            asg_base_vals = [a.baseline_cost for a in assignments if a.baseline_cost is not None]
+            res_base_cost = round(sum(asg_base_vals), 2) if asg_base_vals else None
+        res_cost_var = (
+            round(cost - res_base_cost, 2) if res_base_cost is not None else None
         )
 
         asg_starts = [d for d in (parse_project_date(a.start) for a in assignments) if d is not None]
@@ -1316,6 +1562,7 @@ class DesktopCOMAdapter:
             name=name,
             resource_type=res_type,
             group=group,
+            material_label=material_label,
             max_units=max_units,
             max_units_pct=round(max_units * 100.0, 2),
             peak_units=peak_units,
@@ -1328,9 +1575,15 @@ class DesktopCOMAdapter:
             overtime_work_hours=overtime_hrs,
             available_capacity_hours=avail_capacity_hrs,
             utilization_pct=utilization_pct,
+            standard_rate=std_rate,
+            standard_rate_label=std_label,
+            overtime_rate=ovt_rate,
+            cost_per_use=cpu_rate,
             cost=cost,
             actual_cost=actual_cost,
             remaining_cost=rem_cost,
+            baseline_cost=res_base_cost,
+            cost_variance=res_cost_var,
             assigned_tasks_count=len(assignments),
             start=res_start_dt.isoformat() if res_start_dt else None,
             finish=res_finish_dt.isoformat() if res_finish_dt else None,
@@ -1368,7 +1621,7 @@ class DesktopCOMAdapter:
 
                 res_group = str(_safe_getattr(res, "Group", "") or "")
                 if grupo is not None and grupo.strip():
-                    if _normalize_search_text(res_group) != _normalize_search_text(grupo):
+                    if _normalize_search_text(grupo) not in _normalize_search_text(res_group):
                         continue
 
                 rid = int(_safe_getattr(res, "ID", 0))
@@ -1568,9 +1821,15 @@ class DesktopCOMAdapter:
                 t for t in self._iter_collection(_safe_getattr(project, "Tasks", [])) if t is not None
             ]
             scope_tasks, scope_name = self._select_scope_tasks(all_tasks, capitulo_id)
+            resource_catalog = self._collect_resource_catalog(project)
+            assignments_by_res, _ = self._collect_project_assignments(
+                project, resource_catalog=resource_catalog
+            )
+            asgs_by_task = self._assignments_by_task(assignments_by_res)
 
             inputs: list[TaskCriticalInput] = []
             for task in scope_tasks:
+                tid = int(_safe_getattr(task, "ID", 0))
                 raw_duration = _safe_float(_safe_getattr(task, "Duration", 0.0), 0.0)
                 duration_days = (
                     round(raw_duration / minutes_per_day, 2) if minutes_per_day > 0 else 0.0
@@ -1604,13 +1863,8 @@ class DesktopCOMAdapter:
                         b_dur = 0.0
                     b_cost = round(_safe_float(_safe_getattr(task, "BaselineCost", 0.0), 0.0), 2)
 
-                res_names: list[str] = []
-                for asg in self._iter_collection(_safe_getattr(task, "Assignments", [])):
-                    if asg is None:
-                        continue
-                    rname = str(_safe_getattr(asg, "ResourceName", "") or "").strip()
-                    if rname and rname not in res_names:
-                        res_names.append(rname)
+                task_eq_asgs = asgs_by_task.get(tid, [])
+                res_names: list[str] = [a.resource_name for a in task_eq_asgs if a.resource_name]
                 if not res_names:
                     raw_rnames = _safe_getattr(task, "ResourceNames", "")
                     if raw_rnames:
@@ -1619,9 +1873,14 @@ class DesktopCOMAdapter:
                             if cleaned and cleaned not in res_names:
                                 res_names.append(cleaned)
 
+                raw_fixed = _safe_getattr(task, "FixedCost", None)
+                explicit_fixed = (
+                    round(_safe_float(raw_fixed, 0.0), 2) if raw_fixed is not None else None
+                )
+
                 inputs.append(
                     TaskCriticalInput(
-                        task_id=int(_safe_getattr(task, "ID", 0)),
+                        task_id=tid,
                         unique_id=_safe_getattr(task, "UniqueID", None),
                         name=str(_safe_getattr(task, "Name", "") or ""),
                         duration_days=duration_days,
@@ -1642,6 +1901,8 @@ class DesktopCOMAdapter:
                         baseline_duration_days=b_dur,
                         baseline_cost=b_cost,
                         resource_names=res_names,
+                        fixed_cost=explicit_fixed,
+                        equipment_assignments=task_eq_asgs,
                     )
                 )
 
@@ -1654,6 +1915,7 @@ class DesktopCOMAdapter:
                 scope_chapter_name=scope_name,
                 incluir_casi_criticas=incluir_casi_criticas,
                 solo_pendientes=solo_pendientes,
+                resource_catalog=resource_catalog,
             )
         except MSProjectAdapterError:
             raise
@@ -1664,6 +1926,162 @@ class DesktopCOMAdapter:
                     hresult=_extract_hresult(exc),
                 ) from exc
             raise
+
+    def get_equipment_and_costs(
+        self,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        capitulo_id: int | None = None,
+        solo_ruta_critica: bool = False,
+        tipo_recurso: Literal["trabajo", "material", "coste", "todos"] = "todos",
+        grupo: str | None = None,
+        incluir_detalle_por_tarea: bool = True,
+    ) -> EquipmentCostsReport:
+        """Consulta equipos/recursos asociados a tareas y desglose de costes vía COM."""
+        project, com_error_cls = self._get_active_project()
+        hours_per_day = self._get_hours_per_day(project)
+        minutes_per_day = hours_per_day * 60.0
+        project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
+
+        try:
+            all_tasks = [
+                t for t in self._iter_collection(_safe_getattr(project, "Tasks", [])) if t is not None
+            ]
+
+            scope_task_id: int | None = None
+            scope_task_name: str | None = None
+            scope_chapter_id: int | None = None
+            scope_chapter_name: str | None = None
+
+            clean_name = nombre_tarea.strip() if isinstance(nombre_tarea, str) else ""
+            if tarea_id is not None:
+                scope_tasks, scope_task_name = self._select_scope_tasks(all_tasks, tarea_id)
+                scope_task_id = int(tarea_id)
+            elif clean_name:
+                q_norm = _normalize_search_text(clean_name)
+                exact_matches = [
+                    t
+                    for t in all_tasks
+                    if _normalize_search_text(str(_safe_getattr(t, "Name", "") or "")) == q_norm
+                ]
+                if len(exact_matches) == 1:
+                    matched = exact_matches[0]
+                elif len(exact_matches) > 1:
+                    raise MSProjectAdapterError(
+                        f"Existen múltiples tareas con el nombre exacto {clean_name!r}. Indica 'tarea_id'.",
+                        error_code="ambiguous_task_name",
+                        details={
+                            "matches": [
+                                {
+                                    "id": int(_safe_getattr(t, "ID", 0)),
+                                    "name": str(_safe_getattr(t, "Name", "") or ""),
+                                    "summary": bool(_safe_getattr(t, "Summary", False)),
+                                }
+                                for t in exact_matches
+                            ]
+                        },
+                    )
+                else:
+                    partial_matches = [
+                        t
+                        for t in all_tasks
+                        if q_norm in _normalize_search_text(str(_safe_getattr(t, "Name", "") or ""))
+                    ]
+                    if not partial_matches:
+                        raise TaskNotFoundError(clean_name)
+                    if len(partial_matches) > 1:
+                        raise MSProjectAdapterError(
+                            f"El nombre {clean_name!r} coincide con múltiples tareas: "
+                            + ", ".join(str(_safe_getattr(t, "Name", "")) for t in partial_matches),
+                            error_code="ambiguous_task_name",
+                            details={
+                                "matches": [
+                                    {
+                                        "id": int(_safe_getattr(t, "ID", 0)),
+                                        "name": str(_safe_getattr(t, "Name", "") or ""),
+                                        "summary": bool(_safe_getattr(t, "Summary", False)),
+                                    }
+                                    for t in partial_matches
+                                ]
+                            },
+                        )
+                    matched = partial_matches[0]
+                matched_id = int(_safe_getattr(matched, "ID", 0))
+                scope_tasks, scope_task_name = self._select_scope_tasks(all_tasks, matched_id)
+                scope_task_id = matched_id
+            elif capitulo_id is not None:
+                scope_tasks, scope_chapter_name = self._select_scope_tasks(all_tasks, capitulo_id)
+                scope_chapter_id = int(capitulo_id)
+            else:
+                scope_tasks, _ = self._select_scope_tasks(all_tasks, None)
+
+            resource_catalog = self._collect_resource_catalog(project)
+            assignments_by_res, _ = self._collect_project_assignments(
+                project, resource_catalog=resource_catalog
+            )
+            asgs_by_task = self._assignments_by_task(assignments_by_res)
+
+            eq_inputs: list[TaskEquipmentInput] = []
+            for task in scope_tasks:
+                tid = int(_safe_getattr(task, "ID", 0))
+                raw_dur = _safe_float(_safe_getattr(task, "Duration", 0.0), 0.0)
+                dur_days = round(raw_dur / minutes_per_day, 2) if minutes_per_day > 0 else 0.0
+                b_start = _format_project_date(_safe_getattr(task, "BaselineStart", None))
+                b_finish = _format_project_date(_safe_getattr(task, "BaselineFinish", None))
+                has_b = (b_start is not None) or (b_finish is not None)
+                raw_b_cost = _safe_float(_safe_getattr(task, "BaselineCost", 0.0), 0.0)
+                base_cost = round(raw_b_cost, 2) if (has_b or raw_b_cost > 0.0) else None
+                raw_fixed = _safe_getattr(task, "FixedCost", None)
+                explicit_fixed = (
+                    round(_safe_float(raw_fixed, 0.0), 2) if raw_fixed is not None else None
+                )
+
+                eq_inputs.append(
+                    TaskEquipmentInput(
+                        task_id=tid,
+                        unique_id=_safe_getattr(task, "UniqueID", None),
+                        name=str(_safe_getattr(task, "Name", "") or ""),
+                        duration_days=dur_days,
+                        percent_complete=round(
+                            _safe_float(_safe_getattr(task, "PercentComplete", 0.0), 0.0), 2
+                        ),
+                        is_critical=bool(_safe_getattr(task, "Critical", False)),
+                        start=_format_project_date(_safe_getattr(task, "Start", None)),
+                        finish=_format_project_date(_safe_getattr(task, "Finish", None)),
+                        total_cost=round(_safe_float(_safe_getattr(task, "Cost", 0.0), 0.0), 2),
+                        actual_cost=round(
+                            _safe_float(_safe_getattr(task, "ActualCost", 0.0), 0.0), 2
+                        ),
+                        baseline_cost=base_cost,
+                        explicit_fixed_cost=explicit_fixed,
+                        all_assignments=asgs_by_task.get(tid, []),
+                    )
+                )
+
+            return build_equipment_costs_report(
+                project_name=project_name,
+                hours_per_day=hours_per_day,
+                tasks=eq_inputs,
+                resource_catalog=resource_catalog,
+                scope_task_id=scope_task_id,
+                scope_task_name=scope_task_name,
+                scope_chapter_id=scope_chapter_id,
+                scope_chapter_name=scope_chapter_name,
+                solo_ruta_critica=solo_ruta_critica,
+                tipo_recurso=tipo_recurso,
+                grupo=grupo,
+                incluir_detalle_por_tarea=incluir_detalle_por_tarea,
+            )
+        except MSProjectAdapterError:
+            raise
+        except Exception as exc:
+            if _is_com_exception(exc, com_error_cls):
+                raise MSProjectCOMError(
+                    f"Error COM al consultar equipos y costes: {exc}",
+                    hresult=_extract_hresult(exc),
+                ) from exc
+            raise
+
 
 
 
@@ -2140,6 +2558,64 @@ class ProjectOnlineCSOMAdapter:
             report.exported_file_path = str(out_path)
         return report
 
+    def _build_csom_resource_catalog(
+        self, raw_resources: list[dict[str, Any]]
+    ) -> tuple[dict[str, int], dict[int, dict[str, Any]]]:
+        """Construye mapa ``guid -> id`` y catálogo enriquecido de recursos CSOM."""
+        id_by_guid: dict[str, int] = {}
+        catalog: dict[int, dict[str, Any]] = {}
+        for idx, r in enumerate(raw_resources, start=1):
+            guid = str(r.get("Id") or "")
+            rid = int(r.get("ResourceIndex") or r.get("InternalId") or idx)
+            if guid:
+                id_by_guid[guid] = rid
+            res_type = _map_resource_type(r.get("ResourceType"))
+            group = str(r.get("Group") or "")
+            material_label = (
+                str(r.get("MaterialLabel") or "") if res_type == "material" else ""
+            )
+            max_units = (
+                round(_safe_units(r.get("MaximumCapacity"), 1.0), 4)
+                if res_type == "trabajo"
+                else 0.0
+            )
+            std_rate, std_label = (
+                _parse_rate_value(r.get("StandardRate"))
+                if res_type in ("trabajo", "material")
+                else (None, None)
+            )
+            ovt_rate, _ = (
+                _parse_rate_value(r.get("OvertimeRate"))
+                if res_type == "trabajo"
+                else (None, None)
+            )
+            cpu_rate, _ = (
+                _parse_rate_value(r.get("CostPerUse"))
+                if res_type in ("trabajo", "material")
+                else (None, None)
+            )
+            raw_base_cost = r.get("BaselineCost")
+            base_cost = (
+                round(_safe_float(raw_base_cost, 0.0), 2)
+                if raw_base_cost is not None
+                else None
+            )
+            catalog[rid] = {
+                "resource_id": rid,
+                "unique_id": guid or rid,
+                "name": str(r.get("Name") or f"Recurso {rid}"),
+                "resource_type": res_type,
+                "group": group,
+                "material_label": material_label,
+                "max_units": max_units,
+                "standard_rate": std_rate,
+                "standard_rate_label": std_label,
+                "overtime_rate": ovt_rate,
+                "cost_per_use": cpu_rate,
+                "baseline_cost": base_cost,
+            }
+        return id_by_guid, catalog
+
     def _collect_csom_resources_and_assignments(
         self,
     ) -> tuple[str, list[dict[str, Any]], dict[str, list[ResourceAssignmentDetail]]]:
@@ -2161,17 +2637,21 @@ class ProjectOnlineCSOMAdapter:
                 _format_project_date(t.get("Finish")),
             )
 
-        res_id_and_name_by_guid: dict[str, tuple[int, str]] = {}
-        for idx, r in enumerate(raw_resources, start=1):
-            guid = str(r.get("Id") or "")
-            r_num = int(r.get("ResourceIndex") or r.get("InternalId") or idx)
-            res_id_and_name_by_guid[guid] = (r_num, str(r.get("Name") or ""))
+        res_id_by_guid, catalog = self._build_csom_resource_catalog(raw_resources)
 
         asgs_by_res_guid: dict[str, list[ResourceAssignmentDetail]] = {}
         for item in raw_assignments:
             res_guid = str(item.get("ResourceId") or "")
             task_guid = str(item.get("TaskId") or "")
-            r_num, r_name = res_id_and_name_by_guid.get(res_guid, (0, ""))
+            r_num = res_id_by_guid.get(res_guid, 0)
+            cat = catalog.get(r_num, {})
+            r_name = str(cat.get("name") or "")
+            res_type: Literal["trabajo", "material", "coste"] = (
+                cat.get("resource_type") or "trabajo"
+            )
+            res_group = str(cat.get("group") or "")
+            mat_label = str(cat.get("material_label") or "")
+
             t_num, t_name, is_crit, t_start, t_finish = task_by_guid.get(
                 task_guid, (0, "", False, None, None)
             )
@@ -2188,6 +2668,23 @@ class ProjectOnlineCSOMAdapter:
                 if item.get("PercentWorkComplete") is not None
                 else (round((actual_hrs / work_hrs) * 100.0, 2) if work_hrs > 0 else 0.0)
             )
+            cost_val = round(_safe_float(item.get("Cost"), 0.0), 2)
+            actual_cost_val = round(_safe_float(item.get("ActualCost"), 0.0), 2)
+            rem_cost_raw = item.get("RemainingCost")
+            rem_cost_val = (
+                round(_safe_float(rem_cost_raw, 0.0), 2)
+                if rem_cost_raw is not None
+                else round(max(0.0, cost_val - actual_cost_val), 2)
+            )
+            base_cost_raw = item.get("BaselineCost")
+            base_cost_val = (
+                round(_safe_float(base_cost_raw, 0.0), 2)
+                if base_cost_raw is not None
+                else None
+            )
+            cost_var_val = (
+                round(cost_val - base_cost_val, 2) if base_cost_val is not None else None
+            )
             asgs_by_res_guid.setdefault(res_guid, []).append(
                 ResourceAssignmentDetail(
                     assignment_uid=item.get("Id"),
@@ -2195,14 +2692,25 @@ class ProjectOnlineCSOMAdapter:
                     task_name=str(item.get("TaskName") or t_name),
                     resource_id=r_num,
                     resource_name=str(item.get("ResourceName") or r_name),
+                    resource_type=res_type,
+                    resource_group=res_group,
+                    material_label=mat_label,
                     units=round(units, 4),
                     units_pct=round(units * 100.0, 2),
                     work_hours=work_hrs,
                     actual_work_hours=actual_hrs,
                     remaining_work_hours=rem_hrs,
                     percent_work_complete=pct_work,
-                    cost=round(_safe_float(item.get("Cost"), 0.0), 2),
-                    actual_cost=round(_safe_float(item.get("ActualCost"), 0.0), 2),
+                    standard_rate=cat.get("standard_rate"),
+                    standard_rate_label=cat.get("standard_rate_label"),
+                    overtime_rate=cat.get("overtime_rate"),
+                    cost_per_use=cat.get("cost_per_use"),
+                    cost_rate_table=_format_cost_rate_table(item.get("CostRateTable")),
+                    cost=cost_val,
+                    actual_cost=actual_cost_val,
+                    remaining_cost=rem_cost_val,
+                    baseline_cost=base_cost_val,
+                    cost_variance=cost_var_val,
                     start=_format_project_date(item.get("Start")) or t_start,
                     finish=_format_project_date(item.get("Finish")) or t_finish,
                     critical_task=is_crit,
@@ -2225,10 +2733,28 @@ class ProjectOnlineCSOMAdapter:
         name = str(res.get("Name") or "")
         res_type = _map_resource_type(res.get("ResourceType"))
         group = str(res.get("Group") or "")
+        material_label = (
+            str(res.get("MaterialLabel") or "") if res_type == "material" else ""
+        )
         max_units = (
             round(_safe_units(res.get("MaximumCapacity"), 1.0), 4)
             if res_type == "trabajo"
             else 0.0
+        )
+        std_rate, std_label = (
+            _parse_rate_value(res.get("StandardRate"))
+            if res_type in ("trabajo", "material")
+            else (None, None)
+        )
+        ovt_rate, _ = (
+            _parse_rate_value(res.get("OvertimeRate"))
+            if res_type == "trabajo"
+            else (None, None)
+        )
+        cpu_rate, _ = (
+            _parse_rate_value(res.get("CostPerUse"))
+            if res_type in ("trabajo", "material")
+            else (None, None)
         )
         work_hrs = self._parse_csom_work_hours(res.get("Work")) or round(
             sum(a.work_hours for a in assignments), 2
@@ -2240,6 +2766,25 @@ class ProjectOnlineCSOMAdapter:
         cost = round(_safe_float(res.get("Cost"), 0.0), 2) or round(
             sum(a.cost for a in assignments), 2
         )
+        actual_cost = round(_safe_float(res.get("ActualCost"), 0.0), 2) or round(
+            sum(a.actual_cost for a in assignments), 2
+        )
+        rem_cost_raw = res.get("RemainingCost")
+        rem_cost = (
+            round(_safe_float(rem_cost_raw, 0.0), 2)
+            if rem_cost_raw is not None
+            else round(max(0.0, cost - actual_cost), 2)
+        )
+        res_base_raw = res.get("BaselineCost")
+        if res_base_raw is not None:
+            res_base_cost: float | None = round(_safe_float(res_base_raw, 0.0), 2)
+        else:
+            asg_base_vals = [a.baseline_cost for a in assignments if a.baseline_cost is not None]
+            res_base_cost = round(sum(asg_base_vals), 2) if asg_base_vals else None
+        res_cost_var = (
+            round(cost - res_base_cost, 2) if res_base_cost is not None else None
+        )
+
         starts = [d for d in (parse_project_date(a.start) for a in assignments) if d is not None]
         finishes = [d for d in (parse_project_date(a.finish) for a in assignments) if d is not None]
         h_start = req_start or (min(starts) if starts else None)
@@ -2272,6 +2817,7 @@ class ProjectOnlineCSOMAdapter:
             name=name,
             resource_type=res_type,
             group=group,
+            material_label=material_label,
             max_units=max_units,
             max_units_pct=round(max_units * 100.0, 2),
             overallocated=bool(res.get("IsOverallocated", False)) or over_periods > 0,
@@ -2281,7 +2827,15 @@ class ProjectOnlineCSOMAdapter:
             remaining_work_hours=rem_hrs,
             available_capacity_hours=avail_cap,
             utilization_pct=util_pct,
+            standard_rate=std_rate,
+            standard_rate_label=std_label,
+            overtime_rate=ovt_rate,
+            cost_per_use=cpu_rate,
             cost=cost,
+            actual_cost=actual_cost,
+            remaining_cost=rem_cost,
+            baseline_cost=res_base_cost,
+            cost_variance=res_cost_var,
             assigned_tasks_count=len(assignments),
             start=min(starts).isoformat() if starts else None,
             finish=max(finishes).isoformat() if finishes else None,
@@ -2311,7 +2865,7 @@ class ProjectOnlineCSOMAdapter:
             if tipo_recurso != "todos" and res_type != tipo_recurso:
                 continue
             if grupo is not None and grupo.strip():
-                if _normalize_search_text(str(res.get("Group") or "")) != _normalize_search_text(grupo):
+                if _normalize_search_text(grupo) not in _normalize_search_text(str(res.get("Group") or "")):
                     continue
             guid = str(res.get("Id") or "")
             item = self._build_csom_resource_item(
@@ -2441,6 +2995,126 @@ class ProjectOnlineCSOMAdapter:
             return None
         return self._parse_csom_duration_days(raw, hours_per_day=hours_per_day)
 
+    def _collect_csom_task_equipment(
+        self,
+        indexed_tasks: list[tuple[int, dict[str, Any]]],
+        *,
+        ignore_missing_endpoints: bool = False,
+    ) -> tuple[dict[int, dict[str, Any]], dict[int, list[TaskEquipmentAssignmentCost]]]:
+        """Obtiene catálogo de recursos y asignaciones agrupadas por ``task_id`` en CSOM."""
+        task_id_by_guid: dict[str, int] = {}
+        for t_num, item in indexed_tasks:
+            guid = str(item.get("Id") or "")
+            if guid:
+                task_id_by_guid[guid] = t_num
+
+        raw_resources: list[dict[str, Any]] = []
+        raw_assignments: list[dict[str, Any]] = []
+        try:
+            raw_resources = self._extract_odata_results(self._request("GET", "/Resources"))
+            raw_assignments = self._extract_odata_results(self._request("GET", "/Assignments"))
+        except ProjectOnlineCSOMError as exc:
+            if not (ignore_missing_endpoints and exc.details.get("http_status") == 404):
+                raise
+            return {}, {}
+
+        res_id_by_guid, catalog = self._build_csom_resource_catalog(raw_resources)
+        by_task: dict[int, list[TaskEquipmentAssignmentCost]] = {}
+
+        for item in raw_assignments:
+            task_guid = str(item.get("TaskId") or "")
+            task_id = task_id_by_guid.get(task_guid, 0)
+            if task_id <= 0:
+                continue
+            res_guid = str(item.get("ResourceId") or "")
+            r_num = res_id_by_guid.get(res_guid, 0)
+            cat = catalog.get(r_num, {})
+            res_name = str(item.get("ResourceName") or cat.get("name") or f"Recurso {r_num}")
+            res_type: Literal["trabajo", "material", "coste"] = (
+                cat.get("resource_type") or "trabajo"
+            )
+
+            work_hrs = self._parse_csom_work_hours(item.get("Work"))
+            actual_hrs = self._parse_csom_work_hours(item.get("ActualWork"))
+            rem_hrs = (
+                self._parse_csom_work_hours(item.get("RemainingWork"))
+                if item.get("RemainingWork") is not None
+                else round(max(0.0, work_hrs - actual_hrs), 2)
+            )
+            units = _safe_units(item.get("ResourceCapacity") or item.get("Units"), 1.0)
+            cost_val = round(_safe_float(item.get("Cost"), 0.0), 2)
+            actual_cost_val = round(_safe_float(item.get("ActualCost"), 0.0), 2)
+            rem_cost_raw = item.get("RemainingCost")
+            rem_cost_val = (
+                round(_safe_float(rem_cost_raw, 0.0), 2)
+                if rem_cost_raw is not None
+                else round(max(0.0, cost_val - actual_cost_val), 2)
+            )
+            base_raw = item.get("BaselineCost")
+            base_val = round(_safe_float(base_raw, 0.0), 2) if base_raw is not None else None
+            cost_var = round(cost_val - base_val, 2) if base_val is not None else None
+
+            by_task.setdefault(task_id, []).append(
+                TaskEquipmentAssignmentCost(
+                    resource_id=r_num,
+                    resource_name=res_name,
+                    resource_type=res_type,
+                    group=str(cat.get("group") or ""),
+                    material_label=str(cat.get("material_label") or ""),
+                    units=round(units, 4),
+                    units_pct=round(units * 100.0, 2),
+                    work_hours=work_hrs,
+                    actual_work_hours=actual_hrs,
+                    remaining_work_hours=rem_hrs,
+                    standard_rate=cat.get("standard_rate"),
+                    standard_rate_label=cat.get("standard_rate_label"),
+                    overtime_rate=cat.get("overtime_rate"),
+                    cost_per_use=cat.get("cost_per_use"),
+                    cost_rate_table=_format_cost_rate_table(item.get("CostRateTable")),
+                    planned_cost=cost_val,
+                    actual_cost=actual_cost_val,
+                    remaining_cost=rem_cost_val,
+                    baseline_cost=base_val,
+                    cost_variance=cost_var,
+                )
+            )
+
+        for tid in by_task:
+            by_task[tid].sort(key=lambda a: (-a.planned_cost, a.resource_id))
+        return catalog, by_task
+
+    @staticmethod
+    def _select_csom_scope(
+        indexed_tasks: list[tuple[int, dict[str, Any]]],
+        capitulo_id: int | None,
+    ) -> tuple[list[tuple[int, dict[str, Any]]], str | None]:
+        if capitulo_id is None:
+            return [
+                (t_num, item)
+                for t_num, item in indexed_tasks
+                if not bool(item.get("IsSummary", False))
+            ], None
+        anchor_idx: int | None = None
+        for pos, (t_num, _item) in enumerate(indexed_tasks):
+            if t_num == int(capitulo_id):
+                anchor_idx = pos
+                break
+        if anchor_idx is None:
+            raise TaskNotFoundError(capitulo_id)
+        anchor_num, anchor_item = indexed_tasks[anchor_idx]
+        scope_name = str(anchor_item.get("Name") or "")
+        if not bool(anchor_item.get("IsSummary", False)):
+            return [(anchor_num, anchor_item)], scope_name
+        anchor_lvl = int(anchor_item.get("OutlineLevel") or 1)
+        descendants: list[tuple[int, dict[str, Any]]] = []
+        for t_num, item in indexed_tasks[anchor_idx + 1 :]:
+            lvl = int(item.get("OutlineLevel") or (anchor_lvl + 1))
+            if lvl <= anchor_lvl:
+                break
+            if not bool(item.get("IsSummary", False)):
+                descendants.append((t_num, item))
+        return descendants, scope_name
+
     def get_critical_path_analysis(
         self,
         umbral_holgura_dias: float = 5.0,
@@ -2492,34 +3166,10 @@ class ProjectOnlineCSOMAdapter:
             )
             preds_by_end_guid.setdefault(end_guid, []).append(token)
 
-        scope_items: list[tuple[int, dict[str, Any]]] = []
-        scope_name: str | None = None
-        if capitulo_id is not None:
-            anchor_idx: int | None = None
-            for pos, (t_num, _item) in enumerate(indexed_tasks):
-                if t_num == int(capitulo_id):
-                    anchor_idx = pos
-                    break
-            if anchor_idx is None:
-                raise TaskNotFoundError(capitulo_id)
-            anchor_num, anchor_item = indexed_tasks[anchor_idx]
-            scope_name = str(anchor_item.get("Name") or "")
-            if not bool(anchor_item.get("IsSummary", False)):
-                scope_items = [(anchor_num, anchor_item)]
-            else:
-                anchor_lvl = int(anchor_item.get("OutlineLevel") or 1)
-                for t_num, item in indexed_tasks[anchor_idx + 1 :]:
-                    lvl = int(item.get("OutlineLevel") or (anchor_lvl + 1))
-                    if lvl <= anchor_lvl:
-                        break
-                    if not bool(item.get("IsSummary", False)):
-                        scope_items.append((t_num, item))
-        else:
-            scope_items = [
-                (t_num, item)
-                for t_num, item in indexed_tasks
-                if not bool(item.get("IsSummary", False))
-            ]
+        scope_items, scope_name = self._select_csom_scope(indexed_tasks, capitulo_id)
+        resource_catalog, asgs_by_task = self._collect_csom_task_equipment(
+            indexed_tasks, ignore_missing_endpoints=True
+        )
 
         inputs: list[TaskCriticalInput] = []
         for task_num, item in scope_items:
@@ -2554,13 +3204,20 @@ class ProjectOnlineCSOMAdapter:
                     b_dur = 0.0
                 b_cost = round(_safe_float(item.get("BaselineCost"), 0.0), 2)
 
-            res_names: list[str] = []
-            raw_rnames = item.get("ResourceNames")
-            if raw_rnames:
-                for part in str(raw_rnames).replace(";", ",").split(","):
-                    cleaned = part.strip()
-                    if cleaned and cleaned not in res_names:
-                        res_names.append(cleaned)
+            task_eq_asgs = asgs_by_task.get(task_num, [])
+            res_names: list[str] = [a.resource_name for a in task_eq_asgs if a.resource_name]
+            if not res_names:
+                raw_rnames = item.get("ResourceNames")
+                if raw_rnames:
+                    for part in str(raw_rnames).replace(";", ",").split(","):
+                        cleaned = part.strip()
+                        if cleaned and cleaned not in res_names:
+                            res_names.append(cleaned)
+
+            raw_fixed = item.get("FixedCost")
+            explicit_fixed = (
+                round(_safe_float(raw_fixed, 0.0), 2) if raw_fixed is not None else None
+            )
 
             inputs.append(
                 TaskCriticalInput(
@@ -2585,6 +3242,8 @@ class ProjectOnlineCSOMAdapter:
                     baseline_duration_days=b_dur,
                     baseline_cost=b_cost,
                     resource_names=res_names,
+                    fixed_cost=explicit_fixed,
+                    equipment_assignments=task_eq_asgs,
                 )
             )
 
@@ -2597,5 +3256,144 @@ class ProjectOnlineCSOMAdapter:
             scope_chapter_name=scope_name,
             incluir_casi_criticas=incluir_casi_criticas,
             solo_pendientes=solo_pendientes,
+            resource_catalog=resource_catalog,
         )
+
+    def get_equipment_and_costs(
+        self,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        capitulo_id: int | None = None,
+        solo_ruta_critica: bool = False,
+        tipo_recurso: Literal["trabajo", "material", "coste", "todos"] = "todos",
+        grupo: str | None = None,
+        incluir_detalle_por_tarea: bool = True,
+    ) -> EquipmentCostsReport:
+        """Consulta equipos asociados y desglose de costes vía Project Online CSOM REST."""
+        project_meta = self._extract_odata_entity(self._request("GET", ""))
+        project_name = str(project_meta.get("Name") or self.config.project_id)
+        raw_tasks = self._extract_odata_results(self._request("GET", "/Tasks"))
+
+        indexed_tasks: list[tuple[int, dict[str, Any]]] = []
+        for idx, item in enumerate(raw_tasks, start=1):
+            task_num = int(item.get("TaskIndex") or item.get("InternalId") or idx)
+            indexed_tasks.append((task_num, item))
+
+        scope_task_id: int | None = None
+        scope_task_name: str | None = None
+        scope_chapter_id: int | None = None
+        scope_chapter_name: str | None = None
+
+        clean_name = nombre_tarea.strip() if isinstance(nombre_tarea, str) else ""
+        if tarea_id is not None:
+            scope_items, scope_task_name = self._select_csom_scope(indexed_tasks, tarea_id)
+            scope_task_id = int(tarea_id)
+        elif clean_name:
+            q_norm = _normalize_search_text(clean_name)
+            exact_matches = [
+                (t_num, item)
+                for t_num, item in indexed_tasks
+                if _normalize_search_text(str(item.get("Name") or "")) == q_norm
+            ]
+            if len(exact_matches) == 1:
+                matched_id = exact_matches[0][0]
+            elif len(exact_matches) > 1:
+                raise MSProjectAdapterError(
+                    f"Existen múltiples tareas con el nombre exacto {clean_name!r}. Indica 'tarea_id'.",
+                    error_code="ambiguous_task_name",
+                    details={
+                        "matches": [
+                            {
+                                "id": t_num,
+                                "name": str(item.get("Name") or ""),
+                                "summary": bool(item.get("IsSummary", False)),
+                            }
+                            for t_num, item in exact_matches
+                        ]
+                    },
+                )
+            else:
+                partial_matches = [
+                    (t_num, item)
+                    for t_num, item in indexed_tasks
+                    if q_norm in _normalize_search_text(str(item.get("Name") or ""))
+                ]
+                if not partial_matches:
+                    raise TaskNotFoundError(clean_name)
+                if len(partial_matches) > 1:
+                    raise MSProjectAdapterError(
+                        f"El nombre {clean_name!r} coincide con múltiples tareas: "
+                        + ", ".join(str(item.get("Name") or "") for _, item in partial_matches),
+                        error_code="ambiguous_task_name",
+                        details={
+                            "matches": [
+                                {
+                                    "id": t_num,
+                                    "name": str(item.get("Name") or ""),
+                                    "summary": bool(item.get("IsSummary", False)),
+                                }
+                                for t_num, item in partial_matches
+                            ]
+                        },
+                    )
+                matched_id = partial_matches[0][0]
+            scope_items, scope_task_name = self._select_csom_scope(indexed_tasks, matched_id)
+            scope_task_id = matched_id
+        elif capitulo_id is not None:
+            scope_items, scope_chapter_name = self._select_csom_scope(indexed_tasks, capitulo_id)
+            scope_chapter_id = int(capitulo_id)
+        else:
+            scope_items, _ = self._select_csom_scope(indexed_tasks, None)
+
+        resource_catalog, asgs_by_task = self._collect_csom_task_equipment(
+            indexed_tasks, ignore_missing_endpoints=False
+        )
+
+        eq_inputs: list[TaskEquipmentInput] = []
+        for task_num, item in scope_items:
+            guid = str(item.get("Id") or "")
+            dur_days = self._parse_csom_duration_days(item.get("Duration", "0d"), 8.0)
+            b_start = _format_project_date(item.get("BaselineStart"))
+            b_finish = _format_project_date(item.get("BaselineFinish"))
+            has_b = (b_start is not None) or (b_finish is not None)
+            raw_b_cost = _safe_float(item.get("BaselineCost"), 0.0)
+            base_cost = round(raw_b_cost, 2) if (has_b or raw_b_cost > 0.0) else None
+            raw_fixed = item.get("FixedCost")
+            explicit_fixed = (
+                round(_safe_float(raw_fixed, 0.0), 2) if raw_fixed is not None else None
+            )
+
+            eq_inputs.append(
+                TaskEquipmentInput(
+                    task_id=task_num,
+                    unique_id=guid or task_num,
+                    name=str(item.get("Name") or ""),
+                    duration_days=dur_days,
+                    percent_complete=round(_safe_float(item.get("PercentComplete"), 0.0), 2),
+                    is_critical=bool(item.get("IsCritical", False)),
+                    start=_format_project_date(item.get("Start")),
+                    finish=_format_project_date(item.get("Finish")),
+                    total_cost=round(_safe_float(item.get("Cost"), 0.0), 2),
+                    actual_cost=round(_safe_float(item.get("ActualCost"), 0.0), 2),
+                    baseline_cost=base_cost,
+                    explicit_fixed_cost=explicit_fixed,
+                    all_assignments=asgs_by_task.get(task_num, []),
+                )
+            )
+
+        return build_equipment_costs_report(
+            project_name=project_name,
+            hours_per_day=8.0,
+            tasks=eq_inputs,
+            resource_catalog=resource_catalog,
+            scope_task_id=scope_task_id,
+            scope_task_name=scope_task_name,
+            scope_chapter_id=scope_chapter_id,
+            scope_chapter_name=scope_chapter_name,
+            solo_ruta_critica=solo_ruta_critica,
+            tipo_recurso=tipo_recurso,
+            grupo=grupo,
+            incluir_detalle_por_tarea=incluir_detalle_por_tarea,
+        )
+
 

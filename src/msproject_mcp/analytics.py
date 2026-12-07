@@ -12,6 +12,7 @@ import calendar
 import csv
 import heapq
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -21,6 +22,12 @@ import formualizer as fz
 from pydantic import BaseModel, Field
 
 _YYYY_MM_RE = re.compile(r"^(\d{4})-(\d{2})$")
+
+
+def normalize_search_text(text: str) -> str:
+    """Normaliza texto removiendo tildes y convirtiendo a minúsculas."""
+    nfkd = unicodedata.normalize("NFKD", text.strip().casefold())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
 
 
 def parse_project_datetime(value: Any) -> datetime | None:
@@ -236,14 +243,25 @@ class ResourceAssignmentDetail(BaseModel):
     task_name: str
     resource_id: int
     resource_name: str
+    resource_type: Literal["trabajo", "material", "coste"] = "trabajo"
+    resource_group: str = ""
+    material_label: str = ""
     units: float = 1.0
     units_pct: float = 100.0
     work_hours: float = 0.0
     actual_work_hours: float = 0.0
     remaining_work_hours: float = 0.0
     percent_work_complete: float = 0.0
+    standard_rate: float | None = None
+    standard_rate_label: str | None = None
+    overtime_rate: float | None = None
+    cost_per_use: float | None = None
+    cost_rate_table: str = "A"
     cost: float = 0.0
     actual_cost: float = 0.0
+    remaining_cost: float = 0.0
+    baseline_cost: float | None = None
+    cost_variance: float | None = None
     start: str | None = None
     finish: str | None = None
     critical_task: bool = False
@@ -273,6 +291,7 @@ class ResourceWorkloadItem(BaseModel):
     name: str
     resource_type: Literal["trabajo", "material", "coste"]
     group: str = ""
+    material_label: str = ""
     max_units: float = 1.0
     max_units_pct: float = 100.0
     peak_units: float = 0.0
@@ -285,9 +304,15 @@ class ResourceWorkloadItem(BaseModel):
     overtime_work_hours: float = 0.0
     available_capacity_hours: float = 0.0
     utilization_pct: float = 0.0
+    standard_rate: float | None = None
+    standard_rate_label: str | None = None
+    overtime_rate: float | None = None
+    cost_per_use: float | None = None
     cost: float = 0.0
     actual_cost: float = 0.0
     remaining_cost: float = 0.0
+    baseline_cost: float | None = None
+    cost_variance: float | None = None
     assigned_tasks_count: int = 0
     start: str | None = None
     finish: str | None = None
@@ -324,6 +349,114 @@ class ResourceAssignmentReport(BaseModel):
     resource: ResourceWorkloadItem
     assignments: list[ResourceAssignmentDetail] = Field(default_factory=list)
     overallocated_periods: list[ResourceTimephasedPoint] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Modelos de Equipos Asociados y Desglose de Costes
+# ---------------------------------------------------------------------------
+
+
+class TaskEquipmentAssignmentCost(BaseModel):
+    """Detalle económico y operativo de un equipo/recurso asignado a una tarea."""
+
+    resource_id: int
+    resource_name: str
+    resource_type: Literal["trabajo", "material", "coste"] = "trabajo"
+    group: str = ""
+    material_label: str = ""
+    units: float = 1.0
+    units_pct: float = 100.0
+    work_hours: float = 0.0
+    actual_work_hours: float = 0.0
+    remaining_work_hours: float = 0.0
+    standard_rate: float | None = None
+    standard_rate_label: str | None = None
+    overtime_rate: float | None = None
+    cost_per_use: float | None = None
+    cost_rate_table: str = "A"
+    planned_cost: float = 0.0
+    actual_cost: float = 0.0
+    remaining_cost: float = 0.0
+    baseline_cost: float | None = None
+    cost_variance: float | None = None
+
+
+class AggregatedEquipmentCostItem(BaseModel):
+    """Resumen agregado de coste y participación de un equipo/recurso en el alcance."""
+
+    resource_id: int
+    unique_id: int | str | None = None
+    name: str
+    resource_type: Literal["trabajo", "material", "coste"] = "trabajo"
+    group: str = ""
+    material_label: str = ""
+    standard_rate: float | None = None
+    standard_rate_label: str | None = None
+    overtime_rate: float | None = None
+    cost_per_use: float | None = None
+    max_units: float = 0.0
+    peak_units_in_scope: float = 0.0
+    tasks_count: int = 0
+    critical_tasks_count: int = 0
+    task_ids: list[int] = Field(default_factory=list)
+    work_hours: float = 0.0
+    actual_work_hours: float = 0.0
+    remaining_work_hours: float = 0.0
+    planned_cost: float = 0.0
+    actual_cost: float = 0.0
+    remaining_cost: float = 0.0
+    baseline_cost: float | None = None
+    cost_variance: float | None = None
+    share_of_equipment_cost_pct: float = 0.0
+
+
+class TaskEquipmentCostBreakdown(BaseModel):
+    """Desglose económico de una tarea entre costes de equipos y coste fijo."""
+
+    task_id: int
+    unique_id: int | str | None = None
+    name: str
+    duration_days: float = 0.0
+    percent_complete: float = 0.0
+    is_critical: bool = False
+    start: str | None = None
+    finish: str | None = None
+    total_task_cost: float = 0.0
+    actual_task_cost: float = 0.0
+    baseline_task_cost: float | None = None
+    equipment_cost: float = 0.0
+    fixed_cost: float = 0.0
+    equipment_count: int = 0
+    equipment: list[TaskEquipmentAssignmentCost] = Field(default_factory=list)
+
+
+class EquipmentCostsReport(BaseModel):
+    """Informe completo de equipos asociados y desglose de costes del proyecto."""
+
+    status: Literal["ok"] = "ok"
+    project_name: str
+    hours_per_day: float = 8.0
+    scope_task_id: int | None = None
+    scope_task_name: str | None = None
+    scope_chapter_id: int | None = None
+    scope_chapter_name: str | None = None
+    only_critical_filter: bool = False
+    resource_type_filter: Literal["trabajo", "material", "coste", "todos"] = "todos"
+    group_filter: str | None = None
+    total_tasks_evaluated: int = 0
+    tasks_with_equipment_count: int = 0
+    tasks_without_equipment_count: int = 0
+    distinct_equipment_count: int = 0
+    total_tasks_cost: float = 0.0
+    total_equipment_cost: float = 0.0
+    total_actual_equipment_cost: float = 0.0
+    total_remaining_equipment_cost: float = 0.0
+    total_baseline_equipment_cost: float | None = None
+    total_fixed_cost: float = 0.0
+    cost_by_resource_type: dict[str, float] = Field(default_factory=dict)
+    cost_by_group: dict[str, float] = Field(default_factory=dict)
+    equipment_summary: list[AggregatedEquipmentCostItem] = Field(default_factory=list)
+    tasks_breakdown: list[TaskEquipmentCostBreakdown] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +510,9 @@ class CriticalPathTaskItem(BaseModel):
     cost_variance: float | None = None
     was_critical_in_baseline: bool | None = None
     resource_names: list[str] = Field(default_factory=list)
+    equipment_cost: float = 0.0
+    fixed_cost: float = 0.0
+    associated_equipment: list[TaskEquipmentAssignmentCost] = Field(default_factory=list)
 
 
 class CriticalChainStep(BaseModel):
@@ -435,9 +571,12 @@ class CriticalPathReport(BaseModel):
     negative_slack_tasks_count: int = 0
     near_critical_tasks_count: int = 0
     critical_path_cost: float = 0.0
+    critical_path_equipment_cost: float = 0.0
+    critical_path_fixed_cost: float = 0.0
     critical_chain_task_ids: list[int] = Field(default_factory=list)
     critical_chain_duration_days: float = 0.0
     critical_chain: list[CriticalChainStep] = Field(default_factory=list)
+    critical_path_equipment: list[AggregatedEquipmentCostItem] = Field(default_factory=list)
     critical_tasks: list[CriticalPathTaskItem] = Field(default_factory=list)
     near_critical_tasks: list[CriticalPathTaskItem] = Field(default_factory=list)
     baseline_comparison: BaselineCriticalComparison = Field(
@@ -1158,6 +1297,8 @@ class TaskCriticalInput:
     baseline_duration_days: float | None = None
     baseline_cost: float | None = None
     resource_names: list[str] = field(default_factory=list)
+    fixed_cost: float | None = None
+    equipment_assignments: list[TaskEquipmentAssignmentCost] = field(default_factory=list)
 
 
 def _link_constraint_es(
@@ -1322,6 +1463,7 @@ def build_critical_path_report(
     scope_chapter_name: str | None = None,
     incluir_casi_criticas: bool = True,
     solo_pendientes: bool = False,
+    resource_catalog: dict[int, dict[str, Any]] | None = None,
 ) -> CriticalPathReport:
     """Construye el informe integral CPM de ruta crítica, holguras y línea base."""
     hours = float(hours_per_day) if hours_per_day and hours_per_day > 0 else 8.0
@@ -1500,6 +1642,21 @@ def build_critical_path_report(
         is_near = (not is_crit) and (t.percent_complete < 100.0) and (ts <= threshold)
         dp_info = driving_pred_map[tid]
 
+        eq_asgs = sorted(
+            t.equipment_assignments,
+            key=lambda a: (-a.planned_cost, a.resource_id),
+        )
+        eq_cost = _clean_float(sum(a.planned_cost for a in eq_asgs))
+        if t.fixed_cost is not None:
+            f_cost = _clean_float(t.fixed_cost)
+        else:
+            f_cost = _clean_float(max(0.0, float(t.cost) - eq_cost))
+        res_names = (
+            list(t.resource_names)
+            if t.resource_names
+            else [a.resource_name for a in eq_asgs if a.resource_name]
+        )
+
         items_by_id[tid] = CriticalPathTaskItem(
             id=tid,
             unique_id=t.unique_id,
@@ -1540,7 +1697,10 @@ def build_critical_path_report(
             duration_variance_days=dur_var,
             cost_variance=cost_var,
             was_critical_in_baseline=was_critical_map[tid],
-            resource_names=list(t.resource_names),
+            resource_names=res_names,
+            equipment_cost=eq_cost,
+            fixed_cost=f_cost,
+            associated_equipment=eq_asgs,
         )
 
     # Reconstrucción de la cadena crítica conductora desde la tarea terminal más tardía
@@ -1649,6 +1809,12 @@ def build_critical_path_report(
     crit_completed_count = len(all_crit_sorted) - crit_pending_count
     neg_slack_count = sum(1 for item in items_by_id.values() if item.negative_slack)
     crit_cost = _clean_float(sum(item.cost for item in all_crit_sorted))
+    crit_eq_cost = _clean_float(sum(item.equipment_cost for item in all_crit_sorted))
+    crit_fixed_cost = _clean_float(sum(item.fixed_cost for item in all_crit_sorted))
+    crit_path_equipment = aggregate_equipment_items(
+        [(item.id, True, item.associated_equipment) for item in all_crit_sorted],
+        resource_catalog=resource_catalog,
+    )
 
     filtered_critical = (
         [item for item in all_crit_sorted if item.percent_complete < 100.0]
@@ -1743,11 +1909,299 @@ def build_critical_path_report(
         negative_slack_tasks_count=neg_slack_count,
         near_critical_tasks_count=len(all_near_sorted),
         critical_path_cost=crit_cost,
+        critical_path_equipment_cost=crit_eq_cost,
+        critical_path_fixed_cost=crit_fixed_cost,
         critical_chain_task_ids=critical_chain_task_ids,
         critical_chain_duration_days=critical_chain_duration_days,
         critical_chain=critical_chain,
+        critical_path_equipment=crit_path_equipment,
         critical_tasks=filtered_critical,
         near_critical_tasks=filtered_near,
         baseline_comparison=baseline_comparison,
     )
+
+
+# ---------------------------------------------------------------------------
+# Agregador de Equipos Asociados y Desglose de Costes
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TaskEquipmentInput:
+    """Datos normalizados de una tarea y sus asignaciones para análisis económico."""
+
+    task_id: int
+    unique_id: int | str | None = None
+    name: str = ""
+    duration_days: float = 0.0
+    percent_complete: float = 0.0
+    is_critical: bool = False
+    start: str | None = None
+    finish: str | None = None
+    total_cost: float = 0.0
+    actual_cost: float = 0.0
+    baseline_cost: float | None = None
+    explicit_fixed_cost: float | None = None
+    all_assignments: list[TaskEquipmentAssignmentCost] = field(default_factory=list)
+
+
+def aggregate_equipment_items(
+    task_entries: list[tuple[int, bool, list[TaskEquipmentAssignmentCost]]],
+    resource_catalog: dict[int, dict[str, Any]] | None = None,
+) -> list[AggregatedEquipmentCostItem]:
+    """Agrega costes, horas y participación por equipo/recurso sobre un conjunto de tareas."""
+    catalog = resource_catalog or {}
+    buckets: dict[tuple[int, str], dict[str, Any]] = {}
+
+    for task_id, is_crit, asgs in task_entries:
+        units_per_res_in_task: dict[tuple[int, str], float] = {}
+        for asg in asgs:
+            key = (
+                (asg.resource_id, "")
+                if asg.resource_id > 0
+                else (0, normalize_search_text(asg.resource_name))
+            )
+            units_per_res_in_task[key] = units_per_res_in_task.get(key, 0.0) + asg.units
+            entry = buckets.get(key)
+            if entry is None:
+                cat = catalog.get(asg.resource_id, {})
+                entry = {
+                    "resource_id": asg.resource_id,
+                    "unique_id": cat.get("unique_id"),
+                    "name": cat.get("name") or asg.resource_name,
+                    "resource_type": cat.get("resource_type") or asg.resource_type,
+                    "group": cat.get("group") or asg.group,
+                    "material_label": cat.get("material_label") or asg.material_label,
+                    "standard_rate": (
+                        cat.get("standard_rate")
+                        if cat.get("standard_rate") is not None
+                        else asg.standard_rate
+                    ),
+                    "standard_rate_label": (
+                        cat.get("standard_rate_label")
+                        if cat.get("standard_rate_label") is not None
+                        else asg.standard_rate_label
+                    ),
+                    "overtime_rate": (
+                        cat.get("overtime_rate")
+                        if cat.get("overtime_rate") is not None
+                        else asg.overtime_rate
+                    ),
+                    "cost_per_use": (
+                        cat.get("cost_per_use")
+                        if cat.get("cost_per_use") is not None
+                        else asg.cost_per_use
+                    ),
+                    "max_units": float(cat.get("max_units") or 0.0),
+                    "peak_units": 0.0,
+                    "task_ids": set(),
+                    "critical_task_ids": set(),
+                    "work_hours": 0.0,
+                    "actual_work_hours": 0.0,
+                    "remaining_work_hours": 0.0,
+                    "planned_cost": 0.0,
+                    "actual_cost": 0.0,
+                    "remaining_cost": 0.0,
+                    "baseline_vals": [],
+                }
+                buckets[key] = entry
+
+            entry["task_ids"].add(task_id)
+            if is_crit:
+                entry["critical_task_ids"].add(task_id)
+            entry["work_hours"] += float(asg.work_hours)
+            entry["actual_work_hours"] += float(asg.actual_work_hours)
+            entry["remaining_work_hours"] += float(asg.remaining_work_hours)
+            entry["planned_cost"] += float(asg.planned_cost)
+            entry["actual_cost"] += float(asg.actual_cost)
+            entry["remaining_cost"] += float(asg.remaining_cost)
+            if asg.baseline_cost is not None:
+                entry["baseline_vals"].append(float(asg.baseline_cost))
+
+        for key, task_units in units_per_res_in_task.items():
+            if task_units > buckets[key]["peak_units"]:
+                buckets[key]["peak_units"] = task_units
+
+    total_eq_cost = sum(entry["planned_cost"] for entry in buckets.values())
+    items: list[AggregatedEquipmentCostItem] = []
+
+    for entry in buckets.values():
+        planned = _clean_float(entry["planned_cost"])
+        actual = _clean_float(entry["actual_cost"])
+        rem = _clean_float(entry["remaining_cost"])
+        base_vals: list[float] = entry["baseline_vals"]
+        base_cost = _clean_float(sum(base_vals)) if base_vals else None
+        cost_var = _clean_float(planned - base_cost) if base_cost is not None else None
+        share = round((planned / total_eq_cost) * 100.0, 2) if total_eq_cost > 0 else 0.0
+
+        items.append(
+            AggregatedEquipmentCostItem(
+                resource_id=entry["resource_id"],
+                unique_id=entry["unique_id"],
+                name=entry["name"],
+                resource_type=entry["resource_type"],
+                group=entry["group"],
+                material_label=entry["material_label"],
+                standard_rate=entry["standard_rate"],
+                standard_rate_label=entry["standard_rate_label"],
+                overtime_rate=entry["overtime_rate"],
+                cost_per_use=entry["cost_per_use"],
+                max_units=round(float(entry["max_units"]), 4),
+                peak_units_in_scope=round(float(entry["peak_units"]), 4),
+                tasks_count=len(entry["task_ids"]),
+                critical_tasks_count=len(entry["critical_task_ids"]),
+                task_ids=sorted(entry["task_ids"]),
+                work_hours=_clean_float(entry["work_hours"]),
+                actual_work_hours=_clean_float(entry["actual_work_hours"]),
+                remaining_work_hours=_clean_float(entry["remaining_work_hours"]),
+                planned_cost=planned,
+                actual_cost=actual,
+                remaining_cost=rem,
+                baseline_cost=base_cost,
+                cost_variance=cost_var,
+                share_of_equipment_cost_pct=share,
+            )
+        )
+
+    items.sort(key=lambda it: (-it.planned_cost, -it.work_hours, it.resource_id))
+    return items
+
+
+def build_equipment_costs_report(
+    *,
+    project_name: str,
+    hours_per_day: float,
+    tasks: list[TaskEquipmentInput],
+    resource_catalog: dict[int, dict[str, Any]] | None = None,
+    scope_task_id: int | None = None,
+    scope_task_name: str | None = None,
+    scope_chapter_id: int | None = None,
+    scope_chapter_name: str | None = None,
+    solo_ruta_critica: bool = False,
+    tipo_recurso: Literal["trabajo", "material", "coste", "todos"] = "todos",
+    grupo: str | None = None,
+    incluir_detalle_por_tarea: bool = True,
+) -> EquipmentCostsReport:
+    """Construye el informe agregado y por tarea de equipos asociados y sus costes."""
+    hours = float(hours_per_day) if hours_per_day and hours_per_day > 0 else 8.0
+    group_clean = grupo.strip() if isinstance(grupo, str) and grupo.strip() else None
+    group_norm = normalize_search_text(group_clean) if group_clean else ""
+
+    scoped_tasks = [t for t in tasks if t.is_critical] if solo_ruta_critica else list(tasks)
+
+    def _matches_assignment(asg: TaskEquipmentAssignmentCost) -> bool:
+        if tipo_recurso != "todos" and asg.resource_type != tipo_recurso:
+            return False
+        if group_norm:
+            return group_norm in normalize_search_text(asg.group)
+        return True
+
+    task_entries_for_agg: list[tuple[int, bool, list[TaskEquipmentAssignmentCost]]] = []
+    breakdown_rows: list[TaskEquipmentCostBreakdown] = []
+
+    total_tasks_cost = 0.0
+    total_fixed_cost = 0.0
+    tasks_with_eq = 0
+    tasks_without_eq = 0
+
+    for t in scoped_tasks:
+        # Calcula coste fijo ANTES de filtrar asignaciones por tipo o grupo
+        all_asg_cost = sum(a.planned_cost for a in t.all_assignments)
+        if t.explicit_fixed_cost is not None and t.explicit_fixed_cost > 0.0:
+            fixed_cost = _clean_float(t.explicit_fixed_cost)
+        else:
+            fixed_cost = _clean_float(max(0.0, float(t.total_cost) - all_asg_cost))
+
+        filtered_asgs = sorted(
+            [a for a in t.all_assignments if _matches_assignment(a)],
+            key=lambda a: (-a.planned_cost, a.resource_id),
+        )
+        eq_cost = _clean_float(sum(a.planned_cost for a in filtered_asgs))
+
+        total_tasks_cost += float(t.total_cost)
+        total_fixed_cost += fixed_cost
+        if filtered_asgs:
+            tasks_with_eq += 1
+        else:
+            tasks_without_eq += 1
+
+        task_entries_for_agg.append((t.task_id, t.is_critical, filtered_asgs))
+
+        if incluir_detalle_por_tarea:
+            breakdown_rows.append(
+                TaskEquipmentCostBreakdown(
+                    task_id=t.task_id,
+                    unique_id=t.unique_id,
+                    name=t.name,
+                    duration_days=_clean_float(t.duration_days),
+                    percent_complete=_clean_float(t.percent_complete),
+                    is_critical=t.is_critical,
+                    start=t.start,
+                    finish=t.finish,
+                    total_task_cost=_clean_float(t.total_cost),
+                    actual_task_cost=_clean_float(t.actual_cost),
+                    baseline_task_cost=(
+                        _clean_float(t.baseline_cost)
+                        if t.baseline_cost is not None
+                        else None
+                    ),
+                    equipment_cost=eq_cost,
+                    fixed_cost=fixed_cost,
+                    equipment_count=len(filtered_asgs),
+                    equipment=filtered_asgs,
+                )
+            )
+
+    equipment_summary = aggregate_equipment_items(
+        task_entries_for_agg,
+        resource_catalog=resource_catalog,
+    )
+
+    total_eq_cost = _clean_float(sum(it.planned_cost for it in equipment_summary))
+    total_actual_eq = _clean_float(sum(it.actual_cost for it in equipment_summary))
+    total_rem_eq = _clean_float(sum(it.remaining_cost for it in equipment_summary))
+    base_items = [it.baseline_cost for it in equipment_summary if it.baseline_cost is not None]
+    total_base_eq = _clean_float(sum(base_items)) if base_items else None
+
+    cost_by_type_raw: dict[str, float] = {}
+    cost_by_group_raw: dict[str, float] = {}
+    for it in equipment_summary:
+        cost_by_type_raw[it.resource_type] = (
+            cost_by_type_raw.get(it.resource_type, 0.0) + it.planned_cost
+        )
+        grp_key = it.group.strip() or "Sin grupo"
+        cost_by_group_raw[grp_key] = cost_by_group_raw.get(grp_key, 0.0) + it.planned_cost
+
+    cost_by_type = {k: _clean_float(v) for k, v in cost_by_type_raw.items()}
+    cost_by_group = {
+        k: _clean_float(v)
+        for k, v in sorted(cost_by_group_raw.items(), key=lambda kv: (-kv[1], kv[0]))
+    }
+
+    return EquipmentCostsReport(
+        project_name=project_name,
+        hours_per_day=hours,
+        scope_task_id=scope_task_id,
+        scope_task_name=scope_task_name,
+        scope_chapter_id=scope_chapter_id,
+        scope_chapter_name=scope_chapter_name,
+        only_critical_filter=solo_ruta_critica,
+        resource_type_filter=tipo_recurso,
+        group_filter=group_clean,
+        total_tasks_evaluated=len(scoped_tasks),
+        tasks_with_equipment_count=tasks_with_eq,
+        tasks_without_equipment_count=tasks_without_eq,
+        distinct_equipment_count=len(equipment_summary),
+        total_tasks_cost=_clean_float(total_tasks_cost),
+        total_equipment_cost=total_eq_cost,
+        total_actual_equipment_cost=total_actual_eq,
+        total_remaining_equipment_cost=total_rem_eq,
+        total_baseline_equipment_cost=total_base_eq,
+        total_fixed_cost=_clean_float(total_fixed_cost),
+        cost_by_resource_type=cost_by_type,
+        cost_by_group=cost_by_group,
+        equipment_summary=equipment_summary,
+        tasks_breakdown=breakdown_rows,
+    )
+
 

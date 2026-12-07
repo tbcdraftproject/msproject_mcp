@@ -49,6 +49,9 @@ class FakeCOMAssignment:
     PercentWorkComplete: float | None = None
     Cost: float = 0.0
     ActualCost: float = 0.0
+    RemainingCost: float | None = None
+    BaselineCost: float | None = None
+    CostRateTable: int | str = 0
     Start: str = "2026-06-01T08:00:00"
     Finish: str = "2026-06-05T17:00:00"
 
@@ -62,6 +65,7 @@ class FakeCOMResource:
     Name: str
     Type: int = 0
     Group: str = ""
+    MaterialLabel: str = ""
     MaxUnits: Any = 1.0
     PeakUnits: Any = 0.0
     Overallocated: bool = False
@@ -69,9 +73,13 @@ class FakeCOMResource:
     ActualWork: float = 0.0
     RemainingWork: float | None = None
     OvertimeWork: float = 0.0
+    StandardRate: Any = None
+    OvertimeRate: Any = None
+    CostPerUse: Any = None
     Cost: float = 0.0
     ActualCost: float = 0.0
     RemainingCost: float | None = None
+    BaselineCost: float | None = None
     Start: str | None = None
     Finish: str | None = None
     Assignments: list[FakeCOMAssignment | None] = field(default_factory=list)
@@ -79,7 +87,7 @@ class FakeCOMResource:
     raise_on_max_units: bool = False
 
     def __getattribute__(self, name: str) -> Any:
-        if name in ("MaxUnits", "PeakUnits") and object.__getattribute__(
+        if name in ("MaxUnits", "PeakUnits", "OvertimeRate") and object.__getattribute__(
             self, "raise_on_max_units"
         ):
             raise FakeCOMError(1101, "Property not applicable to material resource")
@@ -110,6 +118,7 @@ class FakeCOMTask:
     Cost: float = 0.0
     BaselineCost: float = 0.0
     ActualCost: float = 0.0
+    FixedCost: float | None = None
     BCWP: float = 0.0
     Work: float = 0.0
     ActualWork: float = 0.0
@@ -364,6 +373,7 @@ def sample_com_project() -> FakeCOMProject:
             ActualWork=9600.0,
             RemainingWork=4800.0,
             OvertimeWork=480.0,
+            StandardRate="50,00 €/hora",
             Cost=81772.55,
             ActualCost=41772.55,
             Assignments=[asg_jefe_t2, asg_jefe_t3],
@@ -380,6 +390,7 @@ def sample_com_project() -> FakeCOMProject:
             Work=1200.0,  # 20 h en julio (sin sobreasignación)
             ActualWork=0.0,
             RemainingWork=1200.0,
+            StandardRate="35,00 €/hora",
             Cost=2500.0,
             Assignments=[asg_topografo_t4],
         ),
@@ -389,6 +400,8 @@ def sample_com_project() -> FakeCOMProject:
             Name="Hormigón HA-25",
             Type=1,  # Material: MaxUnits dispara FakeCOMError(1101) si se consulta
             Group="Materiales",
+            MaterialLabel="m³",
+            StandardRate="105,00 €/m³",
             Cost=89321.86,
             Assignments=[asg_hormigon_t3],
             raise_on_max_units=True,
