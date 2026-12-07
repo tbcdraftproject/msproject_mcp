@@ -33,6 +33,7 @@ mcp = FastMCP(
     instructions=(
         "Puente MCP entre Microsoft Project y un motor de cálculo presupuestario "
         "en Excel (formualizer). Permite calcular duraciones/costes en Excel, "
+        "analizar en profundidad la ruta crítica y holguras CPM (analizar_ruta_critica), "
         "generar informes de evolución de producción mensual (Curva S con exportación "
         "a xlsx/csv/markdown), consultar carga de trabajo y sobreasignaciones de "
         "recursos, y crear tareas en MS Project. Antes de ejecutar "
@@ -254,6 +255,56 @@ def generar_informe_estado_proyecto() -> str:
 
 
 @mcp.tool()
+def analizar_ruta_critica(
+    umbral_holgura_dias: float = 5.0,
+    capitulo_id: int | None = None,
+    incluir_casi_criticas: bool = True,
+    solo_pendientes: bool = False,
+) -> dict[str, Any]:
+    """Analiza en profundidad la ruta crítica, holguras, cadena conductora y línea base.
+
+    Calcula la red CPM completa (Early/Late Start & Finish, holgura total y libre),
+    combina holguras reales de MS Project cuando están disponibles, identifica tareas
+    casi críticas bajo el umbral indicado, reconstruye la cadena conductora paso a paso
+    siguiendo vínculos de precedencia (FS/FC, SS/CC, FF, SF/CF con retardos) y compara
+    la ruta crítica actual frente a la línea base guardada.
+
+    Args:
+        umbral_holgura_dias: Umbral máximo de holgura total en días laborables (>= 0)
+            para considerar una tarea no completada como casi crítica (por defecto ``5.0``).
+        capitulo_id: ID numérico opcional de una tarea resumen (capítulo) o tarea para
+            acotar el análisis a esa rama del cronograma.
+        incluir_casi_criticas: Si es ``True``, devuelve la lista ordenada de tareas casi
+            críticas con holgura <= ``umbral_holgura_dias``.
+        solo_pendientes: Si es ``True``, filtra las listas devueltas para mostrar
+            únicamente tareas críticas y casi críticas pendientes (``percent_complete < 100``).
+
+    Returns:
+        Diccionario JSON estructurado con métricas de red CPM, cadena crítica conductora,
+        tareas críticas, tareas casi críticas y comparativa frente a línea base.
+    """
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_critical_path_analysis(
+            umbral_holgura_dias=umbral_holgura_dias,
+            capitulo_id=capitulo_id,
+            incluir_casi_criticas=incluir_casi_criticas,
+            solo_pendientes=solo_pendientes,
+        )
+        return report.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning("Error controlado analizando ruta crítica: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en analizar_ruta_critica")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
 def generar_informe_evolucion_produccion_mensual(
     fecha_inicio: str | None = None,
     fecha_fin: str | None = None,
@@ -434,6 +485,33 @@ def consultar_detalle_asignaciones_recurso(
 def obtener_resumen_estado_proyecto() -> str:
     """Recurso MCP estático de solo lectura con el informe de estado del proyecto."""
     return _build_project_status_json()
+
+
+@mcp.resource(
+    "project://ruta-critica/analisis",
+    name="Análisis CPM de Ruta Crítica y Holguras",
+    description="Análisis detallado de ruta crítica, holgura total/libre, tareas casi críticas, cadena conductora y desviación frente a línea base.",
+    mime_type="application/json",
+)
+def obtener_analisis_ruta_critica_recurso() -> str:
+    """Recurso MCP estático de solo lectura con el análisis CPM de ruta crítica."""
+    try:
+        adapter = get_project_adapter()
+        report = adapter.get_critical_path_analysis()
+        return json.dumps(report.model_dump(mode="json"), ensure_ascii=False)
+    except MSProjectAdapterError as exc:
+        logger.warning("Error leyendo recurso project://ruta-critica/analisis: %s", exc.message)
+        return json.dumps(exc.to_error_dict(), ensure_ascii=False)
+    except Exception as exc:
+        logger.exception("Error inesperado en project://ruta-critica/analisis")
+        return json.dumps(
+            {
+                "status": "error",
+                "error_code": "unexpected_msproject_error",
+                "message": str(exc),
+            },
+            ensure_ascii=False,
+        )
 
 
 @mcp.resource(

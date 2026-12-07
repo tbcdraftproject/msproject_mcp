@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import calendar
 import csv
+import heapq
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -31,7 +32,7 @@ def parse_project_datetime(value: Any) -> datetime | None:
     if isinstance(value, date):
         return datetime(value.year, value.month, value.day)
     text = str(value).strip()
-    if not text or text.upper() in ("NA", "N/A", "NONE"):
+    if not text or text.upper() in ("NA", "N/A", "N/D", "NODISP", "NONE"):
         return None
 
     ym_match = _YYYY_MM_RE.match(text)
@@ -85,6 +86,19 @@ def count_business_days(start_date: date, end_date: date) -> int:
         if (start_wd + offset) % 7 < 5:
             biz_days += 1
     return biz_days
+
+
+def signed_business_days_diff(reference_date: date, target_date: date) -> float:
+    """Calcula días laborables con signo de ``target_date`` respecto a ``reference_date``.
+
+    Un valor positivo indica retraso respecto a ``reference_date``; un valor
+    negativo indica adelanto.
+    """
+    if target_date == reference_date:
+        return 0.0
+    if target_date > reference_date:
+        return float(count_business_days(reference_date + timedelta(days=1), target_date))
+    return -float(count_business_days(target_date + timedelta(days=1), reference_date))
 
 
 def iter_month_buckets(
@@ -310,6 +324,125 @@ class ResourceAssignmentReport(BaseModel):
     resource: ResourceWorkloadItem
     assignments: list[ResourceAssignmentDetail] = Field(default_factory=list)
     overallocated_periods: list[ResourceTimephasedPoint] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Modelos de Ruta Crítica, Holguras (CPM), Cadena Conductora y Línea Base
+# ---------------------------------------------------------------------------
+
+
+class PredecessorLink(BaseModel):
+    """Vínculo de precedencia normalizado entre tareas."""
+
+    predecessor_id: int
+    link_type: Literal["FS", "SS", "FF", "SF"] = "FS"
+    lag_days: float = 0.0
+    raw_token: str = ""
+
+
+class CriticalPathTaskItem(BaseModel):
+    """Detalle analítico de una tarea evaluada en el análisis CPM de ruta crítica."""
+
+    id: int
+    unique_id: int | str | None = None
+    name: str
+    duration_days: float
+    percent_complete: float
+    cost: float = 0.0
+    start: str | None = None
+    finish: str | None = None
+    predecessors: str = ""
+    parsed_predecessors: list[PredecessorLink] = Field(default_factory=list)
+    successor_ids: list[int] = Field(default_factory=list)
+    driving_predecessor_id: int | None = None
+    is_critical: bool = False
+    is_near_critical: bool = False
+    slack_source: Literal["msproject", "cpm_calculated"] = "cpm_calculated"
+    total_slack_days: float = 0.0
+    free_slack_days: float = 0.0
+    negative_slack: bool = False
+    cpm_early_start_days: float = 0.0
+    cpm_early_finish_days: float = 0.0
+    cpm_late_start_days: float = 0.0
+    cpm_late_finish_days: float = 0.0
+    cpm_total_float_days: float = 0.0
+    cpm_free_float_days: float = 0.0
+    baseline_start: str | None = None
+    baseline_finish: str | None = None
+    baseline_duration_days: float | None = None
+    baseline_cost: float | None = None
+    finish_variance_working_days: float | None = None
+    finish_variance_calendar_days: int | None = None
+    duration_variance_days: float | None = None
+    cost_variance: float | None = None
+    was_critical_in_baseline: bool | None = None
+    resource_names: list[str] = Field(default_factory=list)
+
+
+class CriticalChainStep(BaseModel):
+    """Paso secuencial dentro de la cadena crítica conductora."""
+
+    step: int
+    task_id: int
+    name: str
+    duration_days: float
+    percent_complete: float
+    start: str | None = None
+    finish: str | None = None
+    link_from_previous: str | None = None
+    total_slack_days: float = 0.0
+    finish_variance_working_days: float | None = None
+
+
+class BaselineCriticalComparison(BaseModel):
+    """Comparativa de la ruta crítica actual frente a la línea base guardada."""
+
+    has_baseline: bool = False
+    tasks_with_baseline_count: int = 0
+    baseline_project_finish: str | None = None
+    current_project_finish: str | None = None
+    project_finish_variance_working_days: float | None = None
+    project_finish_variance_calendar_days: int | None = None
+    baseline_critical_task_ids: list[int] = Field(default_factory=list)
+    newly_critical_task_ids: list[int] = Field(default_factory=list)
+    no_longer_critical_task_ids: list[int] = Field(default_factory=list)
+    remained_critical_task_ids: list[int] = Field(default_factory=list)
+    critical_path_shifted: bool = False
+    delayed_critical_tasks_count: int = 0
+    max_critical_delay_working_days: float = 0.0
+    top_delayed_critical_tasks: list[CriticalPathTaskItem] = Field(default_factory=list)
+
+
+class CriticalPathReport(BaseModel):
+    """Informe completo de análisis de ruta crítica, holguras, cadena y línea base."""
+
+    status: Literal["ok"] = "ok"
+    project_name: str
+    hours_per_day: float = 8.0
+    scope_chapter_id: int | None = None
+    scope_chapter_name: str | None = None
+    near_critical_threshold_days: float = 5.0
+    only_pending_filter: bool = False
+    total_leaf_tasks_evaluated: int = 0
+    has_dependency_cycle: bool = False
+    unlinked_tasks_count: int = 0
+    project_start: str | None = None
+    project_finish: str | None = None
+    cpm_network_duration_days: float = 0.0
+    critical_tasks_count: int = 0
+    critical_pending_count: int = 0
+    critical_completed_count: int = 0
+    negative_slack_tasks_count: int = 0
+    near_critical_tasks_count: int = 0
+    critical_path_cost: float = 0.0
+    critical_chain_task_ids: list[int] = Field(default_factory=list)
+    critical_chain_duration_days: float = 0.0
+    critical_chain: list[CriticalChainStep] = Field(default_factory=list)
+    critical_tasks: list[CriticalPathTaskItem] = Field(default_factory=list)
+    near_critical_tasks: list[CriticalPathTaskItem] = Field(default_factory=list)
+    baseline_comparison: BaselineCriticalComparison = Field(
+        default_factory=BaselineCriticalComparison
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -913,3 +1046,708 @@ def _export_production_markdown(report: MonthlyProductionReport, target: Path) -
             f"{pt.actual_cost:,.2f} | {pt.cumulative_variance:,.2f} | {spi_str} |"
         )
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Motor CPM, parser de predecesoras, cadena crítica y comparativa línea base
+# ---------------------------------------------------------------------------
+
+_PREDECESSOR_TOKEN_RE = re.compile(
+    r"(?:^|[\s,;]+)"
+    r"(?P<token>"
+    r"(?P<id>\d+)"
+    r"\s*(?P<type>FS|FC|SS|CC|FF|SF|CF)?"
+    r"(?:\s*(?P<sign>[+-])\s*"
+    r"(?P<num>\d+(?:\.\d+|,\d+(?=\s*(?:%|(?:em|eh|ed|ew|mes(?:es)?|mons?|semanas?|sems?|wks?|w|s|d[ií]as?|days?|d|horas?|hrs?|h|mins?|m)\b)))?)"
+    r"\s*(?P<unit>%(?!\w)|(?:em|eh|ed|ew|mes(?:es)?|mons?|semanas?|sems?|wks?|w|s|d[ií]as?|days?|d|horas?|hrs?|h|mins?|m)\b)?"
+    r")?"
+    r")(?=$|[\s,;])",
+    re.IGNORECASE,
+)
+
+_LINK_TYPE_MAP: dict[str, Literal["FS", "SS", "FF", "SF"]] = {
+    "FS": "FS",
+    "FC": "FS",
+    "SS": "SS",
+    "CC": "SS",
+    "FF": "FF",
+    "SF": "SF",
+    "CF": "SF",
+}
+
+
+def _clean_float(val: float) -> float:
+    rounded = round(float(val), 2)
+    return 0.0 if abs(rounded) < 1e-9 else rounded
+
+
+def parse_predecessor_links(
+    raw: str,
+    hours_per_day: float = 8.0,
+    durations_by_id: dict[int, float] | None = None,
+) -> list[PredecessorLink]:
+    """Parsea la cadena de predecesoras de MS Project (ES/EN) a vínculos normalizados."""
+    if not raw or not str(raw).strip():
+        return []
+    text = str(raw).strip()
+    hours = float(hours_per_day) if hours_per_day and hours_per_day > 0 else 8.0
+    links: list[PredecessorLink] = []
+
+    for match in _PREDECESSOR_TOKEN_RE.finditer(text):
+        pred_id = int(match.group("id"))
+        raw_type = (match.group("type") or "FS").upper()
+        norm_type = _LINK_TYPE_MAP.get(raw_type, "FS")
+
+        lag_days = 0.0
+        sign_str = match.group("sign")
+        num_str = match.group("num")
+        unit_str = (match.group("unit") or "").strip().lower()
+
+        if sign_str and num_str:
+            mag = float(num_str.replace(",", "."))
+            if unit_str == "%":
+                pred_dur = (
+                    float(durations_by_id.get(pred_id, 0.0))
+                    if durations_by_id is not None
+                    else 0.0
+                )
+                lag_days = (mag / 100.0) * pred_dur
+            elif unit_str in ("m", "min", "mins", "em"):
+                lag_days = mag / (hours * 60.0)
+            elif unit_str in ("h", "hr", "hrs", "hora", "horas", "eh"):
+                lag_days = mag / hours
+            elif unit_str in ("s", "sem", "sems", "semana", "semanas", "w", "wk", "wks", "ew"):
+                lag_days = mag * 5.0
+            elif unit_str in ("mes", "meses", "mon", "mons"):
+                lag_days = mag * 20.0
+            else:
+                # "", "d", "dia", "día", "dias", "días", "day", "days", "ed"
+                lag_days = mag
+            if sign_str == "-":
+                lag_days = -lag_days
+
+        links.append(
+            PredecessorLink(
+                predecessor_id=pred_id,
+                link_type=norm_type,
+                lag_days=_clean_float(lag_days),
+                raw_token=match.group("token").strip(),
+            )
+        )
+    return links
+
+
+@dataclass
+class TaskCriticalInput:
+    """Datos normalizados de una tarea hoja para el análisis de ruta crítica."""
+
+    task_id: int
+    unique_id: int | str | None = None
+    name: str = ""
+    duration_days: float = 0.0
+    percent_complete: float = 0.0
+    cost: float = 0.0
+    start: str | None = None
+    finish: str | None = None
+    predecessors: str = ""
+    critical_flag: bool = False
+    msproject_total_slack_days: float | None = None
+    msproject_free_slack_days: float | None = None
+    baseline_start: str | None = None
+    baseline_finish: str | None = None
+    baseline_duration_days: float | None = None
+    baseline_cost: float | None = None
+    resource_names: list[str] = field(default_factory=list)
+
+
+def _link_constraint_es(
+    link_type: Literal["FS", "SS", "FF", "SF"],
+    lag_days: float,
+    pred_es: float,
+    pred_ef: float,
+    succ_dur: float,
+) -> float:
+    if link_type == "FS":
+        return pred_ef + lag_days
+    if link_type == "SS":
+        return pred_es + lag_days
+    if link_type == "FF":
+        return pred_ef + lag_days - succ_dur
+    # SF
+    return pred_es + lag_days - succ_dur
+
+
+def _run_cpm_network(
+    task_ids: list[int],
+    durations_by_id: dict[int, float],
+    incoming_links: dict[int, list[PredecessorLink]],
+    outgoing_links: dict[int, list[tuple[int, PredecessorLink]]],
+) -> dict[str, Any]:
+    """Ejecuta ordenación topológica (tolerante a ciclos) y pasadas CPM ida/vuelta."""
+    in_degree: dict[int, int] = {
+        tid: len(incoming_links.get(tid, ())) for tid in task_ids
+    }
+    heap: list[int] = [tid for tid in task_ids if in_degree[tid] == 0]
+    heapq.heapify(heap)
+
+    topo_order: list[int] = []
+    visited: set[int] = set()
+    has_cycle = False
+
+    while len(topo_order) < len(task_ids):
+        if not heap:
+            has_cycle = True
+            remaining = [tid for tid in task_ids if tid not in visited]
+            remaining.sort(key=lambda tid: (in_degree[tid], tid))
+            heapq.heappush(heap, remaining[0])
+
+        u = heapq.heappop(heap)
+        if u in visited:
+            continue
+        visited.add(u)
+        topo_order.append(u)
+        for v, _link in outgoing_links.get(u, ()):
+            if v in visited:
+                continue
+            in_degree[v] = max(0, in_degree[v] - 1)
+            if in_degree[v] == 0:
+                heapq.heappush(heap, v)
+
+    rank: dict[int, int] = {tid: idx for idx, tid in enumerate(topo_order)}
+    dur: dict[int, float] = {
+        tid: max(0.0, float(durations_by_id.get(tid, 0.0))) for tid in task_ids
+    }
+
+    # Pasada hacia adelante (Forward Pass)
+    es: dict[int, float] = {}
+    ef: dict[int, float] = {}
+    for v in topo_order:
+        v_es = 0.0
+        v_dur = dur[v]
+        for link in incoming_links.get(v, ()):
+            u = link.predecessor_id
+            if rank[u] >= rank[v]:
+                continue
+            cand = _link_constraint_es(link.link_type, link.lag_days, es[u], ef[u], v_dur)
+            if cand > v_es:
+                v_es = cand
+        es[v] = v_es
+        ef[v] = v_es + v_dur
+
+    project_ef = max(ef.values(), default=0.0)
+
+    # Pasada hacia atrás (Backward Pass)
+    ls: dict[int, float] = {}
+    lf: dict[int, float] = {}
+    for u in reversed(topo_order):
+        u_dur = dur[u]
+        u_lf = project_ef
+        u_ls = project_ef - u_dur
+        for v, link in outgoing_links.get(u, ()):
+            if rank[u] >= rank[v]:
+                continue
+            if link.link_type == "FS":
+                lf_cand = ls[v] - link.lag_days
+                ls_cand = lf_cand - u_dur
+            elif link.link_type == "SS":
+                ls_cand = ls[v] - link.lag_days
+                lf_cand = ls_cand + u_dur
+            elif link.link_type == "FF":
+                lf_cand = lf[v] - link.lag_days
+                ls_cand = lf_cand - u_dur
+            else:  # SF
+                ls_cand = lf[v] - link.lag_days
+                lf_cand = ls_cand + u_dur
+            if ls_cand < u_ls:
+                u_ls = ls_cand
+                u_lf = lf_cand
+        ls[u] = u_ls
+        lf[u] = u_lf
+
+    total_float: dict[int, float] = {
+        tid: _clean_float(ls[tid] - es[tid]) for tid in task_ids
+    }
+
+    free_float: dict[int, float] = {}
+    for u in task_ids:
+        valid_out = [
+            (v, link) for v, link in outgoing_links.get(u, ()) if rank[u] < rank[v]
+        ]
+        if not valid_out:
+            free_float[u] = _clean_float(project_ef - ef[u])
+            continue
+        diffs: list[float] = []
+        for v, link in valid_out:
+            if link.link_type == "FS":
+                diffs.append(es[v] - (ef[u] + link.lag_days))
+            elif link.link_type == "SS":
+                diffs.append(es[v] - (es[u] + link.lag_days))
+            elif link.link_type == "FF":
+                diffs.append(ef[v] - (ef[u] + link.lag_days))
+            else:  # SF
+                diffs.append(ef[v] - (es[u] + link.lag_days))
+        min_diff = min(diffs)
+        if total_float[u] >= 0.0 and min_diff < 0.0 and abs(min_diff) < 1e-6:
+            min_diff = 0.0
+        free_float[u] = _clean_float(min_diff)
+
+    return {
+        "topo_order": topo_order,
+        "rank": rank,
+        "has_cycle": has_cycle,
+        "es": es,
+        "ef": ef,
+        "ls": ls,
+        "lf": lf,
+        "project_ef": project_ef,
+        "total_float": total_float,
+        "free_float": free_float,
+    }
+
+
+def _format_link_step(pred_id: int, link: PredecessorLink) -> str:
+    lag_txt = ""
+    if abs(link.lag_days) >= 1e-6:
+        lag_txt = f"{link.lag_days:+g}d"
+    return f"{pred_id}{link.link_type}{lag_txt}"
+
+
+def build_critical_path_report(
+    *,
+    project_name: str,
+    hours_per_day: float,
+    tasks: list[TaskCriticalInput],
+    umbral_holgura_dias: float = 5.0,
+    scope_chapter_id: int | None = None,
+    scope_chapter_name: str | None = None,
+    incluir_casi_criticas: bool = True,
+    solo_pendientes: bool = False,
+) -> CriticalPathReport:
+    """Construye el informe integral CPM de ruta crítica, holguras y línea base."""
+    hours = float(hours_per_day) if hours_per_day and hours_per_day > 0 else 8.0
+    threshold = max(0.0, float(umbral_holgura_dias))
+
+    if not tasks:
+        return CriticalPathReport(
+            project_name=project_name,
+            hours_per_day=hours,
+            scope_chapter_id=scope_chapter_id,
+            scope_chapter_name=scope_chapter_name,
+            near_critical_threshold_days=threshold,
+            only_pending_filter=solo_pendientes,
+        )
+
+    task_by_id: dict[int, TaskCriticalInput] = {t.task_id: t for t in tasks}
+    task_ids = [t.task_id for t in tasks]
+    durations_by_id: dict[int, float] = {
+        t.task_id: max(0.0, float(t.duration_days)) for t in tasks
+    }
+
+    parsed_by_id: dict[int, list[PredecessorLink]] = {}
+    incoming_links: dict[int, list[PredecessorLink]] = {tid: [] for tid in task_ids}
+    outgoing_links: dict[int, list[tuple[int, PredecessorLink]]] = {
+        tid: [] for tid in task_ids
+    }
+    successor_ids_map: dict[int, set[int]] = {tid: set() for tid in task_ids}
+
+    for t in tasks:
+        parsed = parse_predecessor_links(
+            t.predecessors,
+            hours_per_day=hours,
+            durations_by_id=durations_by_id,
+        )
+        parsed_by_id[t.task_id] = parsed
+        for link in parsed:
+            if link.predecessor_id in task_by_id and link.predecessor_id != t.task_id:
+                incoming_links[t.task_id].append(link)
+                outgoing_links[link.predecessor_id].append((t.task_id, link))
+                successor_ids_map[link.predecessor_id].add(t.task_id)
+
+    cpm = _run_cpm_network(task_ids, durations_by_id, incoming_links, outgoing_links)
+    rank: dict[int, int] = cpm["rank"]
+    es: dict[int, float] = cpm["es"]
+    ef: dict[int, float] = cpm["ef"]
+    ls: dict[int, float] = cpm["ls"]
+    lf: dict[int, float] = cpm["lf"]
+    cpm_tf: dict[int, float] = cpm["total_float"]
+    cpm_ff: dict[int, float] = cpm["free_float"]
+
+    any_msp_critical = any(bool(t.critical_flag) for t in tasks)
+
+    slack_source_map: dict[int, Literal["msproject", "cpm_calculated"]] = {}
+    total_slack_map: dict[int, float] = {}
+    free_slack_map: dict[int, float] = {}
+    is_critical_map: dict[int, bool] = {}
+
+    for t in tasks:
+        tid = t.task_id
+        if t.msproject_total_slack_days is not None:
+            slack_source_map[tid] = "msproject"
+            ts = _clean_float(t.msproject_total_slack_days)
+            total_slack_map[tid] = ts
+            if t.msproject_free_slack_days is not None:
+                free_slack_map[tid] = _clean_float(t.msproject_free_slack_days)
+            else:
+                free_slack_map[tid] = _clean_float(min(ts, cpm_ff[tid]))
+        else:
+            slack_source_map[tid] = "cpm_calculated"
+            total_slack_map[tid] = cpm_tf[tid]
+            free_slack_map[tid] = cpm_ff[tid]
+
+        is_critical_map[tid] = (
+            bool(t.critical_flag) if any_msp_critical else (total_slack_map[tid] <= 0.0)
+        )
+
+    # Identifica predecesora conductora (driving predecessor) por tarea
+    driving_pred_map: dict[int, tuple[int, PredecessorLink] | None] = {}
+    for t in tasks:
+        tid = t.task_id
+        candidates: list[tuple[tuple[float, int, float, int], int, PredecessorLink]] = []
+        for link in incoming_links[tid]:
+            u = link.predecessor_id
+            if rank[u] >= rank[tid]:
+                continue
+            cand = _link_constraint_es(
+                link.link_type, link.lag_days, es[u], ef[u], durations_by_id[tid]
+            )
+            if cand >= es[tid] - 1e-6:
+                score = (
+                    round(cand, 6),
+                    1 if is_critical_map[u] else 0,
+                    -total_slack_map[u],
+                    -u,
+                )
+                candidates.append((score, u, link))
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            _, best_u, best_link = candidates[0]
+            driving_pred_map[tid] = (best_u, best_link)
+        else:
+            driving_pred_map[tid] = None
+
+    # Línea base: varianzas por tarea y comparación de ruta crítica
+    tasks_with_baseline = [
+        t for t in tasks if t.baseline_start is not None or t.baseline_finish is not None
+    ]
+    has_baseline = len(tasks_with_baseline) > 0
+    was_critical_map: dict[int, bool | None] = {tid: None for tid in task_ids}
+    baseline_project_finish_str: str | None = None
+    max_baseline_finish_date: date | None = None
+
+    if has_baseline:
+        baseline_durations = {
+            t.task_id: (
+                max(0.0, float(t.baseline_duration_days))
+                if t.baseline_duration_days is not None
+                else durations_by_id[t.task_id]
+            )
+            for t in tasks
+        }
+        base_cpm = _run_cpm_network(
+            task_ids, baseline_durations, incoming_links, outgoing_links
+        )
+        for t in tasks:
+            has_task_base = (
+                t.baseline_start is not None or t.baseline_finish is not None
+            )
+            was_critical_map[t.task_id] = (
+                bool(base_cpm["total_float"][t.task_id] <= 0.0)
+                if has_task_base
+                else False
+            )
+            bf_date = parse_project_date(t.baseline_finish)
+            if bf_date is not None and (
+                max_baseline_finish_date is None or bf_date > max_baseline_finish_date
+            ):
+                max_baseline_finish_date = bf_date
+                baseline_project_finish_str = t.baseline_finish
+
+    # Fechas extremas del proyecto actual y construcción de items
+    min_start_date: date | None = None
+    project_start_str: str | None = None
+    max_finish_date: date | None = None
+    project_finish_str: str | None = None
+
+    items_by_id: dict[int, CriticalPathTaskItem] = {}
+    for t in tasks:
+        tid = t.task_id
+        s_date = parse_project_date(t.start)
+        f_date = parse_project_date(t.finish)
+        if s_date is not None and (min_start_date is None or s_date < min_start_date):
+            min_start_date = s_date
+            project_start_str = t.start
+        if f_date is not None and (max_finish_date is None or f_date > max_finish_date):
+            max_finish_date = f_date
+            project_finish_str = t.finish
+
+        bf_date = parse_project_date(t.baseline_finish)
+        fin_var_work: float | None = None
+        fin_var_cal: int | None = None
+        if bf_date is not None and f_date is not None:
+            fin_var_work = _clean_float(signed_business_days_diff(bf_date, f_date))
+            fin_var_cal = (f_date - bf_date).days
+
+        dur_var: float | None = None
+        if t.baseline_duration_days is not None:
+            dur_var = _clean_float(float(t.duration_days) - float(t.baseline_duration_days))
+
+        cost_var: float | None = None
+        if t.baseline_cost is not None:
+            cost_var = _clean_float(float(t.cost) - float(t.baseline_cost))
+
+        is_crit = is_critical_map[tid]
+        ts = total_slack_map[tid]
+        is_near = (not is_crit) and (t.percent_complete < 100.0) and (ts <= threshold)
+        dp_info = driving_pred_map[tid]
+
+        items_by_id[tid] = CriticalPathTaskItem(
+            id=tid,
+            unique_id=t.unique_id,
+            name=t.name,
+            duration_days=_clean_float(t.duration_days),
+            percent_complete=_clean_float(t.percent_complete),
+            cost=_clean_float(t.cost),
+            start=t.start,
+            finish=t.finish,
+            predecessors=t.predecessors,
+            parsed_predecessors=parsed_by_id[tid],
+            successor_ids=sorted(successor_ids_map[tid]),
+            driving_predecessor_id=dp_info[0] if dp_info is not None else None,
+            is_critical=is_crit,
+            is_near_critical=is_near,
+            slack_source=slack_source_map[tid],
+            total_slack_days=ts,
+            free_slack_days=free_slack_map[tid],
+            negative_slack=(ts < 0.0),
+            cpm_early_start_days=_clean_float(es[tid]),
+            cpm_early_finish_days=_clean_float(ef[tid]),
+            cpm_late_start_days=_clean_float(ls[tid]),
+            cpm_late_finish_days=_clean_float(lf[tid]),
+            cpm_total_float_days=cpm_tf[tid],
+            cpm_free_float_days=cpm_ff[tid],
+            baseline_start=t.baseline_start,
+            baseline_finish=t.baseline_finish,
+            baseline_duration_days=(
+                _clean_float(t.baseline_duration_days)
+                if t.baseline_duration_days is not None
+                else None
+            ),
+            baseline_cost=(
+                _clean_float(t.baseline_cost) if t.baseline_cost is not None else None
+            ),
+            finish_variance_working_days=fin_var_work,
+            finish_variance_calendar_days=fin_var_cal,
+            duration_variance_days=dur_var,
+            cost_variance=cost_var,
+            was_critical_in_baseline=was_critical_map[tid],
+            resource_names=list(t.resource_names),
+        )
+
+    # Reconstrucción de la cadena crítica conductora desde la tarea terminal más tardía
+    all_crit_items = [item for item in items_by_id.values() if item.is_critical]
+    anchor_pool = all_crit_items if all_crit_items else list(items_by_id.values())
+    anchor_task = max(
+        anchor_pool,
+        key=lambda item: (
+            round(ef[item.id], 6),
+            parse_project_date(item.finish) or date.min,
+            -total_slack_map[item.id],
+            item.id,
+        ),
+    )
+
+    reversed_chain: list[tuple[int, str | None]] = []
+    curr_id: int | None = anchor_task.id
+    seen_chain: set[int] = set()
+    require_critical_preds = bool(all_crit_items)
+
+    while curr_id is not None and curr_id not in seen_chain:
+        seen_chain.add(curr_id)
+        pred_candidates: list[
+            tuple[tuple[int, int, float, float, int], int, PredecessorLink]
+        ] = []
+        for link in incoming_links[curr_id]:
+            u = link.predecessor_id
+            if u in seen_chain or rank[u] >= rank[curr_id]:
+                continue
+            cand = _link_constraint_es(
+                link.link_type,
+                link.lag_days,
+                es[u],
+                ef[u],
+                durations_by_id[curr_id],
+            )
+            is_tight = 1 if cand >= es[curr_id] - 1e-6 else 0
+            u_crit = 1 if is_critical_map[u] else 0
+            if require_critical_preds and any_msp_critical and not is_critical_map[u]:
+                continue
+            if not is_tight and not (require_critical_preds and is_critical_map[u]):
+                continue
+            score = (
+                u_crit,
+                is_tight,
+                round(cand, 6),
+                -total_slack_map[u],
+                -u,
+            )
+            pred_candidates.append((score, u, link))
+
+        if pred_candidates:
+            pred_candidates.sort(key=lambda entry: entry[0], reverse=True)
+            _, best_u, best_link = pred_candidates[0]
+            reversed_chain.append((curr_id, _format_link_step(best_u, best_link)))
+            curr_id = best_u
+        else:
+            reversed_chain.append((curr_id, None))
+            curr_id = None
+
+    reversed_chain.reverse()
+    critical_chain: list[CriticalChainStep] = []
+    for idx, (tid, link_label) in enumerate(reversed_chain, start=1):
+        it = items_by_id[tid]
+        critical_chain.append(
+            CriticalChainStep(
+                step=idx,
+                task_id=tid,
+                name=it.name,
+                duration_days=it.duration_days,
+                percent_complete=it.percent_complete,
+                start=it.start,
+                finish=it.finish,
+                link_from_previous=link_label,
+                total_slack_days=it.total_slack_days,
+                finish_variance_working_days=it.finish_variance_working_days,
+            )
+        )
+
+    critical_chain_task_ids = [s.task_id for s in critical_chain]
+    critical_chain_duration_days = _clean_float(
+        sum(s.duration_days for s in critical_chain)
+    )
+
+    unlinked_count = 0
+    if len(tasks) > 1:
+        unlinked_count = sum(
+            1
+            for tid in task_ids
+            if not incoming_links[tid] and not successor_ids_map[tid]
+        )
+
+    all_crit_sorted = sorted(
+        all_crit_items,
+        key=lambda item: (es[item.id], item.start or "", item.id),
+    )
+    all_near_items = [
+        item for item in items_by_id.values() if item.is_near_critical
+    ]
+    all_near_sorted = sorted(
+        all_near_items,
+        key=lambda item: (item.total_slack_days, es[item.id], item.id),
+    )
+
+    crit_pending_count = sum(1 for item in all_crit_sorted if item.percent_complete < 100.0)
+    crit_completed_count = len(all_crit_sorted) - crit_pending_count
+    neg_slack_count = sum(1 for item in items_by_id.values() if item.negative_slack)
+    crit_cost = _clean_float(sum(item.cost for item in all_crit_sorted))
+
+    filtered_critical = (
+        [item for item in all_crit_sorted if item.percent_complete < 100.0]
+        if solo_pendientes
+        else all_crit_sorted
+    )
+    filtered_near = (
+        (
+            [item for item in all_near_sorted if item.percent_complete < 100.0]
+            if solo_pendientes
+            else all_near_sorted
+        )
+        if incluir_casi_criticas
+        else []
+    )
+
+    # Comparativa frente a línea base
+    baseline_comparison = BaselineCriticalComparison(
+        has_baseline=has_baseline,
+        tasks_with_baseline_count=len(tasks_with_baseline),
+        baseline_project_finish=baseline_project_finish_str,
+        current_project_finish=project_finish_str,
+    )
+    if has_baseline:
+        if max_baseline_finish_date is not None and max_finish_date is not None:
+            baseline_comparison.project_finish_variance_working_days = _clean_float(
+                signed_business_days_diff(max_baseline_finish_date, max_finish_date)
+            )
+            baseline_comparison.project_finish_variance_calendar_days = (
+                max_finish_date - max_baseline_finish_date
+            ).days
+
+        baseline_crit_ids = sorted(
+            tid for tid in task_ids if was_critical_map[tid] is True
+        )
+        newly_crit_ids = sorted(
+            tid
+            for tid in task_ids
+            if is_critical_map[tid] and was_critical_map[tid] is False
+        )
+        no_longer_crit_ids = sorted(
+            tid
+            for tid in task_ids
+            if was_critical_map[tid] is True and not is_critical_map[tid]
+        )
+        remained_crit_ids = sorted(
+            tid
+            for tid in task_ids
+            if is_critical_map[tid] and was_critical_map[tid] is True
+        )
+        delayed_crit = [
+            item
+            for item in all_crit_sorted
+            if item.finish_variance_working_days is not None
+            and item.finish_variance_working_days > 0.0
+        ]
+        delayed_crit_sorted = sorted(
+            delayed_crit,
+            key=lambda item: (-(item.finish_variance_working_days or 0.0), item.id),
+        )
+
+        baseline_comparison.baseline_critical_task_ids = baseline_crit_ids
+        baseline_comparison.newly_critical_task_ids = newly_crit_ids
+        baseline_comparison.no_longer_critical_task_ids = no_longer_crit_ids
+        baseline_comparison.remained_critical_task_ids = remained_crit_ids
+        baseline_comparison.critical_path_shifted = bool(
+            newly_crit_ids or no_longer_crit_ids
+        )
+        baseline_comparison.delayed_critical_tasks_count = len(delayed_crit_sorted)
+        baseline_comparison.max_critical_delay_working_days = max(
+            (d.finish_variance_working_days or 0.0 for d in delayed_crit_sorted),
+            default=0.0,
+        )
+        baseline_comparison.top_delayed_critical_tasks = delayed_crit_sorted[:10]
+
+    return CriticalPathReport(
+        project_name=project_name,
+        hours_per_day=hours,
+        scope_chapter_id=scope_chapter_id,
+        scope_chapter_name=scope_chapter_name,
+        near_critical_threshold_days=threshold,
+        only_pending_filter=solo_pendientes,
+        total_leaf_tasks_evaluated=len(tasks),
+        has_dependency_cycle=bool(cpm["has_cycle"]),
+        unlinked_tasks_count=unlinked_count,
+        project_start=project_start_str,
+        project_finish=project_finish_str,
+        cpm_network_duration_days=_clean_float(cpm["project_ef"]),
+        critical_tasks_count=len(all_crit_sorted),
+        critical_pending_count=crit_pending_count,
+        critical_completed_count=crit_completed_count,
+        negative_slack_tasks_count=neg_slack_count,
+        near_critical_tasks_count=len(all_near_sorted),
+        critical_path_cost=crit_cost,
+        critical_chain_task_ids=critical_chain_task_ids,
+        critical_chain_duration_days=critical_chain_duration_days,
+        critical_chain=critical_chain,
+        critical_tasks=filtered_critical,
+        near_critical_tasks=filtered_near,
+        baseline_comparison=baseline_comparison,
+    )
+

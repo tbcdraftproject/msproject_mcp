@@ -44,6 +44,7 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
             "calcular_parametros_tarea_excel",
             "crear_tarea_ms_project",
             "generar_informe_estado_proyecto",
+            "analizar_ruta_critica",
             "generar_informe_evolucion_produccion_mensual",
             "consultar_carga_trabajo_recursos",
             "consultar_detalle_asignaciones_recurso",
@@ -51,6 +52,7 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
         resource_uris = {r["uri"] for r in schema_payload["resources"]}
         assert {
             "project://estado/resumen",
+            "project://ruta-critica/analisis",
             "project://produccion/mensual",
             "project://recursos/carga",
         }.issubset(resource_uris)

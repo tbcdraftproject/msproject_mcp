@@ -124,6 +124,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 "calcular_parametros_tarea_excel",
                 "crear_tarea_ms_project",
                 "generar_informe_estado_proyecto",
+                "analizar_ruta_critica",
                 "generar_informe_evolucion_produccion_mensual",
                 "consultar_carga_trabajo_recursos",
                 "consultar_detalle_asignaciones_recurso",
@@ -133,6 +134,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             resource_uris = {str(r.uri) for r in resources_res.resources}
             assert {
                 "project://estado/resumen",
+                "project://ruta-critica/analisis",
                 "project://produccion/mensual",
                 "project://recursos/carga",
             }.issubset(resource_uris)
@@ -170,6 +172,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             # Sin COM activo, todas las herramientas MS Project devuelven JSON de error limpio
             for tool_name, tool_args in [
                 ("generar_informe_estado_proyecto", {}),
+                ("analizar_ruta_critica", {}),
                 ("generar_informe_evolucion_produccion_mensual", {}),
                 ("consultar_carga_trabajo_recursos", {}),
                 ("consultar_detalle_asignaciones_recurso", {"recurso_id": 1}),
@@ -181,6 +184,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
 
             for uri in (
                 "project://estado/resumen",
+                "project://ruta-critica/analisis",
                 "project://produccion/mensual",
                 "project://recursos/carga",
             ):

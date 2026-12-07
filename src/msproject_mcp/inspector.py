@@ -37,6 +37,7 @@ from starlette.routing import Route
 from msproject_mcp import configure_stderr_logging
 from msproject_mcp.gemini_client import (
     DEFAULT_GEMINI_MODEL,
+    ContextCacheManager,
     GeminiQuotaController,
     MSProjectGeminiOrchestrator,
     create_in_process_mcp_session,
@@ -80,6 +81,11 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "coste": 1772.55,
     },
     "generar_informe_estado_proyecto": {},
+    "analizar_ruta_critica": {
+        "umbral_holgura_dias": 5.0,
+        "incluir_casi_criticas": True,
+        "solo_pendientes": False,
+    },
     "generar_informe_evolucion_produccion_mensual": {
         "incluir_desglose_tareas": True,
         "formato_exportacion": "ninguno",
@@ -664,6 +670,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     <div class="suggestions">
       <span style="font-size:0.78rem;color:var(--muted);font-weight:600;">Acciones rápidas:</span>
       <button class="chip-btn" onclick="useSuggestion('Hazme un resumen ejecutivo del estado del proyecto activo y dime qué tareas están en ruta crítica.')">📊 Estado y ruta crítica</button>
+      <button class="chip-btn" onclick="useSuggestion('Analiza en profundidad la ruta crítica: cadena conductora, holguras, tareas casi críticas (menos de 5 días) y desviaciones respecto a la línea base.')">⛓️ Ruta crítica y holguras</button>
       <button class="chip-btn" onclick="useSuggestion('Genera el informe de evolución de producción mensual exportándolo a xlsx y dime cuál es el mes pico.')">📈 Producción mensual + Excel</button>
       <button class="chip-btn" onclick="useSuggestion('Consulta la carga de trabajo de los recursos y dime si hay alguno sobreasignado y en qué periodos.')">👷 Carga y sobreasignaciones</button>
       <button class="chip-btn" onclick="useSuggestion('Calcula en la hoja PBL la partida C301c1a con rendimiento 15 ud/día y prepara su creación en MS Project.')">🧱 Calcular partida + crear tarea</button>
@@ -1168,6 +1175,7 @@ def create_inspector_app(
     """Crea la aplicación ASGI de Chat en lenguaje natural + Inspector Técnico MCP."""
     target_env_file = dotenv_path or _DEFAULT_DOTENV_PATH
     quota_controller = GeminiQuotaController()
+    cache_manager = ContextCacheManager()
     chat_sessions: dict[str, list[Any]] = {}
 
     def _current_api_key() -> str:
@@ -1209,6 +1217,7 @@ def create_inspector_app(
         clean_key = raw_key.strip()
         persist = bool(body.get("persist", True))
         os.environ["GEMINI_API_KEY"] = clean_key
+        cache_manager.reset()
         if persist:
             _write_dotenv_key(target_env_file, "GEMINI_API_KEY", clean_key)
 
@@ -1260,6 +1269,7 @@ def create_inspector_app(
                     api_key=api_key,
                     model=model,
                     quota_controller=quota_controller,
+                    cache_manager=cache_manager,
                     server_env=server_env,
                     in_process=True,
                 )

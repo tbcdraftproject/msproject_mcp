@@ -37,6 +37,7 @@ async def test_mcp_tools_convert_to_gemini_tool_declarations() -> None:
         "calcular_parametros_tarea_excel",
         "crear_tarea_ms_project",
         "generar_informe_estado_proyecto",
+        "analizar_ruta_critica",
         "generar_informe_evolucion_produccion_mensual",
         "consultar_carga_trabajo_recursos",
         "consultar_detalle_asignaciones_recurso",
@@ -163,6 +164,48 @@ async def test_context_cache_manager_creates_and_falls_back_cleanly() -> None:
     cfg_inline = mgr_fb.build_generate_config("Instr", tools)
     assert cfg_inline.cached_content is None
     assert cfg_inline.tools == tools
+
+
+@pytest.mark.asyncio
+async def test_context_cache_manager_memoizes_free_tier_refusal() -> None:
+    calls = {"n": 0}
+
+    def quota_create(model: str, config: Any) -> Any:
+        calls["n"] += 1
+        raise genai_errors.APIError(
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "TotalCachedContentStorageTokensPerModelFreeTier limit exceeded for model x: limit=0, requested=3058",
+                }
+            },
+        )
+
+    client = SimpleNamespace(caches=SimpleNamespace(create=quota_create))
+    mgr = ContextCacheManager(ContextCacheConfig(enabled=True))
+    for _ in range(3):
+        assert await mgr.prepare_cache(client, DEFAULT_GEMINI_MODEL, "Instr", []) is None
+    assert calls["n"] == 1
+    assert mgr.is_disabled_for(DEFAULT_GEMINI_MODEL)
+
+    mgr.reset()
+    assert not mgr.is_disabled_for(DEFAULT_GEMINI_MODEL)
+    assert await mgr.prepare_cache(client, DEFAULT_GEMINI_MODEL, "Instr", []) is None
+    assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_context_cache_manager_recreates_after_ttl_expiry() -> None:
+    names = iter(["cachedContents/a", "cachedContents/b"])
+    client = SimpleNamespace(
+        caches=SimpleNamespace(create=lambda model, config: SimpleNamespace(name=next(names)))
+    )
+    mgr = ContextCacheManager(ContextCacheConfig(enabled=True, ttl="30s"))
+    assert await mgr.prepare_cache(client, DEFAULT_GEMINI_MODEL, "Instr", []) == "cachedContents/a"
+    # TTL 30s < margen de 60s: expira inmediatamente y se recrea.
+    assert await mgr.prepare_cache(client, DEFAULT_GEMINI_MODEL, "Instr", []) == "cachedContents/b"
 
 
 @pytest.mark.asyncio

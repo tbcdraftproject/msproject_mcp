@@ -64,8 +64,9 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "Reglas operativas:\n"
     "1. Utiliza `calcular_parametros_tarea_excel` para obtener duraciones en días "
     "y costes (con Costes Indirectos) recalculando fórmulas en memoria con formualizer.\n"
-    "2. Utiliza `generar_informe_estado_proyecto` para consultar métricas agregadas y "
-    "ruta crítica sin sobrecargar el contexto.\n"
+    "2. Utiliza `generar_informe_estado_proyecto` para métricas globales rápidas y "
+    "`analizar_ruta_critica` para analizar holgura total/libre, tareas casi "
+    "críticas, cadena conductora y comparativa contra la línea base.\n"
     "3. Utiliza `generar_informe_evolucion_produccion_mensual` para obtener la Curva S "
     "(producción mensual planificada, línea base, valor ganado, coste real y exportación "
     "a xlsx/csv/markdown).\n"
@@ -358,11 +359,37 @@ class ContextCacheConfig(BaseModel):
 
 
 class ContextCacheManager:
-    """Gestiona caché explícito de contexto en Gemini con fallback seguro."""
+    """Gestiona caché explícito de contexto en Gemini con fallback seguro.
+
+    Memoriza por modelo tanto los cachés creados (hasta poco antes de su TTL)
+    como los rechazos (p. ej. capa gratuita con ``limit=0``), para no repetir
+    la llamada ni el aviso en cada mensaje. ``reset()`` limpia ese estado.
+    """
+
+    _EXPIRY_MARGIN_SECONDS = 60.0
 
     def __init__(self, config: ContextCacheConfig | None = None) -> None:
         self.config = config or ContextCacheConfig()
         self.cached_content_name: str | None = None
+        self._cache_by_model: dict[str, tuple[str, float]] = {}
+        self._disabled_models: set[str] = set()
+
+    def reset(self) -> None:
+        """Limpia el estado de caché en memoria (p. ej. tras cambiar la clave API)."""
+        self.cached_content_name = None
+        self._cache_by_model.clear()
+        self._disabled_models.clear()
+
+    def is_disabled_for(self, model: str) -> bool:
+        """Indica si el caché explícito se ha descartado para ``model``."""
+        return model in self._disabled_models
+
+    def _ttl_seconds(self) -> float:
+        raw = str(self.config.ttl).strip().lower().rstrip("s")
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 3600.0
 
     async def prepare_cache(
         self,
@@ -373,13 +400,27 @@ class ContextCacheManager:
         static_contents: list[Any] | None = None,
     ) -> str | None:
         """Crea o reutiliza un recurso ``CachedContent`` en Gemini."""
-        if not self.config.enabled:
+        env_flag = os.environ.get("MSPROJECT_CONTEXT_CACHE", "").strip().lower()
+        if not self.config.enabled or env_flag in ("0", "false", "no", "off"):
+            self.cached_content_name = None
             return None
-        if self.cached_content_name is not None:
+        if model in self._disabled_models:
+            self.cached_content_name = None
+            return None
+        cached = self._cache_by_model.get(model)
+        if cached is not None:
+            name, expires_at = cached
+            if time.monotonic() < expires_at:
+                self.cached_content_name = name
+                return name
+            del self._cache_by_model[model]
+            self.cached_content_name = None
+        elif self.cached_content_name is not None and not self._cache_by_model:
             return self.cached_content_name
 
         caches_api = getattr(client, "caches", None)
         if caches_api is None:
+            self.cached_content_name = None
             return None
 
         cache_cfg = types.CreateCachedContentConfig(
@@ -398,14 +439,36 @@ class ContextCacheManager:
             )
             name = getattr(created, "name", None)
             if isinstance(name, str) and name:
+                expires_at = time.monotonic() + max(
+                    0.0, self._ttl_seconds() - self._EXPIRY_MARGIN_SECONDS
+                )
+                self._cache_by_model[model] = (name, expires_at)
                 self.cached_content_name = name
-                logger.info("Context Cache creado en Gemini: %s", name)
+                logger.info("Context Cache creado en Gemini (%s): %s", model, name)
                 return name
         except Exception as exc:
-            logger.info(
-                "Context Caching no aplicado (se usará configuración inline): %s",
-                exc,
-            )
+            self._disabled_models.add(model)
+            self.cached_content_name = None
+            raw = str(exc)
+            if any(
+                tok in raw
+                for tok in (
+                    "TotalCachedContentStorageTokensPerModelFreeTier",
+                    "limit=0",
+                    "Too few tokens",
+                    "min_total_token_count",
+                )
+            ):
+                logger.info(
+                    "Context Caching explícito omitido para %s (capa gratuita o umbral mínimo de tokens; usando modo directo inline).",
+                    model,
+                )
+            else:
+                logger.debug(
+                    "Context Caching no disponible para %s (usando modo inline): %s",
+                    model,
+                    exc,
+                )
         return None
 
     def build_generate_config(

@@ -119,6 +119,12 @@ class FakeCOMTask:
     Start: str = "2026-06-01T08:00:00"
     Finish: str = "2026-06-01T17:00:00"
     Predecessors: str = ""
+    TotalSlack: float | None = None
+    FreeSlack: float | None = None
+    BaselineStart: str | None = None
+    BaselineFinish: str | None = None
+    BaselineDuration: float | None = None
+    ResourceNames: str = ""
     Assignments: list[FakeCOMAssignment | None] = field(default_factory=list)
     timescale_map: dict[tuple[int, int], list[FakeTimeScaleValue]] | None = None
     linked_predecessor_ids: list[int] = field(default_factory=list)

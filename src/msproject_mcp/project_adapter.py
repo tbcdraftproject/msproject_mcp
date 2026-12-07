@@ -28,13 +28,16 @@ from pydantic import BaseModel, Field
 
 from msproject_mcp import configure_stderr_logging
 from msproject_mcp.analytics import (
+    CriticalPathReport,
     MonthlyBucketAccum,
     MonthlyProductionReport,
     ResourceAssignmentDetail,
     ResourceAssignmentReport,
     ResourceWorkloadItem,
     ResourceWorkloadReport,
+    TaskCriticalInput,
     TaskProductionInput,
+    build_critical_path_report,
     build_monthly_production_report,
     build_resource_timephased_points,
     count_business_days,
@@ -300,6 +303,15 @@ class ProjectAdapterProtocol(Protocol):
     ) -> ResourceAssignmentReport:
         """Obtiene el detalle de asignaciones y periodos críticos de un recurso."""
 
+    def get_critical_path_analysis(
+        self,
+        umbral_holgura_dias: float = 5.0,
+        capitulo_id: int | None = None,
+        incluir_casi_criticas: bool = True,
+        solo_pendientes: bool = False,
+    ) -> CriticalPathReport:
+        """Analiza la ruta crítica, holguras, cadena conductora y desviación vs línea base."""
+
 
 def _format_project_date(value: Any) -> str | None:
     if value is None:
@@ -309,7 +321,9 @@ def _format_project_date(value: Any) -> str | None:
     if isinstance(value, date):
         return value.isoformat()
     text = str(value).strip()
-    return text or None
+    if not text or text.upper() in ("NA", "N/A", "N/D", "NODISP", "NONE"):
+        return None
+    return text
 
 
 def _is_com_exception(exc: Exception, com_error_cls: type[BaseException] | None) -> bool:
@@ -1508,6 +1522,150 @@ class DesktopCOMAdapter:
                 ) from exc
             raise
 
+    @staticmethod
+    def _read_optional_minutes_as_days(
+        obj: Any, attr: str, minutes_per_day: float
+    ) -> float | None:
+        raw = _safe_getattr(obj, attr, None)
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text or text.upper() in ("NA", "N/A", "N/D", "NODISP", "NONE"):
+                return None
+        try:
+            if isinstance(raw, (int, float)):
+                val = float(raw)
+            else:
+                val = float(str(raw).strip().replace(",", "."))
+        except (TypeError, ValueError):
+            return None
+        if minutes_per_day <= 0:
+            return None
+        return round(val / minutes_per_day, 2)
+
+    def get_critical_path_analysis(
+        self,
+        umbral_holgura_dias: float = 5.0,
+        capitulo_id: int | None = None,
+        incluir_casi_criticas: bool = True,
+        solo_pendientes: bool = False,
+    ) -> CriticalPathReport:
+        """Analiza la ruta crítica, holguras, cadena conductora y línea base vía COM."""
+        if umbral_holgura_dias < 0:
+            raise MSProjectAdapterError(
+                "El umbral de holgura en días debe ser >= 0.",
+                error_code="invalid_slack_threshold",
+            )
+
+        project, com_error_cls = self._get_active_project()
+        hours_per_day = self._get_hours_per_day(project)
+        minutes_per_day = hours_per_day * 60.0
+        project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
+
+        try:
+            all_tasks = [
+                t for t in self._iter_collection(_safe_getattr(project, "Tasks", [])) if t is not None
+            ]
+            scope_tasks, scope_name = self._select_scope_tasks(all_tasks, capitulo_id)
+
+            inputs: list[TaskCriticalInput] = []
+            for task in scope_tasks:
+                raw_duration = _safe_float(_safe_getattr(task, "Duration", 0.0), 0.0)
+                duration_days = (
+                    round(raw_duration / minutes_per_day, 2) if minutes_per_day > 0 else 0.0
+                )
+                pct = round(_safe_float(_safe_getattr(task, "PercentComplete", 0.0), 0.0), 2)
+                cost = round(_safe_float(_safe_getattr(task, "Cost", 0.0), 0.0), 2)
+                raw_preds = _safe_getattr(task, "Predecessors", "")
+                preds_str = str(raw_preds) if raw_preds is not None else ""
+
+                b_start = _format_project_date(_safe_getattr(task, "BaselineStart", None))
+                b_finish = _format_project_date(_safe_getattr(task, "BaselineFinish", None))
+                has_b = (b_start is not None) or (b_finish is not None)
+
+                b_dur: float | None = None
+                b_cost: float | None = None
+                if has_b:
+                    b_dur = self._read_optional_minutes_as_days(
+                        task, "BaselineDuration", minutes_per_day
+                    )
+                    bs_d = parse_project_date(b_start)
+                    bf_d = parse_project_date(b_finish)
+                    if bs_d is not None and bf_d is not None:
+                        if b_dur is None:
+                            if bf_d > bs_d:
+                                b_dur = float(count_business_days(bs_d, bf_d))
+                            else:
+                                b_dur = 1.0 if raw_duration > 0 else 0.0
+                        elif b_dur <= 0.0 and bf_d > bs_d:
+                            b_dur = float(count_business_days(bs_d, bf_d))
+                    elif b_dur is None:
+                        b_dur = 0.0
+                    b_cost = round(_safe_float(_safe_getattr(task, "BaselineCost", 0.0), 0.0), 2)
+
+                res_names: list[str] = []
+                for asg in self._iter_collection(_safe_getattr(task, "Assignments", [])):
+                    if asg is None:
+                        continue
+                    rname = str(_safe_getattr(asg, "ResourceName", "") or "").strip()
+                    if rname and rname not in res_names:
+                        res_names.append(rname)
+                if not res_names:
+                    raw_rnames = _safe_getattr(task, "ResourceNames", "")
+                    if raw_rnames:
+                        for part in str(raw_rnames).replace(";", ",").split(","):
+                            cleaned = part.strip()
+                            if cleaned and cleaned not in res_names:
+                                res_names.append(cleaned)
+
+                inputs.append(
+                    TaskCriticalInput(
+                        task_id=int(_safe_getattr(task, "ID", 0)),
+                        unique_id=_safe_getattr(task, "UniqueID", None),
+                        name=str(_safe_getattr(task, "Name", "") or ""),
+                        duration_days=duration_days,
+                        percent_complete=pct,
+                        cost=cost,
+                        start=_format_project_date(_safe_getattr(task, "Start", None)),
+                        finish=_format_project_date(_safe_getattr(task, "Finish", None)),
+                        predecessors=preds_str,
+                        critical_flag=bool(_safe_getattr(task, "Critical", False)),
+                        msproject_total_slack_days=self._read_optional_minutes_as_days(
+                            task, "TotalSlack", minutes_per_day
+                        ),
+                        msproject_free_slack_days=self._read_optional_minutes_as_days(
+                            task, "FreeSlack", minutes_per_day
+                        ),
+                        baseline_start=b_start,
+                        baseline_finish=b_finish,
+                        baseline_duration_days=b_dur,
+                        baseline_cost=b_cost,
+                        resource_names=res_names,
+                    )
+                )
+
+            return build_critical_path_report(
+                project_name=project_name,
+                hours_per_day=hours_per_day,
+                tasks=inputs,
+                umbral_holgura_dias=umbral_holgura_dias,
+                scope_chapter_id=capitulo_id,
+                scope_chapter_name=scope_name,
+                incluir_casi_criticas=incluir_casi_criticas,
+                solo_pendientes=solo_pendientes,
+            )
+        except MSProjectAdapterError:
+            raise
+        except Exception as exc:
+            if _is_com_exception(exc, com_error_cls):
+                raise MSProjectCOMError(
+                    f"Error COM al analizar ruta crítica: {exc}",
+                    hresult=_extract_hresult(exc),
+                ) from exc
+            raise
+
+
 
 def _aggregate_project_report(
     project_name: str,
@@ -2236,3 +2394,208 @@ class ProjectOnlineCSOMAdapter:
                 p for p in res_item.timephased_workload if p.overallocated_in_period
             ],
         )
+
+    @staticmethod
+    def _map_csom_dependency_type(raw_dep: Any) -> str:
+        if raw_dep is None:
+            return "FS"
+        if isinstance(raw_dep, int):
+            return {0: "FF", 1: "FS", 2: "SF", 3: "SS"}.get(raw_dep, "FS")
+        norm = str(raw_dep).strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+        mapping = {
+            "0": "FF",
+            "ff": "FF",
+            "finishfinish": "FF",
+            "finishtofinish": "FF",
+            "finishend": "FF",
+            "1": "FS",
+            "fs": "FS",
+            "fc": "FS",
+            "finishstart": "FS",
+            "finishtostart": "FS",
+            "2": "SF",
+            "sf": "SF",
+            "cf": "SF",
+            "startfinish": "SF",
+            "starttofinish": "SF",
+            "startend": "SF",
+            "3": "SS",
+            "ss": "SS",
+            "cc": "SS",
+            "startstart": "SS",
+            "starttostart": "SS",
+        }
+        return mapping.get(norm, "FS")
+
+    def _parse_csom_optional_days(self, raw: Any, hours_per_day: float = 8.0) -> float | None:
+        if raw is None:
+            return None
+        if isinstance(raw, str) and raw.strip().upper() in (
+            "",
+            "NA",
+            "N/A",
+            "N/D",
+            "NODISP",
+            "NONE",
+        ):
+            return None
+        return self._parse_csom_duration_days(raw, hours_per_day=hours_per_day)
+
+    def get_critical_path_analysis(
+        self,
+        umbral_holgura_dias: float = 5.0,
+        capitulo_id: int | None = None,
+        incluir_casi_criticas: bool = True,
+        solo_pendientes: bool = False,
+    ) -> CriticalPathReport:
+        """Analiza ruta crítica, holguras y línea base sobre Project Online CSOM REST."""
+        if umbral_holgura_dias < 0:
+            raise MSProjectAdapterError(
+                "El umbral de holgura en días debe ser >= 0.",
+                error_code="invalid_slack_threshold",
+            )
+
+        project_meta = self._extract_odata_entity(self._request("GET", ""))
+        project_name = str(project_meta.get("Name") or self.config.project_id)
+        raw_tasks = self._extract_odata_results(self._request("GET", "/Tasks"))
+        raw_links = self._extract_odata_results(self._request("GET", "/TaskLinks"))
+
+        id_by_guid: dict[str, int] = {}
+        indexed_tasks: list[tuple[int, dict[str, Any]]] = []
+        for idx, item in enumerate(raw_tasks, start=1):
+            guid = str(item.get("Id") or "")
+            task_num = int(item.get("TaskIndex") or item.get("InternalId") or idx)
+            if guid:
+                id_by_guid[guid] = task_num
+            indexed_tasks.append((task_num, item))
+
+        preds_by_end_guid: dict[str, list[str]] = {}
+        for link in raw_links:
+            start_guid = str(link.get("StartId") or "")
+            end_guid = str(link.get("EndId") or "")
+            if not (end_guid and start_guid):
+                continue
+            pred_num = id_by_guid.get(start_guid)
+            if pred_num is None:
+                continue
+            dep_type = self._map_csom_dependency_type(link.get("DependencyType"))
+            raw_lag = link.get("LinkLag")
+            lag_days = 0.0
+            if raw_lag is not None:
+                if isinstance(raw_lag, (int, float)):
+                    # CSOM LinkLag numérico viene expresado en décimas de minuto
+                    lag_days = round(float(raw_lag) / (600.0 * 8.0), 2)
+                else:
+                    lag_days = self._parse_csom_duration_days(raw_lag, hours_per_day=8.0)
+            token = f"{pred_num}{dep_type}" + (
+                f"{lag_days:+g}d" if abs(lag_days) >= 1e-6 else ""
+            )
+            preds_by_end_guid.setdefault(end_guid, []).append(token)
+
+        scope_items: list[tuple[int, dict[str, Any]]] = []
+        scope_name: str | None = None
+        if capitulo_id is not None:
+            anchor_idx: int | None = None
+            for pos, (t_num, _item) in enumerate(indexed_tasks):
+                if t_num == int(capitulo_id):
+                    anchor_idx = pos
+                    break
+            if anchor_idx is None:
+                raise TaskNotFoundError(capitulo_id)
+            anchor_num, anchor_item = indexed_tasks[anchor_idx]
+            scope_name = str(anchor_item.get("Name") or "")
+            if not bool(anchor_item.get("IsSummary", False)):
+                scope_items = [(anchor_num, anchor_item)]
+            else:
+                anchor_lvl = int(anchor_item.get("OutlineLevel") or 1)
+                for t_num, item in indexed_tasks[anchor_idx + 1 :]:
+                    lvl = int(item.get("OutlineLevel") or (anchor_lvl + 1))
+                    if lvl <= anchor_lvl:
+                        break
+                    if not bool(item.get("IsSummary", False)):
+                        scope_items.append((t_num, item))
+        else:
+            scope_items = [
+                (t_num, item)
+                for t_num, item in indexed_tasks
+                if not bool(item.get("IsSummary", False))
+            ]
+
+        inputs: list[TaskCriticalInput] = []
+        for task_num, item in scope_items:
+            guid = str(item.get("Id") or "")
+            dur_days = self._parse_csom_duration_days(item.get("Duration", "0d"), 8.0)
+            tokens = preds_by_end_guid.get(guid, [])
+            preds_str = (
+                ",".join(tokens)
+                if tokens
+                else str(item.get("Predecessors") or "")
+            )
+
+            b_start = _format_project_date(item.get("BaselineStart"))
+            b_finish = _format_project_date(item.get("BaselineFinish"))
+            has_b = (b_start is not None) or (b_finish is not None)
+            b_dur: float | None = None
+            b_cost: float | None = None
+            if has_b:
+                b_dur = self._parse_csom_optional_days(item.get("BaselineDuration"), 8.0)
+                bs_d = parse_project_date(b_start)
+                bf_d = parse_project_date(b_finish)
+                if bs_d is not None and bf_d is not None:
+                    if b_dur is None:
+                        b_dur = (
+                            float(count_business_days(bs_d, bf_d))
+                            if bf_d > bs_d
+                            else (1.0 if dur_days > 0 else 0.0)
+                        )
+                    elif b_dur <= 0.0 and bf_d > bs_d:
+                        b_dur = float(count_business_days(bs_d, bf_d))
+                elif b_dur is None:
+                    b_dur = 0.0
+                b_cost = round(_safe_float(item.get("BaselineCost"), 0.0), 2)
+
+            res_names: list[str] = []
+            raw_rnames = item.get("ResourceNames")
+            if raw_rnames:
+                for part in str(raw_rnames).replace(";", ",").split(","):
+                    cleaned = part.strip()
+                    if cleaned and cleaned not in res_names:
+                        res_names.append(cleaned)
+
+            inputs.append(
+                TaskCriticalInput(
+                    task_id=task_num,
+                    unique_id=guid or task_num,
+                    name=str(item.get("Name") or ""),
+                    duration_days=dur_days,
+                    percent_complete=round(_safe_float(item.get("PercentComplete"), 0.0), 2),
+                    cost=round(_safe_float(item.get("Cost"), 0.0), 2),
+                    start=_format_project_date(item.get("Start")),
+                    finish=_format_project_date(item.get("Finish")),
+                    predecessors=preds_str,
+                    critical_flag=bool(item.get("IsCritical", False)),
+                    msproject_total_slack_days=self._parse_csom_optional_days(
+                        item.get("TotalSlack"), 8.0
+                    ),
+                    msproject_free_slack_days=self._parse_csom_optional_days(
+                        item.get("FreeSlack"), 8.0
+                    ),
+                    baseline_start=b_start,
+                    baseline_finish=b_finish,
+                    baseline_duration_days=b_dur,
+                    baseline_cost=b_cost,
+                    resource_names=res_names,
+                )
+            )
+
+        return build_critical_path_report(
+            project_name=project_name,
+            hours_per_day=8.0,
+            tasks=inputs,
+            umbral_holgura_dias=umbral_holgura_dias,
+            scope_chapter_id=capitulo_id,
+            scope_chapter_name=scope_name,
+            incluir_casi_criticas=incluir_casi_criticas,
+            solo_pendientes=solo_pendientes,
+        )
+
