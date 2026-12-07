@@ -43,6 +43,8 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
         assert tool_names == {
             "calcular_parametros_tarea_excel",
             "crear_tarea_ms_project",
+            "crear_hito_ms_project",
+            "crear_tarea_resumen_ms_project",
             "generar_informe_estado_proyecto",
             "analizar_ruta_critica",
             "generar_informe_evolucion_produccion_mensual",

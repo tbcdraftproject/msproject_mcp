@@ -74,9 +74,11 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "`consultar_detalle_asignaciones_recurso` y `consultar_equipos_y_costes` para "
     "analizar ocupación horaria, sobreasignaciones, tarifas, equipos asociados a "
     "cada tarea o ruta crítica y su desglose de costes.\n"
-    "5. Nunca ejecutes `crear_tarea_ms_project` con `confirmado=True` sin antes "
-    "haber mostrado el resumen de `confirmado=False` y obtenido confirmación "
-    "explícita del usuario."
+    "5. Para crear tareas normales, tareas resumen con subtareas o hitos usa "
+    "`crear_tarea_ms_project`, `crear_tarea_resumen_ms_project` o "
+    "`crear_hito_ms_project`. Nunca ejecutes ninguna de esas herramientas con "
+    "`confirmado=True` sin antes haber mostrado el resumen de `confirmado=False` "
+    "y obtenido confirmación explícita del usuario."
 )
 
 _COLLATERAL_EXCEPTION_NAMES = frozenset(
@@ -822,9 +824,9 @@ class MSProjectGeminiOrchestrator:
                     }
                 )
 
-                # Si se dispara la compuerta Human-in-the-Loop
+                # Si se dispara la compuerta Human-in-the-Loop (para cualquier herramienta de creación)
                 if (
-                    tool_name == "crear_tarea_ms_project"
+                    isinstance(parsed_result, dict)
                     and parsed_result.get("status") == "pending_confirmation"
                 ):
                     if confirmation_handler is not None:

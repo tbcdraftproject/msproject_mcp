@@ -123,6 +123,8 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             assert tool_names == {
                 "calcular_parametros_tarea_excel",
                 "crear_tarea_ms_project",
+                "crear_hito_ms_project",
+                "crear_tarea_resumen_ms_project",
                 "generar_informe_estado_proyecto",
                 "analizar_ruta_critica",
                 "generar_informe_evolucion_produccion_mensual",
@@ -158,7 +160,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             assert calc_payload["duracion_dias"] == pytest.approx(13.5)
             assert calc_payload["coste"] == pytest.approx(1772.55)
 
-            # Llamada Human-in-the-Loop con confirmado=False por stdio
+            # Llamadas Human-in-the-Loop con confirmado=False por stdio
             hitl_call = await session.call_tool(
                 "crear_tarea_ms_project",
                 arguments={
@@ -170,6 +172,35 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             hitl_payload = json.loads(hitl_call.content[0].text)
             assert hitl_payload["status"] == "pending_confirmation"
             assert hitl_payload["requires_user_confirmation"] is True
+
+            hito_call = await session.call_tool(
+                "crear_hito_ms_project",
+                arguments={
+                    "nombre": "Hito: Aprobación replanteo",
+                    "fecha": "2026-06-30",
+                    "confirmado": False,
+                },
+            )
+            hito_payload = json.loads(hito_call.content[0].text)
+            assert hito_payload["status"] == "pending_confirmation"
+            assert hito_payload["proposed_action"]["operation"] == "create_milestone"
+            assert hito_payload["proposed_action"]["is_milestone"] is True
+
+            resumen_call = await session.call_tool(
+                "crear_tarea_resumen_ms_project",
+                arguments={
+                    "nombre": "Capítulo Estructura",
+                    "subtareas": [
+                        {"nombre": "Zapatas", "duracion_dias": 5},
+                        {"nombre": "Hito Cimentación", "tipo_tarea": "hito", "vincular_con_anterior": True},
+                    ],
+                    "confirmado": False,
+                },
+            )
+            resumen_payload = json.loads(resumen_call.content[0].text)
+            assert resumen_payload["status"] == "pending_confirmation"
+            assert resumen_payload["proposed_action"]["operation"] == "create_summary_task"
+            assert resumen_payload["proposed_action"]["is_summary"] is True
 
             # Sin COM activo, todas las herramientas MS Project devuelven JSON de error limpio
             for tool_name, tool_args in [

@@ -24,6 +24,7 @@ from msproject_mcp.project_adapter import (
     DesktopCOMAdapter,
     MSProjectAdapterError,
     ProjectAdapterProtocol,
+    validate_create_task_request,
 )
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.server")
@@ -37,10 +38,12 @@ mcp = FastMCP(
         "obtener los equipos asociados y su desglose de tarifas/costes "
         "(consultar_equipos_y_costes), generar informes de evolución de producción "
         "mensual (Curva S con exportación a xlsx/csv/markdown), consultar carga de "
-        "trabajo y sobreasignaciones de recursos, y crear tareas en MS Project. "
-        "Antes de ejecutar crear_tarea_ms_project con confirmado=True, solicita "
-        "primero una vista previa con confirmado=False y obtén autorización explícita "
-        "del usuario."
+        "trabajo y sobreasignaciones de recursos, y crear tareas normales, tareas "
+        "resumen con subtareas o hitos en MS Project (crear_tarea_ms_project, "
+        "crear_tarea_resumen_ms_project, crear_hito_ms_project). "
+        "Antes de ejecutar cualquiera de esas herramientas de creación con confirmado=True, "
+        "solicita primero una vista previa con confirmado=False y obtén autorización "
+        "explícita del usuario."
     ),
 )
 
@@ -129,15 +132,178 @@ def calcular_parametros_tarea_excel(
         }
 
 
-@mcp.tool()
-def crear_tarea_ms_project(
+def _build_confirmation_message(validated: Any) -> str:
+    """Construye un mensaje legible para la compuerta Human-in-the-Loop."""
+    suffix = ""
+    if validated.tarea_resumen_padre_id is not None:
+        suffix += f" dentro de la tarea resumen ID {validated.tarea_resumen_padre_id}"
+    if validated.predecesora_id is not None:
+        suffix += f" con predecesora ID {validated.predecesora_id}"
+    if validated.fecha_inicio is not None:
+        suffix += f" (inicio: {validated.fecha_inicio})"
+    if validated.coste is not None:
+        suffix += f" (coste: {round(float(validated.coste), 2)} €)"
+
+    if validated.effective_type == "hito":
+        return (
+            f"Confirmación requerida antes de modificar Microsoft Project: "
+            f"se creará el hito '{validated.nombre}' (duración 0 días){suffix}."
+        )
+
+    if validated.effective_type == "resumen":
+        details: list[str] = []
+        if validated.subtasks:
+            n_milestones = sum(1 for st in validated.subtasks if st.tipo_tarea == "hito")
+            n_normal = len(validated.subtasks) - n_milestones
+            sub_parts: list[str] = []
+            if n_normal:
+                sub_parts.append(f"{n_normal} subtarea(s)")
+            if n_milestones:
+                sub_parts.append(f"{n_milestones} hito(s)")
+            details.append(" + ".join(sub_parts))
+        if validated.existing_ids:
+            details.append(
+                f"agrupando tareas existentes IDs {validated.existing_ids}"
+            )
+        detail_text = f" ({'; '.join(details)})" if details else " (sin subtareas iniciales)"
+        return (
+            f"Confirmación requerida antes de modificar Microsoft Project: "
+            f"se creará la tarea resumen '{validated.nombre}'{detail_text}{suffix}."
+        )
+
+    return (
+        f"Confirmación requerida antes de modificar Microsoft Project: "
+        f"se creará la tarea '{validated.nombre}' con duración de "
+        f"{round(float(validated.effective_duration_days), 2)} días{suffix}."
+    )
+
+
+def _handle_create_task_tool(
+    *,
+    tool_name: str,
     nombre: str,
-    duracion_dias: float,
+    duracion_dias: float | None = None,
     predecesora_id: int | None = None,
     confirmado: bool = False,
     coste: float | None = None,
+    tipo_tarea: Literal["normal", "resumen", "hito"] = "normal",
+    tarea_resumen_padre_id: int | None = None,
+    subtareas: list[dict[str, Any]] | None = None,
+    subtareas_existentes_ids: list[int] | None = None,
+    fecha_inicio: str | None = None,
+    notas: str | None = None,
 ) -> dict[str, Any]:
-    """Crea una tarea en el plan activo de Microsoft Project con barrera Human-in-the-Loop.
+    """Valida y ejecuta (o solicita confirmación HITL) la creación de tareas/hitos/resúmenes."""
+    try:
+        validated = validate_create_task_request(
+            nombre=nombre,
+            duracion_dias=duracion_dias,
+            predecesora_id=predecesora_id,
+            coste=coste,
+            tipo_tarea=tipo_tarea,
+            tarea_resumen_padre_id=tarea_resumen_padre_id,
+            subtareas=subtareas,
+            subtareas_existentes_ids=subtareas_existentes_ids,
+            fecha_inicio=fecha_inicio,
+            notas=notas,
+        )
+    except MSProjectAdapterError as exc:
+        logger.warning("Validación controlada rechazada en %s: %s", tool_name, exc.message)
+        return exc.to_error_dict()
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_task_parameters",
+            "message": str(exc),
+        }
+
+    if not confirmado:
+        operation_map = {
+            "normal": "create_task",
+            "resumen": "create_summary_task",
+            "hito": "create_milestone",
+        }
+        proposed_dur: float | None = None
+        if validated.has_explicit_duration or validated.effective_type == "hito":
+            proposed_dur = round(float(validated.effective_duration_days), 2)
+
+        proposed_action: dict[str, Any] = {
+            "operation": operation_map[validated.effective_type],
+            "tool_name": tool_name,
+            "nombre": validated.nombre,
+            "tipo_tarea": validated.effective_type,
+            "is_summary": validated.effective_type == "resumen",
+            "is_milestone": validated.effective_type == "hito",
+            "duracion_dias": proposed_dur,
+            "predecesora_id": validated.predecesora_id,
+            "coste": (
+                round(float(validated.coste), 2)
+                if validated.coste is not None
+                else None
+            ),
+            "tarea_resumen_padre_id": validated.tarea_resumen_padre_id,
+            "subtareas": [st.model_dump(mode="json") for st in validated.subtasks],
+            "subtareas_existentes_ids": list(validated.existing_ids),
+            "fecha_inicio": validated.fecha_inicio,
+            "notas": validated.notas,
+        }
+        return {
+            "status": "pending_confirmation",
+            "requires_user_confirmation": True,
+            "proposed_action": proposed_action,
+            "message": _build_confirmation_message(validated),
+            "next_step": (
+                f"Solicita confirmación al usuario y vuelve a invocar "
+                f"{tool_name} con confirmado=True."
+            ),
+        }
+
+    try:
+        adapter = get_project_adapter()
+        result = adapter.create_task(
+            nombre=validated.nombre,
+            duracion_dias=(
+                validated.effective_duration_days
+                if validated.has_explicit_duration or validated.effective_type == "hito"
+                else None
+            ),
+            predecesora_id=validated.predecesora_id,
+            coste=validated.coste,
+            tipo_tarea=validated.effective_type,
+            tarea_resumen_padre_id=validated.tarea_resumen_padre_id,
+            subtareas=validated.subtasks or None,
+            subtareas_existentes_ids=validated.existing_ids or None,
+            fecha_inicio=validated.fecha_inicio,
+            notas=validated.notas,
+        )
+        return result.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning("Error controlado de MS Project en %s: %s", tool_name, exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en %s", tool_name)
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def crear_tarea_ms_project(
+    nombre: str,
+    duracion_dias: float | None = None,
+    predecesora_id: int | None = None,
+    confirmado: bool = False,
+    coste: float | None = None,
+    tipo_tarea: Literal["normal", "resumen", "hito"] = "normal",
+    tarea_resumen_padre_id: int | None = None,
+    subtareas: list[dict[str, Any]] | None = None,
+    subtareas_existentes_ids: list[int] | None = None,
+    fecha_inicio: str | None = None,
+    notas: str | None = None,
+) -> dict[str, Any]:
+    """Crea una tarea normal, tarea resumen o hito en Microsoft Project con barrera Human-in-the-Loop.
 
     Si ``confirmado`` es ``False`` (valor por defecto), NO modifica el cronograma
     de Microsoft Project y devuelve un resumen estructurado de la acción propuesta
@@ -145,79 +311,146 @@ def crear_tarea_ms_project(
     herramienta con ``confirmado=True``.
 
     Args:
-        nombre: Nombre descriptivo de la tarea a crear en Microsoft Project.
-        duracion_dias: Duración estimada en días laborables (>= 0).
+        nombre: Nombre descriptivo de la tarea, tarea resumen o hito.
+        duracion_dias: Duración estimada en días laborables (>= 0). Obligatoria para
+            tareas normales salvo que se indique ``tipo_tarea='hito'`` (fija ``0``)
+            o ``tipo_tarea='resumen'`` (la calcula MS Project según subtareas).
         predecesora_id: ID numérico opcional de una tarea predecesora existente
             a vincular mediante ``LinkPredecessors()``.
         confirmado: Bandera de confirmación explícita del usuario. Debe ser
             ``True`` para aplicar cambios reales en MS Project.
         coste: Coste total opcional a asignar a la tarea (p. ej. obtenido con
             ``calcular_parametros_tarea_excel``).
+        tipo_tarea: Tipo de elemento a crear: ``'normal'``, ``'resumen'`` o ``'hito'``.
+        tarea_resumen_padre_id: ID opcional de una tarea resumen padre donde
+            anidar este elemento con ``OutlineLevel = parent.OutlineLevel + 1``.
+        subtareas: Lista opcional de diccionarios con subtareas nuevas a crear
+            bajo una tarea resumen (cada elemento acepta ``nombre``,
+            ``tipo_tarea`` ``'normal'|'hito'``, ``duracion_dias``,
+            ``predecesora_id``, ``vincular_con_anterior``, ``coste``,
+            ``fecha_inicio`` y ``notas``).
+        subtareas_existentes_ids: Lista opcional de IDs consecutivos de tareas
+            ya existentes para agruparlas bajo la nueva tarea resumen.
+        fecha_inicio: Fecha ISO opcional (``YYYY-MM-DD``) de inicio/fecha del hito.
+        notas: Notas o comentarios opcionales a guardar en ``Task.Notes``.
 
     Returns:
         Diccionario JSON con ``status`` igual a ``'pending_confirmation'``,
         ``'ok'`` o ``'error'``.
     """
-    clean_name = nombre.strip() if isinstance(nombre, str) else ""
-    if not clean_name:
-        return {
-            "status": "error",
-            "error_code": "invalid_task_name",
-            "message": "El nombre de la tarea no puede estar vacío.",
-        }
+    return _handle_create_task_tool(
+        tool_name="crear_tarea_ms_project",
+        nombre=nombre,
+        duracion_dias=duracion_dias,
+        predecesora_id=predecesora_id,
+        confirmado=confirmado,
+        coste=coste,
+        tipo_tarea=tipo_tarea,
+        tarea_resumen_padre_id=tarea_resumen_padre_id,
+        subtareas=subtareas,
+        subtareas_existentes_ids=subtareas_existentes_ids,
+        fecha_inicio=fecha_inicio,
+        notas=notas,
+    )
 
-    if duracion_dias < 0:
-        return {
-            "status": "error",
-            "error_code": "invalid_duration",
-            "message": f"La duración en días debe ser >= 0 (recibido: {duracion_dias}).",
-        }
 
-    if not confirmado:
-        proposed_action: dict[str, Any] = {
-            "operation": "create_task",
-            "nombre": clean_name,
-            "duracion_dias": round(float(duracion_dias), 2),
-            "predecesora_id": predecesora_id,
-            "coste": round(float(coste), 2) if coste is not None else None,
-        }
-        return {
-            "status": "pending_confirmation",
-            "requires_user_confirmation": True,
-            "proposed_action": proposed_action,
-            "message": (
-                f"Confirmación requerida antes de modificar Microsoft Project: "
-                f"se creará la tarea '{clean_name}' con duración de "
-                f"{round(float(duracion_dias), 2)} días"
-                + (f" y predecesora ID {predecesora_id}" if predecesora_id is not None else "")
-                + (f" (coste: {round(float(coste), 2)} €)" if coste is not None else "")
-                + "."
-            ),
-            "next_step": (
-                "Solicita confirmación al usuario y vuelve a invocar "
-                "crear_tarea_ms_project con confirmado=True."
-            ),
-        }
+@mcp.tool()
+def crear_hito_ms_project(
+    nombre: str,
+    fecha: str | None = None,
+    predecesora_id: int | None = None,
+    tarea_resumen_padre_id: int | None = None,
+    confirmado: bool = False,
+    coste: float | None = None,
+    notas: str | None = None,
+) -> dict[str, Any]:
+    """Crea un hito (``Milestone=True``, duración ``0d``) en Microsoft Project con barrera Human-in-the-Loop.
 
-    try:
-        adapter = get_project_adapter()
-        result = adapter.create_task(
-            nombre=clean_name,
-            duracion_dias=duracion_dias,
-            predecesora_id=predecesora_id,
-            coste=coste,
-        )
-        return result.model_dump(mode="json")
-    except MSProjectAdapterError as exc:
-        logger.warning("Error controlado de MS Project al crear tarea: %s", exc.message)
-        return exc.to_error_dict()
-    except Exception as exc:
-        logger.exception("Error inesperado en crear_tarea_ms_project")
-        return {
-            "status": "error",
-            "error_code": "unexpected_msproject_error",
-            "message": str(exc),
-        }
+    Si ``confirmado`` es ``False`` (valor por defecto), NO modifica el cronograma
+    y devuelve un resumen estructurado pendiente de aprobación explícita.
+
+    Args:
+        nombre: Nombre descriptivo del hito (p. ej. ``'Hito: Fin de Estructura'``).
+        fecha: Fecha objetivo opcional en formato ISO ``YYYY-MM-DD``.
+        predecesora_id: ID opcional de la tarea predecesora que dispara el hito.
+        tarea_resumen_padre_id: ID opcional de la tarea resumen o capítulo padre
+            dentro del cual se insertará el hito.
+        confirmado: Bandera de confirmación explícita del usuario (``True`` para aplicar).
+        coste: Coste fijo opcional asociado al hito (p. ej. pago por hito contractual).
+        notas: Notas o descripción opcional para el campo ``Notes`` del hito.
+
+    Returns:
+        Diccionario JSON con ``status`` igual a ``'pending_confirmation'``,
+        ``'ok'`` o ``'error'``.
+    """
+    return _handle_create_task_tool(
+        tool_name="crear_hito_ms_project",
+        nombre=nombre,
+        duracion_dias=0.0,
+        predecesora_id=predecesora_id,
+        confirmado=confirmado,
+        coste=coste,
+        tipo_tarea="hito",
+        tarea_resumen_padre_id=tarea_resumen_padre_id,
+        fecha_inicio=fecha,
+        notas=notas,
+    )
+
+
+@mcp.tool()
+def crear_tarea_resumen_ms_project(
+    nombre: str,
+    subtareas: list[dict[str, Any]] | None = None,
+    subtareas_existentes_ids: list[int] | None = None,
+    tarea_resumen_padre_id: int | None = None,
+    predecesora_id: int | None = None,
+    confirmado: bool = False,
+    fecha_inicio: str | None = None,
+    notas: str | None = None,
+) -> dict[str, Any]:
+    """Crea una tarea resumen (capítulo WBS) con subtareas nuevas o agrupando existentes.
+
+    MS Project promociona automáticamente a tarea resumen todo elemento que
+    tenga hijas con ``OutlineLevel = parent.OutlineLevel + 1`` (nunca escribe
+    la propiedad de solo lectura ``Task.Summary``). Protegida con barrera
+    Human-in-the-Loop (``confirmado=False`` por defecto).
+
+    Args:
+        nombre: Nombre del capítulo o tarea resumen a crear.
+        subtareas: Lista opcional de diccionarios de subtareas nuevas (normales o
+            hitos) a crear bajo este resumen. Cada elemento acepta:
+            ``nombre`` (str), ``tipo_tarea`` (``'normal'`` o ``'hito'``),
+            ``duracion_dias`` (float), ``predecesora_id`` (int),
+            ``vincular_con_anterior`` (bool), ``coste`` (float),
+            ``fecha_inicio`` (str ``YYYY-MM-DD``) y ``notas`` (str).
+        subtareas_existentes_ids: Lista opcional de IDs consecutivos de tareas
+            existentes (del mismo nivel jerárquico) para agruparlas bajo el nuevo
+            resumen indentando su ``OutlineLevel``.
+        tarea_resumen_padre_id: ID opcional de una tarea resumen superior para
+            anidar este nuevo capítulo como subcapítulo.
+        predecesora_id: ID opcional de predecesora a vincular a la tarea resumen.
+        confirmado: Bandera de confirmación explícita del usuario (``True`` para aplicar).
+        fecha_inicio: Fecha ISO opcional (``YYYY-MM-DD``) de inicio.
+        notas: Notas o descripción opcional para ``Task.Notes``.
+
+    Returns:
+        Diccionario JSON con ``status`` igual a ``'pending_confirmation'``,
+        ``'ok'`` o ``'error'``.
+    """
+    return _handle_create_task_tool(
+        tool_name="crear_tarea_resumen_ms_project",
+        nombre=nombre,
+        duracion_dias=None,
+        predecesora_id=predecesora_id,
+        confirmado=confirmado,
+        coste=None,
+        tipo_tarea="resumen",
+        tarea_resumen_padre_id=tarea_resumen_padre_id,
+        subtareas=subtareas,
+        subtareas_existentes_ids=subtareas_existentes_ids,
+        fecha_inicio=fecha_inicio,
+        notas=notas,
+    )
 
 
 def _build_project_status_json() -> str:

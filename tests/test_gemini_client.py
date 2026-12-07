@@ -36,6 +36,8 @@ async def test_mcp_tools_convert_to_gemini_tool_declarations() -> None:
     assert names == {
         "calcular_parametros_tarea_excel",
         "crear_tarea_ms_project",
+        "crear_hito_ms_project",
+        "crear_tarea_resumen_ms_project",
         "generar_informe_estado_proyecto",
         "analizar_ruta_critica",
         "generar_informe_evolucion_produccion_mensual",

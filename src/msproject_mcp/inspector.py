@@ -105,6 +105,24 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "tipo_recurso": "todos",
         "incluir_detalle_por_tarea": True,
     },
+    "crear_hito_ms_project": {
+        "nombre": "Hito: Fin de Fase",
+        "fecha": None,
+        "predecesora_id": None,
+        "tarea_resumen_padre_id": None,
+        "confirmado": False,
+    },
+    "crear_tarea_resumen_ms_project": {
+        "nombre": "Capítulo Nueva Fase",
+        "subtareas": [
+            {"nombre": "Subtarea 1", "duracion_dias": 5},
+            {"nombre": "Hito de cierre", "tipo_tarea": "hito", "vincular_con_anterior": True},
+        ],
+        "subtareas_existentes_ids": None,
+        "tarea_resumen_padre_id": None,
+        "predecesora_id": None,
+        "confirmado": False,
+    },
 }
 
 
@@ -680,6 +698,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button class="chip-btn" onclick="useSuggestion('Consulta la carga de trabajo de los recursos y dime si hay alguno sobreasignado y en qué periodos.')">👷 Carga y sobreasignaciones</button>
       <button class="chip-btn" onclick="useSuggestion('Muéstrame los equipos asociados a las tareas del proyecto y a la ruta crítica, detallando tarifas y costes de cada equipo.')">🚜 Equipos asociados y costes</button>
       <button class="chip-btn" onclick="useSuggestion('Calcula en la hoja PBL la partida C301c1a con rendimiento 15 ud/día y prepara su creación en MS Project.')">🧱 Calcular partida + crear tarea</button>
+      <button class="chip-btn" onclick="useSuggestion('Crea una tarea resumen llamada Capítulo Pruebas con una tarea normal Pruebas de carga (3 días), un hito final Hito: Puesta en marcha y vincula ambas.')">🏁 Crear resumen + hito</button>
     </div>
 
     <div id="chatMessages" class="chat-messages">
@@ -957,7 +976,20 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       if (data.status === "ok" && data.decision === "approved") {
         const out = data.output || {};
         if (out.status === "ok") {
-          cardEl.innerHTML = `<strong style="color:#4ade80;">Tarea creada en MS Project (ID ${escapeHtml(out.task_id)}): ${escapeHtml(out.name)}</strong>`;
+          let label = "Tarea creada en MS Project";
+          if (out.is_milestone || out.task_type === "hito") {
+            label = "Hito creado en MS Project";
+          } else if (out.is_summary || out.task_type === "resumen") {
+            const subCount = Array.isArray(out.created_subtasks) ? out.created_subtasks.length : 0;
+            const grpCount = Array.isArray(out.grouped_existing_task_ids) ? out.grouped_existing_task_ids.length : 0;
+            const parts = [];
+            if (subCount > 0) parts.push(`${subCount} subtarea(s)`);
+            if (grpCount > 0) parts.push(`${grpCount} existente(s) agrupada(s)`);
+            label = parts.length > 0
+              ? `Tarea resumen creada en MS Project (${parts.join(", ")})`
+              : "Tarea resumen creada en MS Project";
+          }
+          cardEl.innerHTML = `<strong style="color:#4ade80;">${escapeHtml(label)} (ID ${escapeHtml(out.task_id)}): ${escapeHtml(out.name)}</strong>`;
         } else {
           cardEl.innerHTML = `<strong style="color:#f87171;">Error al crear tarea: ${escapeHtml(out.message || JSON.stringify(out))}</strong>`;
         }

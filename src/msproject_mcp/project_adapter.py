@@ -53,6 +53,7 @@ from msproject_mcp.analytics import (
     iter_week_buckets,
     normalize_search_text,
     parse_project_date,
+    parse_project_datetime,
     prorate_tasks_to_months,
 )
 
@@ -97,23 +98,78 @@ class TaskSummary(BaseModel):
     cost: float = 0.0
     critical: bool = False
     summary: bool = False
+    milestone: bool = False
+    outline_level: int = 1
     start: str | None = None
     finish: str | None = None
     predecessors: str = ""
 
 
+class SubtaskInput(BaseModel):
+    """Definición normalizada de una subtarea o hito hijo al crear una tarea resumen."""
+
+    nombre: str
+    tipo_tarea: Literal["normal", "hito"] = "normal"
+    duracion_dias: float | None = None
+    predecesora_id: int | None = None
+    vincular_con_anterior: bool = False
+    coste: float | None = None
+    fecha_inicio: str | None = None
+    notas: str | None = None
+
+
+class CreatedSubtaskInfo(BaseModel):
+    """Resultado de una subtarea o hito hijo creado dentro de una tarea resumen."""
+
+    task_id: int | str
+    unique_id: int | str | None = None
+    name: str
+    task_type: Literal["normal", "hito"] = "normal"
+    milestone: bool = False
+    outline_level: int = 2
+    duration_days: float = 0.0
+    predecessors: list[int | str] = Field(default_factory=list)
+    cost: float | None = None
+
+
 class CreatedTaskResult(BaseModel):
-    """Resultado estructurado de la creación de una tarea en Microsoft Project."""
+    """Resultado estructurado de la creación de una tarea, resumen o hito."""
 
     status: Literal["ok"] = "ok"
     task_id: int | str
     unique_id: int | str | None = None
     name: str
+    task_type: Literal["normal", "resumen", "hito"] = "normal"
+    is_summary: bool = False
+    is_milestone: bool = False
+    outline_level: int = 1
+    parent_summary_id: int | None = None
     duration_days: float
     duration_minutes: float
+    start: str | None = None
+    finish: str | None = None
     predecessors: list[int | str] = Field(default_factory=list)
     cost: float | None = None
+    created_subtasks: list[CreatedSubtaskInfo] = Field(default_factory=list)
+    grouped_existing_task_ids: list[int] = Field(default_factory=list)
     project_name: str
+
+
+class ValidatedCreateTaskRequest(BaseModel):
+    """Solicitud normalizada y validada en Python puro antes de modificar MS Project."""
+
+    nombre: str
+    effective_type: Literal["normal", "resumen", "hito"]
+    effective_duration_days: float
+    has_explicit_duration: bool
+    predecesora_id: int | None = None
+    coste: float | None = None
+    tarea_resumen_padre_id: int | None = None
+    subtasks: list[SubtaskInput] = Field(default_factory=list)
+    existing_ids: list[int] = Field(default_factory=list)
+    fecha_inicio: str | None = None
+    notas: str | None = None
+
 
 
 class ProjectStatusReport(BaseModel):
@@ -268,11 +324,17 @@ class ProjectAdapterProtocol(Protocol):
     def create_task(
         self,
         nombre: str,
-        duracion_dias: float,
+        duracion_dias: float | None = None,
         predecesora_id: int | None = None,
         coste: float | None = None,
+        tipo_tarea: Literal["normal", "resumen", "hito"] = "normal",
+        tarea_resumen_padre_id: int | None = None,
+        subtareas: list[dict[str, Any] | SubtaskInput] | None = None,
+        subtareas_existentes_ids: list[int] | None = None,
+        fecha_inicio: str | None = None,
+        notas: str | None = None,
     ) -> CreatedTaskResult:
-        """Crea una tarea y opcionalmente vincula su predecesora."""
+        """Crea una tarea normal, resumen (con subtareas) o hito y opcionalmente vincula su predecesora."""
 
     def list_tasks(self, include_summary: bool = False) -> list[TaskSummary]:
         """Devuelve la colección de tareas del proyecto."""
@@ -466,6 +528,224 @@ def _map_resource_type(raw_type: Any) -> Literal["trabajo", "material", "coste"]
     return "trabajo"
 
 
+def validate_create_task_request(
+    *,
+    nombre: str,
+    duracion_dias: float | None = None,
+    predecesora_id: int | None = None,
+    coste: float | None = None,
+    tipo_tarea: Literal["normal", "resumen", "hito"] = "normal",
+    tarea_resumen_padre_id: int | None = None,
+    subtareas: list[dict[str, Any] | SubtaskInput] | None = None,
+    subtareas_existentes_ids: list[int] | None = None,
+    fecha_inicio: str | None = None,
+    notas: str | None = None,
+) -> ValidatedCreateTaskRequest:
+    """Valida y normaliza en Python puro parámetros de creación (normal, resumen o hito)."""
+    clean_name = nombre.strip() if isinstance(nombre, str) else ""
+    if not clean_name:
+        raise MSProjectAdapterError(
+            "El nombre de la tarea no puede estar vacío.",
+            error_code="invalid_task_name",
+        )
+
+    raw_type = tipo_tarea.strip().lower() if isinstance(tipo_tarea, str) else ""
+    if raw_type not in ("normal", "resumen", "hito"):
+        raise MSProjectAdapterError(
+            f"Tipo de tarea inválido: {tipo_tarea!r}. Usa 'normal', 'resumen' o 'hito'.",
+            error_code="invalid_task_type",
+        )
+
+    normalized_subtasks: list[SubtaskInput] = []
+    for raw_sub in subtareas or []:
+        if isinstance(raw_sub, SubtaskInput):
+            sub_item = raw_sub
+        elif isinstance(raw_sub, dict):
+            s_name_raw = raw_sub.get("nombre")
+            if s_name_raw is None:
+                s_name_raw = raw_sub.get("name")
+            s_name = str(s_name_raw).strip() if isinstance(s_name_raw, str) else ""
+            if not s_name:
+                raise MSProjectAdapterError(
+                    "Cada subtarea debe incluir un nombre no vacío.",
+                    error_code="invalid_task_name",
+                )
+
+            raw_s_type = raw_sub.get("tipo_tarea")
+            if raw_s_type is None:
+                raw_s_type = raw_sub.get("type")
+            if raw_s_type is not None:
+                s_type_str = str(raw_s_type).strip().lower()
+                if s_type_str in ("hito", "milestone"):
+                    s_type: Literal["normal", "hito"] = "hito"
+                elif s_type_str in ("normal", "task", "tarea"):
+                    s_type = "normal"
+                else:
+                    raise MSProjectAdapterError(
+                        f"Tipo de subtarea inválido en {s_name!r}: {raw_s_type!r}. Usa 'normal' o 'hito'.",
+                        error_code="invalid_task_type",
+                    )
+            elif bool(raw_sub.get("es_hito") or raw_sub.get("milestone")):
+                s_type = "hito"
+            else:
+                s_type = "normal"
+
+            s_dur_raw = raw_sub.get("duracion_dias")
+            if s_dur_raw is None:
+                s_dur_raw = raw_sub.get("duration_days")
+            s_dur = float(s_dur_raw) if s_dur_raw is not None else None
+
+            s_pred_raw = raw_sub.get("predecesora_id")
+            s_pred = int(s_pred_raw) if s_pred_raw is not None else None
+
+            s_vinc = bool(raw_sub.get("vincular_con_anterior", False))
+
+            s_cost_raw = raw_sub.get("coste")
+            if s_cost_raw is None:
+                s_cost_raw = raw_sub.get("cost")
+            s_cost = float(s_cost_raw) if s_cost_raw is not None else None
+
+            s_start_raw = raw_sub.get("fecha_inicio")
+            if s_start_raw is None:
+                s_start_raw = raw_sub.get("fecha")
+            if s_start_raw is None:
+                s_start_raw = raw_sub.get("start")
+
+            s_notes_raw = raw_sub.get("notas")
+            if s_notes_raw is None:
+                s_notes_raw = raw_sub.get("notes")
+
+            sub_item = SubtaskInput(
+                nombre=s_name,
+                tipo_tarea=s_type,
+                duracion_dias=s_dur,
+                predecesora_id=s_pred,
+                vincular_con_anterior=s_vinc,
+                coste=s_cost,
+                fecha_inicio=str(s_start_raw).strip() if s_start_raw is not None else None,
+                notas=str(s_notes_raw).strip() if s_notes_raw is not None else None,
+            )
+        else:
+            raise MSProjectAdapterError(
+                "Cada subtarea debe ser un objeto con al menos el campo 'nombre'.",
+                error_code="invalid_subtask_definition",
+            )
+
+        sub_clean_name = sub_item.nombre.strip()
+        if not sub_clean_name:
+            raise MSProjectAdapterError(
+                "Cada subtarea debe incluir un nombre no vacío.",
+                error_code="invalid_task_name",
+            )
+        sub_dur = (
+            float(sub_item.duracion_dias)
+            if sub_item.duracion_dias is not None
+            else (0.0 if sub_item.tipo_tarea == "hito" else 1.0)
+        )
+        if sub_dur < 0:
+            raise MSProjectAdapterError(
+                f"La duración de la subtarea {sub_clean_name!r} debe ser >= 0 (recibido: {sub_dur}).",
+                error_code="invalid_duration",
+            )
+        sub_start_iso: str | None = None
+        if sub_item.fecha_inicio is not None and sub_item.fecha_inicio.strip():
+            parsed_sub_dt = parse_project_datetime(sub_item.fecha_inicio)
+            if parsed_sub_dt is None:
+                raise MSProjectAdapterError(
+                    f"Fecha inválida en subtarea {sub_clean_name!r}: {sub_item.fecha_inicio!r}. Usa YYYY-MM-DD.",
+                    error_code="invalid_date_format",
+                )
+            sub_start_iso = parsed_sub_dt.isoformat()
+
+        normalized_subtasks.append(
+            SubtaskInput(
+                nombre=sub_clean_name,
+                tipo_tarea=sub_item.tipo_tarea,
+                duracion_dias=round(sub_dur, 2),
+                predecesora_id=int(sub_item.predecesora_id)
+                if sub_item.predecesora_id is not None
+                else None,
+                vincular_con_anterior=bool(sub_item.vincular_con_anterior),
+                coste=round(float(sub_item.coste), 2) if sub_item.coste is not None else None,
+                fecha_inicio=sub_start_iso,
+                notas=sub_item.notas.strip()
+                if isinstance(sub_item.notas, str) and sub_item.notas.strip()
+                else None,
+            )
+        )
+
+    existing_ids: list[int] = []
+    seen_existing: set[int] = set()
+    for raw_eid in subtareas_existentes_ids or []:
+        eid = int(raw_eid)
+        if eid <= 0:
+            raise MSProjectAdapterError(
+                f"Los IDs de subtareas existentes deben ser enteros positivos (recibido: {eid}).",
+                error_code="invalid_hierarchy",
+            )
+        if eid not in seen_existing:
+            seen_existing.add(eid)
+            existing_ids.append(eid)
+
+    if (normalized_subtasks or existing_ids) and raw_type == "hito":
+        raise MSProjectAdapterError(
+            "Un hito no puede contener subtareas.",
+            error_code="invalid_milestone_parameters",
+        )
+
+    effective_type: Literal["normal", "resumen", "hito"] = raw_type  # type: ignore[assignment]
+    if (normalized_subtasks or existing_ids) and effective_type == "normal":
+        effective_type = "resumen"
+
+    parent_id = int(tarea_resumen_padre_id) if tarea_resumen_padre_id is not None else None
+    if parent_id is not None and parent_id in seen_existing:
+        raise MSProjectAdapterError(
+            "La tarea resumen padre no puede agruparse dentro de sí misma.",
+            error_code="invalid_hierarchy",
+        )
+
+    has_explicit_duration = duracion_dias is not None
+    if duracion_dias is not None:
+        if float(duracion_dias) < 0:
+            raise MSProjectAdapterError(
+                f"La duración en días debe ser >= 0 (recibido: {duracion_dias}).",
+                error_code="invalid_duration",
+            )
+        effective_duration = round(float(duracion_dias), 2)
+    elif effective_type in ("hito", "resumen"):
+        effective_duration = 0.0
+    else:
+        effective_duration = 1.0
+
+    start_iso: str | None = None
+    if fecha_inicio is not None and str(fecha_inicio).strip():
+        parsed_dt = parse_project_datetime(fecha_inicio)
+        if parsed_dt is None:
+            raise MSProjectAdapterError(
+                f"Fecha de inicio inválida: {fecha_inicio!r}. Usa formato ISO YYYY-MM-DD.",
+                error_code="invalid_date_format",
+            )
+        start_iso = parsed_dt.isoformat()
+
+    clean_notes = (
+        notas.strip() if isinstance(notas, str) and notas.strip() else None
+    )
+
+    return ValidatedCreateTaskRequest(
+        nombre=clean_name,
+        effective_type=effective_type,
+        effective_duration_days=effective_duration,
+        has_explicit_duration=has_explicit_duration,
+        predecesora_id=int(predecesora_id) if predecesora_id is not None else None,
+        coste=round(float(coste), 2) if coste is not None else None,
+        tarea_resumen_padre_id=parent_id,
+        subtasks=normalized_subtasks,
+        existing_ids=existing_ids,
+        fecha_inicio=start_iso,
+        notas=clean_notes,
+    )
+
+
 class DesktopCOMAdapter:
     """Adaptador Fase 1 para Microsoft Project Desktop mediante ``pywin32`` (COM)."""
 
@@ -617,6 +897,10 @@ class DesktopCOMAdapter:
             cost=round(raw_cost, 2),
             critical=bool(_safe_getattr(task, "Critical", False)),
             summary=bool(_safe_getattr(task, "Summary", False)),
+            milestone=bool(_safe_getattr(task, "Milestone", False)),
+            outline_level=max(
+                1, int(_safe_float(_safe_getattr(task, "OutlineLevel", 1), 1.0))
+            ),
             start=_format_project_date(_safe_getattr(task, "Start", None)),
             finish=_format_project_date(_safe_getattr(task, "Finish", None)),
             predecessors=str(raw_preds) if raw_preds is not None else "",
@@ -646,60 +930,329 @@ class DesktopCOMAdapter:
             raise
         return result
 
+    @staticmethod
+    def _add_com_task(
+        tasks_collection: Any,
+        name: str,
+        before_pos: int | None,
+    ) -> Any:
+        if before_pos is None:
+            return tasks_collection.Add(name)
+        return tasks_collection.Add(name, int(before_pos))
+
+    def _find_subtree_end_collection_pos(
+        self,
+        project: Any,
+        parent_task: Any,
+    ) -> tuple[int, int | None]:
+        """Devuelve ``(parent_outline_level, 1based_pos_despues_del_subarbol)``."""
+        parent_lvl = 1
+        found_parent = False
+        parent_id_val = _safe_getattr(parent_task, "ID", None)
+        for pos, task in enumerate(
+            self._iter_collection(_safe_getattr(project, "Tasks", [])), start=1
+        ):
+            if task is None:
+                continue
+            if not found_parent:
+                if task is parent_task or (
+                    parent_id_val is not None
+                    and _safe_getattr(task, "ID", None) == parent_id_val
+                ):
+                    found_parent = True
+                    parent_lvl = max(
+                        1, int(_safe_float(_safe_getattr(task, "OutlineLevel", 1), 1.0))
+                    )
+                continue
+            lvl = max(1, int(_safe_float(_safe_getattr(task, "OutlineLevel", 1), 1.0)))
+            if lvl <= parent_lvl:
+                return parent_lvl, pos
+        return parent_lvl, None
+
     def create_task(
         self,
         nombre: str,
-        duracion_dias: float,
+        duracion_dias: float | None = None,
         predecesora_id: int | None = None,
         coste: float | None = None,
+        tipo_tarea: Literal["normal", "resumen", "hito"] = "normal",
+        tarea_resumen_padre_id: int | None = None,
+        subtareas: list[dict[str, Any] | SubtaskInput] | None = None,
+        subtareas_existentes_ids: list[int] | None = None,
+        fecha_inicio: str | None = None,
+        notas: str | None = None,
     ) -> CreatedTaskResult:
-        """Registra una nueva tarea en ``ActiveProject`` y vincula su predecesora."""
-        if not nombre or not nombre.strip():
-            raise MSProjectAdapterError(
-                "El nombre de la tarea no puede estar vacío.",
-                error_code="invalid_task_name",
-            )
-        if duracion_dias < 0:
-            raise MSProjectAdapterError(
-                f"La duración en días debe ser >= 0 (recibido: {duracion_dias}).",
-                error_code="invalid_duration",
-            )
+        """Registra una tarea normal, tarea resumen o hito en ``ActiveProject``."""
+        req = validate_create_task_request(
+            nombre=nombre,
+            duracion_dias=duracion_dias,
+            predecesora_id=predecesora_id,
+            coste=coste,
+            tipo_tarea=tipo_tarea,
+            tarea_resumen_padre_id=tarea_resumen_padre_id,
+            subtareas=subtareas,
+            subtareas_existentes_ids=subtareas_existentes_ids,
+            fecha_inicio=fecha_inicio,
+            notas=notas,
+        )
 
         project, com_error_cls = self._get_active_project()
         hours_per_day = self._get_hours_per_day(project)
+        minutes_per_day = hours_per_day * 60.0
         project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
 
         try:
-            pred_task = (
-                self._find_task_by_id(project, predecesora_id)
-                if predecesora_id is not None
-                else None
-            )
-
             tasks_collection = _safe_getattr(project, "Tasks", None)
             if tasks_collection is None:
                 raise MSProjectCOMError("La colección ActiveProject.Tasks no está disponible.")
 
-            new_task = tasks_collection.Add(nombre.strip())
-            duration_minutes = round(float(duracion_dias) * hours_per_day * 60.0, 2)
-            new_task.Duration = duration_minutes
+            # Búsquedas previas antes de mutar ActiveProject.Tasks (evita huérfanas en error)
+            pred_task = (
+                self._find_task_by_id(project, req.predecesora_id)
+                if req.predecesora_id is not None
+                else None
+            )
+            parent_task = (
+                self._find_task_by_id(project, req.tarea_resumen_padre_id)
+                if req.tarea_resumen_padre_id is not None
+                else None
+            )
+            sub_pred_tasks = [
+                self._find_task_by_id(project, sub.predecesora_id)
+                if sub.predecesora_id is not None
+                else None
+                for sub in req.subtasks
+            ]
 
-            if coste is not None:
-                new_task.Cost = float(coste)
+            selected_existing_rows: list[tuple[int, Any, int, int]] = []
+            if req.existing_ids:
+                all_rows: list[tuple[int, Any, int, int]] = []
+                row_idx_by_id: dict[int, int] = {}
+                for pos, task in enumerate(
+                    self._iter_collection(tasks_collection), start=1
+                ):
+                    if task is None:
+                        continue
+                    tid = int(_safe_getattr(task, "ID", 0))
+                    lvl = max(
+                        1, int(_safe_float(_safe_getattr(task, "OutlineLevel", 1), 1.0))
+                    )
+                    row_idx_by_id[tid] = len(all_rows)
+                    all_rows.append((pos, task, tid, lvl))
 
+                seen_obj_ids: set[int] = set()
+                for eid in req.existing_ids:
+                    if eid not in row_idx_by_id:
+                        raise TaskNotFoundError(eid)
+                    start_idx = row_idx_by_id[eid]
+                    root_row = all_rows[start_idx]
+                    root_lvl = root_row[3]
+                    if id(root_row[1]) not in seen_obj_ids:
+                        seen_obj_ids.add(id(root_row[1]))
+                        selected_existing_rows.append(root_row)
+                    for sub_row in all_rows[start_idx + 1 :]:
+                        if sub_row[3] <= root_lvl:
+                            break
+                        if id(sub_row[1]) not in seen_obj_ids:
+                            seen_obj_ids.add(id(sub_row[1]))
+                            selected_existing_rows.append(sub_row)
+                selected_existing_rows.sort(key=lambda r: r[0])
+
+            # Inserción y ajuste de niveles jerárquicos (nunca escribir Task.Summary: es solo lectura)
+            next_insert_pos: int | None = None
+            if selected_existing_rows:
+                first_pos = selected_existing_rows[0][0]
+                first_level = selected_existing_rows[0][3]
+                if parent_task is not None:
+                    parent_lvl, _ = self._find_subtree_end_collection_pos(
+                        project, parent_task
+                    )
+                    target_level = parent_lvl + 1
+                else:
+                    target_level = first_level
+                new_task = self._add_com_task(tasks_collection, req.nombre, first_pos)
+                new_task.OutlineLevel = target_level
+                for _orig_pos, gt_obj, _gt_id, gt_old_lvl in selected_existing_rows:
+                    gt_obj.OutlineLevel = max(
+                        1, gt_old_lvl - first_level + target_level + 1
+                    )
+                if req.subtasks:
+                    _, next_insert_pos = self._find_subtree_end_collection_pos(
+                        project, new_task
+                    )
+            elif parent_task is not None:
+                parent_lvl, insert_pos = self._find_subtree_end_collection_pos(
+                    project, parent_task
+                )
+                target_level = parent_lvl + 1
+                new_task = self._add_com_task(tasks_collection, req.nombre, insert_pos)
+                new_task.OutlineLevel = target_level
+                next_insert_pos = (insert_pos + 1) if insert_pos is not None else None
+            else:
+                new_task = self._add_com_task(tasks_collection, req.nombre, None)
+                current_lvl = max(
+                    1, int(_safe_float(_safe_getattr(new_task, "OutlineLevel", 1), 1.0))
+                )
+                if req.effective_type == "resumen":
+                    target_level = 1
+                    if current_lvl != 1:
+                        new_task.OutlineLevel = 1
+                else:
+                    target_level = current_lvl
+
+            duration_minutes = round(req.effective_duration_days * minutes_per_day, 2)
+            created_child_records: list[tuple[Any, SubtaskInput, Any | None, bool]] = []
+
+            if req.effective_type in ("normal", "hito"):
+                new_task.Duration = duration_minutes
+                if req.effective_type == "hito":
+                    new_task.Milestone = True
+                if req.fecha_inicio is not None:
+                    new_task.Start = req.fecha_inicio
+                if req.coste is not None:
+                    new_task.Cost = float(req.coste)
+            else:
+                if (
+                    not req.subtasks
+                    and not selected_existing_rows
+                    and req.has_explicit_duration
+                ):
+                    new_task.Duration = duration_minutes
+                if req.fecha_inicio is not None and not req.subtasks and not selected_existing_rows:
+                    new_task.Start = req.fecha_inicio
+
+                prev_child: Any = None
+                for idx, sub in enumerate(req.subtasks):
+                    child = self._add_com_task(
+                        tasks_collection, sub.nombre, next_insert_pos
+                    )
+                    if next_insert_pos is not None:
+                        next_insert_pos += 1
+                    child.OutlineLevel = target_level + 1
+                    sub_dur_days = float(sub.duracion_dias or 0.0)
+                    child.Duration = round(sub_dur_days * minutes_per_day, 2)
+                    if sub.tipo_tarea == "hito":
+                        child.Milestone = True
+                    if sub.fecha_inicio is not None:
+                        child.Start = sub.fecha_inicio
+                    if sub.coste is not None:
+                        child.Cost = float(sub.coste)
+                    if sub.notas:
+                        child.Notes = sub.notas
+
+                    explicit_pred = sub_pred_tasks[idx]
+                    linked_prev = False
+                    if explicit_pred is not None:
+                        child.LinkPredecessors(explicit_pred)
+                    if sub.vincular_con_anterior and prev_child is not None:
+                        if explicit_pred is not prev_child:
+                            child.LinkPredecessors(prev_child)
+                        linked_prev = True
+
+                    created_child_records.append((child, sub, explicit_pred, linked_prev))
+                    prev_child = child
+
+            if req.notas:
+                new_task.Notes = req.notas
             if pred_task is not None:
                 new_task.LinkPredecessors(pred_task)
 
             created_id = int(_safe_getattr(new_task, "ID", 0))
             created_uid = _safe_getattr(new_task, "UniqueID", None)
+            is_summary_now = bool(
+                _safe_getattr(new_task, "Summary", req.effective_type == "resumen")
+            )
+            is_milestone_now = bool(
+                _safe_getattr(new_task, "Milestone", req.effective_type == "hito")
+            )
+            final_level = max(
+                1,
+                int(
+                    _safe_float(
+                        _safe_getattr(new_task, "OutlineLevel", target_level),
+                        float(target_level),
+                    )
+                ),
+            )
+
+            raw_final_dur = _safe_float(_safe_getattr(new_task, "Duration", 0.0), 0.0)
+            if is_summary_now and raw_final_dur > 0 and minutes_per_day > 0:
+                result_dur_minutes = round(raw_final_dur, 2)
+                result_dur_days = round(raw_final_dur / minutes_per_day, 2)
+            else:
+                result_dur_minutes = duration_minutes
+                result_dur_days = req.effective_duration_days
+
+            raw_final_cost = _safe_float(_safe_getattr(new_task, "Cost", 0.0), 0.0)
+            if req.effective_type == "resumen" and (
+                created_child_records or selected_existing_rows
+            ):
+                result_cost: float | None = (
+                    round(raw_final_cost, 2)
+                    if raw_final_cost > 0
+                    else req.coste
+                )
+            else:
+                result_cost = req.coste
+
+            created_subtasks_info: list[CreatedSubtaskInfo] = []
+            for idx, (child_obj, sub_spec, explicit_pred, linked_prev) in enumerate(
+                created_child_records
+            ):
+                sub_preds: list[int | str] = []
+                if explicit_pred is not None:
+                    sub_preds.append(int(_safe_getattr(explicit_pred, "ID", 0)))
+                if linked_prev and idx > 0:
+                    prev_id = int(
+                        _safe_getattr(created_child_records[idx - 1][0], "ID", 0)
+                    )
+                    if prev_id > 0 and prev_id not in sub_preds:
+                        sub_preds.append(prev_id)
+                created_subtasks_info.append(
+                    CreatedSubtaskInfo(
+                        task_id=int(_safe_getattr(child_obj, "ID", 0)),
+                        unique_id=_safe_getattr(child_obj, "UniqueID", None),
+                        name=str(_safe_getattr(child_obj, "Name", sub_spec.nombre)),
+                        task_type=sub_spec.tipo_tarea,
+                        milestone=bool(
+                            _safe_getattr(child_obj, "Milestone", sub_spec.tipo_tarea == "hito")
+                        ),
+                        outline_level=max(
+                            1,
+                            int(
+                                _safe_float(
+                                    _safe_getattr(child_obj, "OutlineLevel", final_level + 1),
+                                    float(final_level + 1),
+                                )
+                            ),
+                        ),
+                        duration_days=float(sub_spec.duracion_dias or 0.0),
+                        predecessors=sub_preds,
+                        cost=sub_spec.coste,
+                    )
+                )
+
+            final_preds: list[int | str] = []
+            if pred_task is not None:
+                final_preds.append(int(_safe_getattr(pred_task, "ID", req.predecesora_id or 0)))
+
             return CreatedTaskResult(
                 task_id=created_id,
                 unique_id=created_uid,
-                name=str(_safe_getattr(new_task, "Name", nombre.strip())),
-                duration_days=round(float(duracion_dias), 2),
-                duration_minutes=duration_minutes,
-                predecessors=[int(predecesora_id)] if predecesora_id is not None else [],
-                cost=round(float(coste), 2) if coste is not None else None,
+                name=str(_safe_getattr(new_task, "Name", req.nombre)),
+                task_type=req.effective_type,
+                is_summary=is_summary_now,
+                is_milestone=is_milestone_now,
+                outline_level=final_level,
+                parent_summary_id=req.tarea_resumen_padre_id,
+                duration_days=result_dur_days,
+                duration_minutes=result_dur_minutes,
+                start=_format_project_date(_safe_getattr(new_task, "Start", None)),
+                finish=_format_project_date(_safe_getattr(new_task, "Finish", None)),
+                predecessors=final_preds,
+                cost=result_cost,
+                created_subtasks=created_subtasks_info,
+                grouped_existing_task_ids=list(req.existing_ids),
                 project_name=project_name,
             )
         except MSProjectAdapterError:
@@ -707,7 +1260,7 @@ class DesktopCOMAdapter:
         except Exception as exc:
             if _is_com_exception(exc, com_error_cls):
                 raise MSProjectCOMError(
-                    f"Error COM al crear tarea {nombre!r}: {exc}",
+                    f"Error COM al crear tarea {req.nombre!r}: {exc}",
                     hresult=_extract_hresult(exc),
                 ) from exc
             raise
@@ -2345,6 +2898,8 @@ class ProjectOnlineCSOMAdapter:
                     cost=round(float(item.get("Cost") or 0.0), 2),
                     critical=bool(item.get("IsCritical", False)),
                     summary=is_summary,
+                    milestone=bool(item.get("IsMilestone", False)),
+                    outline_level=max(1, int(item.get("OutlineLevel") or 1)),
                     start=_format_project_date(item.get("Start")),
                     finish=_format_project_date(item.get("Finish")),
                     predecessors=",".join(preds_by_end_guid.get(guid, [])),
@@ -2369,48 +2924,108 @@ class ProjectOnlineCSOMAdapter:
     def create_task(
         self,
         nombre: str,
-        duracion_dias: float,
+        duracion_dias: float | None = None,
         predecesora_id: int | None = None,
         coste: float | None = None,
+        tipo_tarea: Literal["normal", "resumen", "hito"] = "normal",
+        tarea_resumen_padre_id: int | None = None,
+        subtareas: list[dict[str, Any] | SubtaskInput] | None = None,
+        subtareas_existentes_ids: list[int] | None = None,
+        fecha_inicio: str | None = None,
+        notas: str | None = None,
     ) -> CreatedTaskResult:
         """Ejecuta el flujo ``Check-out -> Draft -> TaskLinks -> Publish -> Check-in``."""
-        if not nombre or not nombre.strip():
-            raise MSProjectAdapterError(
-                "El nombre de la tarea no puede estar vacío.",
-                error_code="invalid_task_name",
-            )
-        if duracion_dias < 0:
-            raise MSProjectAdapterError(
-                f"La duración en días debe ser >= 0 (recibido: {duracion_dias}).",
-                error_code="invalid_duration",
-            )
+        req = validate_create_task_request(
+            nombre=nombre,
+            duracion_dias=duracion_dias,
+            predecesora_id=predecesora_id,
+            coste=coste,
+            tipo_tarea=tipo_tarea,
+            tarea_resumen_padre_id=tarea_resumen_padre_id,
+            subtareas=subtareas,
+            subtareas_existentes_ids=subtareas_existentes_ids,
+            fecha_inicio=fecha_inicio,
+            notas=notas,
+        )
 
         checked_out = False
         try:
             self._request("POST", "/checkOut()")
             checked_out = True
 
-            pred_guid: str | None = None
-            if predecesora_id is not None:
+            needs_draft_lookup = (
+                req.predecesora_id is not None
+                or req.tarea_resumen_padre_id is not None
+                or bool(req.existing_ids)
+                or any(sub.predecesora_id is not None for sub in req.subtasks)
+            )
+            guid_by_task_num: dict[int, str] = {}
+            level_by_task_num: dict[int, int] = {}
+            if needs_draft_lookup:
                 draft_tasks = self._extract_odata_results(
                     self._request("GET", "/Draft/Tasks")
                 )
                 for idx, item in enumerate(draft_tasks, start=1):
                     task_num = int(item.get("TaskIndex") or item.get("InternalId") or idx)
-                    if task_num == int(predecesora_id):
-                        pred_guid = str(item.get("Id") or "")
-                        break
+                    guid = str(item.get("Id") or "")
+                    if guid:
+                        guid_by_task_num[task_num] = guid
+                    level_by_task_num[task_num] = max(
+                        1, int(item.get("OutlineLevel") or 1)
+                    )
+
+            pred_guid: str | None = None
+            if req.predecesora_id is not None:
+                pred_guid = guid_by_task_num.get(req.predecesora_id)
                 if not pred_guid:
-                    raise TaskNotFoundError(predecesora_id)
+                    raise TaskNotFoundError(req.predecesora_id)
+
+            parent_guid: str | None = None
+            parent_level = 0
+            if req.tarea_resumen_padre_id is not None:
+                parent_guid = guid_by_task_num.get(req.tarea_resumen_padre_id)
+                if not parent_guid:
+                    raise TaskNotFoundError(req.tarea_resumen_padre_id)
+                parent_level = level_by_task_num.get(req.tarea_resumen_padre_id, 1)
+
+            sub_pred_guids: list[str | None] = []
+            for sub in req.subtasks:
+                if sub.predecesora_id is not None:
+                    sp_guid = guid_by_task_num.get(sub.predecesora_id)
+                    if not sp_guid:
+                        raise TaskNotFoundError(sub.predecesora_id)
+                    sub_pred_guids.append(sp_guid)
+                else:
+                    sub_pred_guids.append(None)
+
+            existing_guids: list[str] = []
+            for eid in req.existing_ids:
+                eg = guid_by_task_num.get(eid)
+                if not eg:
+                    raise TaskNotFoundError(eid)
+                existing_guids.append(eg)
 
             new_task_guid = str(uuid.uuid4())
             task_payload: dict[str, Any] = {
                 "Id": new_task_guid,
-                "Name": nombre.strip(),
-                "Duration": f"{float(duracion_dias):g}d",
+                "Name": req.nombre,
             }
-            if coste is not None:
-                task_payload["Cost"] = float(coste)
+            if req.effective_type == "hito":
+                task_payload["Duration"] = f"{req.effective_duration_days:g}d"
+                task_payload["IsMilestone"] = True
+            elif req.effective_type == "normal" or (
+                not req.subtasks and not existing_guids and req.has_explicit_duration
+            ):
+                task_payload["Duration"] = f"{req.effective_duration_days:g}d"
+
+            if parent_guid is not None:
+                task_payload["ParentId"] = parent_guid
+            if req.fecha_inicio is not None:
+                task_payload["Start"] = req.fecha_inicio
+            if req.coste is not None and req.effective_type != "resumen":
+                task_payload["Cost"] = float(req.coste)
+            if req.notas:
+                task_payload["Notes"] = req.notas
 
             created_resp = self._extract_odata_entity(
                 self._request("POST", "/Draft/Tasks/add", payload=task_payload)
@@ -2421,25 +3036,144 @@ class ProjectOnlineCSOMAdapter:
                 or created_resp.get("InternalId")
                 or effective_guid
             )
+            outline_lvl = parent_level + 1 if parent_guid is not None else 1
 
             if pred_guid is not None:
-                link_payload = {
-                    "Id": str(uuid.uuid4()),
-                    "StartId": pred_guid,
-                    "EndId": effective_guid,
-                    "DependencyType": 1,  # FinishToStart
+                self._request(
+                    "POST",
+                    "/Draft/TaskLinks/add",
+                    payload={
+                        "Id": str(uuid.uuid4()),
+                        "StartId": pred_guid,
+                        "EndId": effective_guid,
+                        "DependencyType": 1,
+                    },
+                )
+
+            for eg in existing_guids:
+                self._request(
+                    "PATCH",
+                    f"/Draft/Tasks('{eg}')",
+                    payload={"ParentId": effective_guid},
+                )
+
+            created_subtasks_info: list[CreatedSubtaskInfo] = []
+            prev_sub_guid: str | None = None
+            prev_sub_id: int | str | None = None
+            sub_cost_sum = 0.0
+            any_sub_cost = False
+            sub_dur_sum = 0.0
+
+            for idx, sub in enumerate(req.subtasks):
+                sub_guid = str(uuid.uuid4())
+                sub_dur = float(sub.duracion_dias or 0.0)
+                sub_payload: dict[str, Any] = {
+                    "Id": sub_guid,
+                    "Name": sub.nombre,
+                    "ParentId": effective_guid,
+                    "Duration": f"{sub_dur:g}d",
                 }
-                self._request("POST", "/Draft/TaskLinks/add", payload=link_payload)
+                if sub.tipo_tarea == "hito":
+                    sub_payload["IsMilestone"] = True
+                if sub.fecha_inicio is not None:
+                    sub_payload["Start"] = sub.fecha_inicio
+                if sub.coste is not None:
+                    sub_payload["Cost"] = float(sub.coste)
+                    sub_cost_sum += float(sub.coste)
+                    any_sub_cost = True
+                if sub.notas:
+                    sub_payload["Notes"] = sub.notas
+
+                sub_resp = self._extract_odata_entity(
+                    self._request("POST", "/Draft/Tasks/add", payload=sub_payload)
+                )
+                eff_sub_guid = str(sub_resp.get("Id") or sub_guid)
+                eff_sub_id = (
+                    sub_resp.get("TaskIndex")
+                    or sub_resp.get("InternalId")
+                    or eff_sub_guid
+                )
+                sub_preds: list[int | str] = []
+                exp_pred_guid = sub_pred_guids[idx]
+                if exp_pred_guid is not None and sub.predecesora_id is not None:
+                    self._request(
+                        "POST",
+                        "/Draft/TaskLinks/add",
+                        payload={
+                            "Id": str(uuid.uuid4()),
+                            "StartId": exp_pred_guid,
+                            "EndId": eff_sub_guid,
+                            "DependencyType": 1,
+                        },
+                    )
+                    sub_preds.append(int(sub.predecesora_id))
+                if sub.vincular_con_anterior and prev_sub_guid is not None:
+                    if exp_pred_guid != prev_sub_guid:
+                        self._request(
+                            "POST",
+                            "/Draft/TaskLinks/add",
+                            payload={
+                                "Id": str(uuid.uuid4()),
+                                "StartId": prev_sub_guid,
+                                "EndId": eff_sub_guid,
+                                "DependencyType": 1,
+                            },
+                        )
+                    if prev_sub_id is not None and prev_sub_id not in sub_preds:
+                        sub_preds.append(prev_sub_id)
+
+                sub_dur_sum += sub_dur
+                created_subtasks_info.append(
+                    CreatedSubtaskInfo(
+                        task_id=eff_sub_id,
+                        unique_id=eff_sub_guid,
+                        name=str(sub_resp.get("Name") or sub.nombre),
+                        task_type=sub.tipo_tarea,
+                        milestone=(sub.tipo_tarea == "hito"),
+                        outline_level=outline_lvl + 1,
+                        duration_days=sub_dur,
+                        predecessors=sub_preds,
+                        cost=sub.coste,
+                    )
+                )
+                prev_sub_guid = eff_sub_guid
+                prev_sub_id = eff_sub_id
 
             self._request("POST", "/Draft/publish(true)")
+
+            is_summary_now = req.effective_type == "resumen" and (
+                bool(created_subtasks_info) or bool(existing_guids)
+            )
+            eff_dur_days = (
+                round(sub_dur_sum, 2)
+                if req.effective_type == "resumen" and created_subtasks_info
+                else req.effective_duration_days
+            )
+            eff_cost = (
+                round(sub_cost_sum, 2)
+                if req.effective_type == "resumen" and any_sub_cost
+                else req.coste
+            )
+
             return CreatedTaskResult(
                 task_id=effective_id,
                 unique_id=effective_guid,
-                name=str(created_resp.get("Name") or nombre.strip()),
-                duration_days=round(float(duracion_dias), 2),
-                duration_minutes=round(float(duracion_dias) * 8.0 * 60.0, 2),
-                predecessors=[int(predecesora_id)] if predecesora_id is not None else [],
-                cost=round(float(coste), 2) if coste is not None else None,
+                name=str(created_resp.get("Name") or req.nombre),
+                task_type=req.effective_type,
+                is_summary=is_summary_now or (req.effective_type == "resumen"),
+                is_milestone=(req.effective_type == "hito"),
+                outline_level=outline_lvl,
+                parent_summary_id=req.tarea_resumen_padre_id,
+                duration_days=eff_dur_days,
+                duration_minutes=round(eff_dur_days * 8.0 * 60.0, 2),
+                start=_format_project_date(created_resp.get("Start")) or req.fecha_inicio,
+                finish=_format_project_date(created_resp.get("Finish")),
+                predecessors=[int(req.predecesora_id)]
+                if req.predecesora_id is not None
+                else [],
+                cost=eff_cost,
+                created_subtasks=created_subtasks_info,
+                grouped_existing_task_ids=list(req.existing_ids),
                 project_name=self.config.project_id,
             )
         finally:
