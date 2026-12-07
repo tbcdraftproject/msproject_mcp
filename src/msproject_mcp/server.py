@@ -24,7 +24,11 @@ from msproject_mcp.project_adapter import (
     DesktopCOMAdapter,
     MSProjectAdapterError,
     ProjectAdapterProtocol,
+    validate_assign_equipment_request,
     validate_create_task_request,
+    validate_manage_task_links_request,
+    validate_update_task_progress_request,
+    validate_update_task_request,
 )
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.server")
@@ -38,12 +42,16 @@ mcp = FastMCP(
         "obtener los equipos asociados y su desglose de tarifas/costes "
         "(consultar_equipos_y_costes), generar informes de evolución de producción "
         "mensual (Curva S con exportación a xlsx/csv/markdown), consultar carga de "
-        "trabajo y sobreasignaciones de recursos, y crear tareas normales, tareas "
-        "resumen con subtareas o hitos en MS Project (crear_tarea_ms_project, "
-        "crear_tarea_resumen_ms_project, crear_hito_ms_project). "
-        "Antes de ejecutar cualquiera de esas herramientas de creación con confirmado=True, "
-        "solicita primero una vista previa con confirmado=False y obtén autorización "
-        "explícita del usuario."
+        "trabajo y sobreasignaciones de recursos, crear tareas normales/resumen/hitos "
+        "(crear_tarea_ms_project, crear_tarea_resumen_ms_project, crear_hito_ms_project), "
+        "actualizar avance real de tareas (actualizar_avance_tareas_ms_project), "
+        "modificar atributos de tareas existentes (modificar_tarea_ms_project), "
+        "gestionar dependencias avanzadas FC/CC/FF/CF con retardos/adelantos "
+        "(vincular_tareas_ms_project), y crear o asignar equipos/materiales/costes "
+        "a tareas (asignar_equipos_ms_project). "
+        "Antes de ejecutar cualquiera de las herramientas de creación o modificación "
+        "con confirmado=True, solicita primero una vista previa con confirmado=False "
+        "y obtén autorización explícita del usuario."
     ),
 )
 
@@ -451,6 +459,460 @@ def crear_tarea_resumen_ms_project(
         fecha_inicio=fecha_inicio,
         notas=notas,
     )
+
+
+@mcp.tool()
+def actualizar_avance_tareas_ms_project(
+    tarea_id: int | None = None,
+    nombre_tarea: str | None = None,
+    porcentaje_completado: float | None = None,
+    inicio_real: str | None = None,
+    fin_real: str | None = None,
+    duracion_restante_dias: float | None = None,
+    coste_real: float | None = None,
+    actualizaciones: list[dict[str, Any]] | None = None,
+    aplicar_a_subtareas_si_resumen: bool = True,
+    confirmado: bool = False,
+) -> dict[str, Any]:
+    """Actualiza el avance real (``% completado``, fechas reales, duración restante, coste real).
+
+    Admite actualizar una sola tarea (por ``tarea_id`` o ``nombre_tarea``) o un
+    lote completo en ``actualizaciones``. Si se apunta a una tarea resumen y
+    ``aplicar_a_subtareas_si_resumen=True``, expande el avance porcentual/fechas
+    a sus subtareas operativas. Protegida con Human-in-the-Loop (``confirmado=False``).
+
+    Args:
+        tarea_id: ID numérico de la tarea a actualizar.
+        nombre_tarea: Nombre exacto o parcial de la tarea a buscar si no se pasa ID.
+        porcentaje_completado: Nuevo porcentaje completado entre ``0`` y ``100``.
+        inicio_real: Fecha real de inicio ISO (``YYYY-MM-DD``).
+        fin_real: Fecha real de fin ISO (``YYYY-MM-DD``). Implica ``100%`` si no se pasa porcentaje.
+        duracion_restante_dias: Días laborables restantes (>= 0).
+        coste_real: Coste real acumulado en EUR (>= 0).
+        actualizaciones: Lista opcional de diccionarios para actualizar varias tareas a la vez
+            (cada item acepta ``tarea_id``, ``nombre_tarea``, ``porcentaje_completado``,
+            ``inicio_real``, ``fin_real``, ``duracion_restante_dias`` y ``coste_real``).
+        aplicar_a_subtareas_si_resumen: Si ``True``, propaga avance de capítulo resumen a sus hojas.
+        confirmado: Bandera HITL (``False`` devuelve vista previa sin tocar MS Project).
+
+    Returns:
+        Diccionario JSON con ``status`` igual a ``'pending_confirmation'``,
+        ``'ok'`` o ``'error'``.
+    """
+    try:
+        validated = validate_update_task_progress_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            porcentaje_completado=porcentaje_completado,
+            inicio_real=inicio_real,
+            fin_real=fin_real,
+            duracion_restante_dias=duracion_restante_dias,
+            coste_real=coste_real,
+            actualizaciones=actualizaciones,
+        )
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Validación rechazada en actualizar_avance_tareas_ms_project: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except Exception as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_progress_parameters",
+            "message": str(exc),
+        }
+
+    if not confirmado:
+        return {
+            "status": "pending_confirmation",
+            "requires_user_confirmation": True,
+            "proposed_action": {
+                "operation": "update_task_progress",
+                "tool_name": "actualizar_avance_tareas_ms_project",
+                "actualizaciones": [item.model_dump(mode="json") for item in validated],
+                "aplicar_a_subtareas_si_resumen": bool(aplicar_a_subtareas_si_resumen),
+            },
+            "message": (
+                f"Confirmación requerida antes de modificar Microsoft Project: "
+                f"se registrará avance real en {len(validated)} entrada(s) de tarea."
+            ),
+            "next_step": (
+                "Solicita confirmación al usuario y vuelve a invocar "
+                "actualizar_avance_tareas_ms_project con confirmado=True."
+            ),
+        }
+
+    try:
+        adapter = get_project_adapter()
+        result = adapter.update_task_progress(
+            actualizaciones=validated,
+            aplicar_a_subtareas_si_resumen=aplicar_a_subtareas_si_resumen,
+        )
+        return result.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Error controlado en actualizar_avance_tareas_ms_project: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en actualizar_avance_tareas_ms_project")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def modificar_tarea_ms_project(
+    tarea_id: int | None = None,
+    nombre_tarea: str | None = None,
+    nuevo_nombre: str | None = None,
+    duracion_dias: float | None = None,
+    convertir_en_hito: bool | None = None,
+    fecha_inicio: str | None = None,
+    fecha_fin: str | None = None,
+    coste: float | None = None,
+    coste_fijo: float | None = None,
+    notas: str | None = None,
+    modo_notas: Literal["reemplazar", "anadir"] = "reemplazar",
+    confirmado: bool = False,
+) -> dict[str, Any]:
+    """Modifica atributos de una tarea existente en Microsoft Project con barrera Human-in-the-Loop.
+
+    Permite cambiar nombre, duración, fechas, coste, coste fijo, notas (reemplazar
+    o añadir línea) o convertir la tarea en hito. Respeta que duración y coste
+    de tareas resumen se calculan automáticamente.
+
+    Args:
+        tarea_id: ID numérico de la tarea a modificar.
+        nombre_tarea: Nombre exacto o parcial de la tarea si no se pasa ``tarea_id``.
+        nuevo_nombre: Nuevo título opcional para la tarea.
+        duracion_dias: Nueva duración estimada en días laborables (>= 0).
+        convertir_en_hito: Si ``True``, marca ``Milestone=True`` (y duración ``0d`` si no se indica);
+            si ``False``, la devuelve a tarea normal.
+        fecha_inicio: Nueva fecha de inicio ISO (``YYYY-MM-DD``).
+        fecha_fin: Nueva fecha de fin ISO (``YYYY-MM-DD``).
+        coste: Nuevo coste total en EUR (>= 0).
+        coste_fijo: Nuevo coste fijo en EUR (>= 0).
+        notas: Texto de notas a guardar en ``Task.Notes``.
+        modo_notas: ``'reemplazar'`` (defecto) o ``'anadir'`` tras salto de línea.
+        confirmado: Bandera HITL (``False`` por defecto no modifica MS Project).
+
+    Returns:
+        Diccionario JSON con ``status`` igual a ``'pending_confirmation'``,
+        ``'ok'`` o ``'error'``.
+    """
+    try:
+        validated = validate_update_task_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            nuevo_nombre=nuevo_nombre,
+            duracion_dias=duracion_dias,
+            convertir_en_hito=convertir_en_hito,
+            fecha_inicio=fecha_inicio,
+            fecha_fin=fecha_fin,
+            coste=coste,
+            coste_fijo=coste_fijo,
+            notas=notas,
+            modo_notas=modo_notas,
+        )
+    except MSProjectAdapterError as exc:
+        logger.warning("Validación rechazada en modificar_tarea_ms_project: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_task_update_parameters",
+            "message": str(exc),
+        }
+
+    if not confirmado:
+        target_desc = (
+            f"ID {validated.tarea_id}"
+            if validated.tarea_id is not None
+            else f"'{validated.nombre_tarea}'"
+        )
+        return {
+            "status": "pending_confirmation",
+            "requires_user_confirmation": True,
+            "proposed_action": {
+                "operation": "update_task",
+                "tool_name": "modificar_tarea_ms_project",
+                **validated.model_dump(mode="json"),
+            },
+            "message": (
+                f"Confirmación requerida antes de modificar Microsoft Project: "
+                f"se actualizarán atributos de la tarea {target_desc}."
+            ),
+            "next_step": (
+                "Solicita confirmación al usuario y vuelve a invocar "
+                "modificar_tarea_ms_project con confirmado=True."
+            ),
+        }
+
+    try:
+        adapter = get_project_adapter()
+        result = adapter.update_task(
+            tarea_id=validated.tarea_id,
+            nombre_tarea=validated.nombre_tarea,
+            nuevo_nombre=validated.nuevo_nombre,
+            duracion_dias=validated.duracion_dias,
+            convertir_en_hito=validated.convertir_en_hito,
+            fecha_inicio=validated.fecha_inicio,
+            fecha_fin=validated.fecha_fin,
+            coste=validated.coste,
+            coste_fijo=validated.coste_fijo,
+            notas=validated.notas,
+            modo_notas=validated.modo_notas,
+        )
+        return result.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning("Error controlado en modificar_tarea_ms_project: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en modificar_tarea_ms_project")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def vincular_tareas_ms_project(
+    predecesora_id: int | None = None,
+    sucesora_id: int | None = None,
+    tipo_vinculo: str = "FC",
+    retardo_dias: float = 0.0,
+    accion: Literal["vincular", "eliminar"] = "vincular",
+    vinculos: list[dict[str, Any]] | None = None,
+    reemplazar_predecesoras_existentes: bool = False,
+    confirmado: bool = False,
+) -> dict[str, Any]:
+    """Crea, actualiza o elimina dependencias avanzadas (``FC``, ``CC``, ``FF``, ``CF``) y lags.
+
+    Soporta tipos en español o inglés (``FC``/``FS``, ``CC``/``SS``, ``FF``,
+    ``CF``/``SF``) y retardos positivos (solapes de espera) o negativos (adelantos).
+    Si ya existe el vínculo entre el par ``(predecesora, sucesora)`` lo actualiza
+    sin duplicarlo. Protegida con Human-in-the-Loop (``confirmado=False``).
+
+    Args:
+        predecesora_id: ID numérico de la tarea predecesora.
+        sucesora_id: ID numérico de la tarea sucesora.
+        tipo_vinculo: Tipo de dependencia (``'FC'``/``'FS'``, ``'CC'``/``'SS'``,
+            ``'FF'``, ``'CF'``/``'SF'``).
+        retardo_dias: Retardo en días laborables (> 0) o adelanto (< 0).
+        accion: ``'vincular'`` (crea o actualiza) o ``'eliminar'``.
+        vinculos: Lista opcional por lote con diccionarios ``{predecesora_id,
+            sucesora_id, tipo_vinculo, retardo_dias, accion}``.
+        reemplazar_predecesoras_existentes: Si ``True``, elimina antes las
+            predecesoras actuales de las tareas sucesoras afectadas.
+        confirmado: Bandera HITL (``False`` por defecto no modifica MS Project).
+
+    Returns:
+        Diccionario JSON con ``status`` igual a ``'pending_confirmation'``,
+        ``'ok'`` o ``'error'``.
+    """
+    try:
+        links, replace_existing = validate_manage_task_links_request(
+            predecesora_id=predecesora_id,
+            sucesora_id=sucesora_id,
+            tipo_vinculo=tipo_vinculo,
+            retardo_dias=retardo_dias,
+            accion=accion,
+            vinculos=vinculos,
+            reemplazar_predecesoras_existentes=reemplazar_predecesoras_existentes,
+        )
+    except MSProjectAdapterError as exc:
+        logger.warning("Validación rechazada en vincular_tareas_ms_project: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_task_links_parameters",
+            "message": str(exc),
+        }
+
+    if not confirmado:
+        return {
+            "status": "pending_confirmation",
+            "requires_user_confirmation": True,
+            "proposed_action": {
+                "operation": "manage_task_links",
+                "tool_name": "vincular_tareas_ms_project",
+                "vinculos": [lk.model_dump(mode="json") for lk in links],
+                "reemplazar_predecesoras_existentes": replace_existing,
+            },
+            "message": (
+                f"Confirmación requerida antes de modificar Microsoft Project: "
+                f"se procesarán {len(links)} operación(es) de vínculo entre tareas."
+            ),
+            "next_step": (
+                "Solicita confirmación al usuario y vuelve a invocar "
+                "vincular_tareas_ms_project con confirmado=True."
+            ),
+        }
+
+    try:
+        adapter = get_project_adapter()
+        result = adapter.manage_task_links(
+            vinculos=links,
+            reemplazar_predecesoras_existentes=replace_existing,
+        )
+        return result.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning("Error controlado en vincular_tareas_ms_project: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en vincular_tareas_ms_project")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def asignar_equipos_ms_project(
+    tarea_id: int | None = None,
+    nombre_tarea: str | None = None,
+    tareas_ids: list[int] | None = None,
+    recurso_id: int | None = None,
+    nombre_recurso: str | None = None,
+    tipo_recurso: Literal["trabajo", "material", "coste"] = "trabajo",
+    unidades: float = 1.0,
+    grupo: str | None = None,
+    etiqueta_material: str | None = None,
+    tarifa_estandar: float | None = None,
+    tarifa_horas_extra: float | None = None,
+    coste_por_uso: float | None = None,
+    unidades_maximas: float | None = None,
+    coste_asignacion: float | None = None,
+    equipos: list[dict[str, Any]] | None = None,
+    crear_si_no_existe: bool = True,
+    actualizar_tarifa_si_existe: bool = False,
+    modo_si_ya_asignado: Literal["actualizar", "omitir", "error"] = "actualizar",
+    confirmado: bool = False,
+) -> dict[str, Any]:
+    """Da de alta equipos/recursos en catálogo (si faltan) y los asigna a tareas con HITL.
+
+    Soporta recursos de **Trabajo** (personal/maquinaria con ``unidades``,
+    ``tarifa_estandar``, ``unidades_maximas``), **Material** (consumibles con
+    ``etiqueta_material`` y tarifa) y **Coste** (partidas/subcontratas con
+    ``coste_asignacion``), evitando errores COM 1101 por propiedades incompatibles.
+
+    Args:
+        tarea_id: ID de la tarea operativa destino.
+        nombre_tarea: Nombre exacto o parcial de la tarea si no se pasa ``tarea_id``.
+        tareas_ids: Lista opcional de IDs de múltiples tareas destino. (Si no se indica
+            ninguna tarea, solo registra/actualiza el equipo en el catálogo de recursos).
+        recurso_id: ID de un recurso existente en ``ActiveProject.Resources``.
+        nombre_recurso: Nombre del equipo/recurso a buscar o crear.
+        tipo_recurso: ``'trabajo'``, ``'material'`` o ``'coste'``.
+        unidades: Unidades asignadas (p. ej. ``1.0`` = 100%, ``2.0`` = 2 equipos, o
+            cantidad en recursos Material).
+        grupo: Grupo o cuadrilla (p. ej. ``'Maquinaria'``, ``'Estructuras'``).
+        etiqueta_material: Unidad de medida para recursos Material (``'m³'``, ``'kg'``, etc.).
+        tarifa_estandar: Tarifa estándar (EUR/h o EUR/ud) para Trabajo/Material.
+        tarifa_horas_extra: Tarifa de horas extra (solo Trabajo).
+        coste_por_uso: Coste fijo por uso para Trabajo/Material.
+        unidades_maximas: Capacidad máxima disponible en proyecto (solo Trabajo).
+        coste_asignacion: Coste específico de la asignación (obligatorio/útil en Coste).
+        equipos: Lista opcional por lote con diccionarios de múltiples equipos a asignar.
+        crear_si_no_existe: Si ``True``, crea en ``Resources`` los recursos que no existan.
+        actualizar_tarifa_si_existe: Si ``True``, actualiza grupo/tarifas de recursos existentes.
+        modo_si_ya_asignado: Comportamiento si ya existe asignación en la tarea:
+            ``'actualizar'`` (defecto), ``'omitir'`` o ``'error'``.
+        confirmado: Bandera HITL (``False`` por defecto no modifica MS Project).
+
+    Returns:
+        Diccionario JSON con ``status`` igual a ``'pending_confirmation'``,
+        ``'ok'`` o ``'error'``.
+    """
+    try:
+        validated = validate_assign_equipment_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            tareas_ids=tareas_ids,
+            recurso_id=recurso_id,
+            nombre_recurso=nombre_recurso,
+            tipo_recurso=tipo_recurso,
+            unidades=unidades,
+            grupo=grupo,
+            etiqueta_material=etiqueta_material,
+            tarifa_estandar=tarifa_estandar,
+            tarifa_horas_extra=tarifa_horas_extra,
+            coste_por_uso=coste_por_uso,
+            unidades_maximas=unidades_maximas,
+            coste_asignacion=coste_asignacion,
+            equipos=equipos,
+            crear_si_no_existe=crear_si_no_existe,
+            actualizar_tarifa_si_existe=actualizar_tarifa_si_existe,
+            modo_si_ya_asignado=modo_si_ya_asignado,
+        )
+    except MSProjectAdapterError as exc:
+        logger.warning("Validación rechazada en asignar_equipos_ms_project: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_equipment_parameters",
+            "message": str(exc),
+        }
+
+    if not confirmado:
+        eq_names = [
+            e.nombre_recurso or f"ID {e.recurso_id}" for e in validated.equipos
+        ]
+        target_count = len(validated.tareas_ids) or (1 if validated.nombre_tarea else 0)
+        scope_msg = (
+            f"en {target_count} tarea(s)"
+            if target_count > 0
+            else "en el catálogo de recursos"
+        )
+        return {
+            "status": "pending_confirmation",
+            "requires_user_confirmation": True,
+            "proposed_action": {
+                "operation": "assign_equipment",
+                "tool_name": "asignar_equipos_ms_project",
+                **validated.model_dump(mode="json"),
+            },
+            "message": (
+                f"Confirmación requerida antes de modificar Microsoft Project: "
+                f"se gestionarán {len(validated.equipos)} equipo(s)/recurso(s) "
+                f"({', '.join(eq_names)}) {scope_msg}."
+            ),
+            "next_step": (
+                "Solicita confirmación al usuario y vuelve a invocar "
+                "asignar_equipos_ms_project con confirmado=True."
+            ),
+        }
+
+    try:
+        adapter = get_project_adapter()
+        result = adapter.assign_equipment_to_tasks(
+            nombre_tarea=validated.nombre_tarea if not validated.tareas_ids else None,
+            tareas_ids=validated.tareas_ids or None,
+            equipos=validated.equipos,
+            crear_si_no_existe=validated.crear_si_no_existe,
+            actualizar_tarifa_si_existe=validated.actualizar_tarifa_si_existe,
+            modo_si_ya_asignado=validated.modo_si_ya_asignado,
+        )
+        return result.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning("Error controlado en asignar_equipos_ms_project: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en asignar_equipos_ms_project")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
 
 
 def _build_project_status_json() -> str:

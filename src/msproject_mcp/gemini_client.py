@@ -76,9 +76,14 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "cada tarea o ruta crítica y su desglose de costes.\n"
     "5. Para crear tareas normales, tareas resumen con subtareas o hitos usa "
     "`crear_tarea_ms_project`, `crear_tarea_resumen_ms_project` o "
-    "`crear_hito_ms_project`. Nunca ejecutes ninguna de esas herramientas con "
-    "`confirmado=True` sin antes haber mostrado el resumen de `confirmado=False` "
-    "y obtenido confirmación explícita del usuario."
+    "`crear_hito_ms_project`.\n"
+    "6. Para registrar avance real de obra, modificar tareas existentes, gestionar "
+    "vínculos FC/CC/FF/CF con retardos/adelantos y dar de alta o asignar equipos a "
+    "tareas usa `actualizar_avance_tareas_ms_project`, `modificar_tarea_ms_project`, "
+    "`vincular_tareas_ms_project` y `asignar_equipos_ms_project`. Nunca ejecutes "
+    "ninguna herramienta de creación o modificación con `confirmado=True` sin antes "
+    "haber mostrado el resumen de `confirmado=False` y obtenido confirmación "
+    "explícita del usuario."
 )
 
 _COLLATERAL_EXCEPTION_NAMES = frozenset(

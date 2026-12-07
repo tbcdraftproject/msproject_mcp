@@ -86,6 +86,12 @@ PJ_RESOURCE_TS_WORK = 13
 PJ_RESOURCE_TS_ACTUAL_WORK = 14
 PJ_RESOURCE_TS_WORK_AVAILABILITY = 45
 
+# PjTaskLinkType (coincide con DependencyType en Project Online CSOM)
+PJ_LINK_FINISH_TO_FINISH = 0
+PJ_LINK_FINISH_TO_START = 1
+PJ_LINK_START_TO_FINISH = 2
+PJ_LINK_START_TO_START = 3
+
 
 class TaskSummary(BaseModel):
     """Representación compacta de una tarea de Microsoft Project."""
@@ -169,6 +175,186 @@ class ValidatedCreateTaskRequest(BaseModel):
     existing_ids: list[int] = Field(default_factory=list)
     fecha_inicio: str | None = None
     notas: str | None = None
+
+
+class TaskProgressUpdateInput(BaseModel):
+    """Definición de actualización de avance real para una tarea o capítulo."""
+
+    tarea_id: int | None = None
+    nombre_tarea: str | None = None
+    porcentaje_completado: float | None = None
+    inicio_real: str | None = None
+    fin_real: str | None = None
+    duracion_restante_dias: float | None = None
+    coste_real: float | None = None
+
+
+class UpdatedTaskProgressItem(BaseModel):
+    """Resultado individual de avance aplicado a una tarea operativa."""
+
+    task_id: int | str
+    unique_id: int | str | None = None
+    name: str
+    expanded_from_summary_id: int | None = None
+    previous_percent_complete: float
+    percent_complete: float
+    actual_start: str | None = None
+    actual_finish: str | None = None
+    remaining_duration_days: float | None = None
+    actual_cost: float | None = None
+    total_cost: float | None = None
+
+
+class UpdatedTaskProgressResult(BaseModel):
+    """Resultado estructurado de ``update_task_progress``."""
+
+    status: Literal["ok"] = "ok"
+    project_name: str
+    updated_count: int
+    updated_tasks: list[UpdatedTaskProgressItem] = Field(default_factory=list)
+
+
+class ValidatedUpdateTaskRequest(BaseModel):
+    """Solicitud validada en Python puro para modificar una tarea existente."""
+
+    tarea_id: int | None = None
+    nombre_tarea: str | None = None
+    nuevo_nombre: str | None = None
+    duracion_dias: float | None = None
+    convertir_en_hito: bool | None = None
+    fecha_inicio: str | None = None
+    fecha_fin: str | None = None
+    coste: float | None = None
+    coste_fijo: float | None = None
+    notas: str | None = None
+    modo_notas: Literal["reemplazar", "anadir"] = "reemplazar"
+
+
+class UpdatedTaskResult(BaseModel):
+    """Resultado estructurado tras modificar atributos de una tarea existente."""
+
+    status: Literal["ok"] = "ok"
+    project_name: str
+    task_id: int | str
+    unique_id: int | str | None = None
+    previous_name: str
+    name: str
+    is_summary: bool = False
+    is_milestone: bool = False
+    duration_days: float
+    start: str | None = None
+    finish: str | None = None
+    cost: float = 0.0
+    fixed_cost: float | None = None
+    notes: str = ""
+    changes_applied: list[str] = Field(default_factory=list)
+
+
+class TaskLinkOperationInput(BaseModel):
+    """Operación individual de creación/actualización o eliminación de vínculo."""
+
+    predecesora_id: int
+    sucesora_id: int
+    tipo_vinculo: Literal["FS", "SS", "FF", "SF"] = "FS"
+    tipo_vinculo_es: Literal["FC", "CC", "FF", "CF"] = "FC"
+    retardo_dias: float = 0.0
+    accion: Literal["vincular", "eliminar"] = "vincular"
+
+
+class AppliedTaskLinkItem(BaseModel):
+    """Resultado de un vínculo avanzado procesado en MS Project."""
+
+    predecesora_id: int
+    predecesora_name: str
+    sucesora_id: int
+    sucesora_name: str
+    link_type: Literal["FS", "SS", "FF", "SF"]
+    link_type_es: Literal["FC", "CC", "FF", "CF"]
+    lag_days: float = 0.0
+    lag_minutes: float = 0.0
+    action_performed: Literal["created", "updated", "removed", "not_found_noop"]
+    successor_predecessors: str = ""
+
+
+class ManageTaskLinksResult(BaseModel):
+    """Resultado estructurado de gestión de vínculos ``FC/CC/FF/CF`` y retardos."""
+
+    status: Literal["ok"] = "ok"
+    project_name: str
+    links_processed: int
+    replaced_existing_on_successors: list[int] = Field(default_factory=list)
+    items: list[AppliedTaskLinkItem] = Field(default_factory=list)
+
+
+class EquipmentSpecInput(BaseModel):
+    """Especificación normalizada de un equipo/recurso a crear, actualizar o asignar."""
+
+    recurso_id: int | None = None
+    nombre_recurso: str | None = None
+    tipo_recurso: Literal["trabajo", "material", "coste"] = "trabajo"
+    unidades: float = 1.0
+    grupo: str | None = None
+    etiqueta_material: str | None = None
+    tarifa_estandar: float | None = None
+    tarifa_horas_extra: float | None = None
+    coste_por_uso: float | None = None
+    unidades_maximas: float | None = None
+    coste_asignacion: float | None = None
+
+
+class ValidatedAssignEquipmentRequest(BaseModel):
+    """Solicitud validada en Python puro para crear/asignar equipos a tareas."""
+
+    tarea_id: int | None = None
+    nombre_tarea: str | None = None
+    tareas_ids: list[int] = Field(default_factory=list)
+    equipos: list[EquipmentSpecInput] = Field(default_factory=list)
+    crear_si_no_existe: bool = True
+    actualizar_tarifa_si_existe: bool = False
+    modo_si_ya_asignado: Literal["actualizar", "omitir", "error"] = "actualizar"
+
+
+class EnsureResourceInfo(BaseModel):
+    """Estado de un recurso en catálogo tras asegurarlo/crearlo en MS Project."""
+
+    resource_id: int | str
+    unique_id: int | str | None = None
+    name: str
+    resource_type: Literal["trabajo", "material", "coste"]
+    created: bool
+    catalog_updated: bool = False
+    group: str = ""
+    material_label: str = ""
+    max_units: float | None = None
+    standard_rate: float | None = None
+    cost_per_use: float | None = None
+
+
+class AppliedEquipmentAssignmentItem(BaseModel):
+    """Resultado de una asignación de equipo/recurso sobre una tarea concreta."""
+
+    task_id: int | str
+    task_name: str
+    resource_id: int | str
+    resource_name: str
+    resource_type: Literal["trabajo", "material", "coste"]
+    units: float
+    units_pct: float
+    work_hours: float = 0.0
+    assignment_cost: float = 0.0
+    action_performed: Literal["assigned", "updated", "skipped"]
+
+
+class AssignEquipmentResult(BaseModel):
+    """Resultado estructurado de creación/asignación de equipos en MS Project."""
+
+    status: Literal["ok"] = "ok"
+    project_name: str
+    resources_created_count: int = 0
+    assignments_created_count: int = 0
+    assignments_updated_count: int = 0
+    resources: list[EnsureResourceInfo] = Field(default_factory=list)
+    assignments: list[AppliedEquipmentAssignmentItem] = Field(default_factory=list)
 
 
 
@@ -392,6 +578,75 @@ class ProjectAdapterProtocol(Protocol):
         incluir_detalle_por_tarea: bool = True,
     ) -> EquipmentCostsReport:
         """Obtiene los equipos/recursos asociados a tareas y el desglose de sus costes."""
+
+    def update_task_progress(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        porcentaje_completado: float | None = None,
+        inicio_real: str | None = None,
+        fin_real: str | None = None,
+        duracion_restante_dias: float | None = None,
+        coste_real: float | None = None,
+        actualizaciones: list[dict[str, Any] | TaskProgressUpdateInput] | None = None,
+        aplicar_a_subtareas_si_resumen: bool = True,
+    ) -> UpdatedTaskProgressResult:
+        """Actualiza el porcentaje completado, fechas/costes reales y duración restante."""
+
+    def update_task(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        nuevo_nombre: str | None = None,
+        duracion_dias: float | None = None,
+        convertir_en_hito: bool | None = None,
+        fecha_inicio: str | None = None,
+        fecha_fin: str | None = None,
+        coste: float | None = None,
+        coste_fijo: float | None = None,
+        notas: str | None = None,
+        modo_notas: Literal["reemplazar", "anadir"] = "reemplazar",
+    ) -> UpdatedTaskResult:
+        """Modifica atributos de una tarea existente (nombre, duración, fechas, coste, hito, notas)."""
+
+    def manage_task_links(
+        self,
+        *,
+        predecesora_id: int | None = None,
+        sucesora_id: int | None = None,
+        tipo_vinculo: str = "FC",
+        retardo_dias: float = 0.0,
+        accion: Literal["vincular", "eliminar"] = "vincular",
+        vinculos: list[dict[str, Any] | TaskLinkOperationInput] | None = None,
+        reemplazar_predecesoras_existentes: bool = False,
+    ) -> ManageTaskLinksResult:
+        """Crea, actualiza o elimina dependencias ``FC/CC/FF/CF`` con retardos o adelantos."""
+
+    def assign_equipment_to_tasks(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        tareas_ids: list[int] | None = None,
+        recurso_id: int | None = None,
+        nombre_recurso: str | None = None,
+        tipo_recurso: Literal["trabajo", "material", "coste"] = "trabajo",
+        unidades: float = 1.0,
+        grupo: str | None = None,
+        etiqueta_material: str | None = None,
+        tarifa_estandar: float | None = None,
+        tarifa_horas_extra: float | None = None,
+        coste_por_uso: float | None = None,
+        unidades_maximas: float | None = None,
+        coste_asignacion: float | None = None,
+        equipos: list[dict[str, Any] | EquipmentSpecInput] | None = None,
+        crear_si_no_existe: bool = True,
+        actualizar_tarifa_si_existe: bool = False,
+        modo_si_ya_asignado: Literal["actualizar", "omitir", "error"] = "actualizar",
+    ) -> AssignEquipmentResult:
+        """Crea recursos si faltan (Trabajo/Material/Coste) y los asigna a tareas."""
 
 
 def _format_project_date(value: Any) -> str | None:
@@ -743,6 +998,643 @@ def validate_create_task_request(
         existing_ids=existing_ids,
         fecha_inicio=start_iso,
         notas=clean_notes,
+    )
+
+
+def normalize_link_type(
+    raw_type: str | None,
+) -> tuple[Literal["FS", "SS", "FF", "SF"], Literal["FC", "CC", "FF", "CF"]]:
+    """Normaliza tipos de vínculo ``ES/EN`` (``FC/CC/FF/CF`` o ``FS/SS/FF/SF``)."""
+    if raw_type is None:
+        return ("FS", "FC")
+    norm = (
+        str(raw_type)
+        .strip()
+        .upper()
+        .replace("-", "")
+        .replace("_", "")
+        .replace(" ", "")
+    )
+    mapping: dict[
+        str, tuple[Literal["FS", "SS", "FF", "SF"], Literal["FC", "CC", "FF", "CF"]]
+    ] = {
+        "FC": ("FS", "FC"),
+        "FS": ("FS", "FC"),
+        "FINCOMIENZO": ("FS", "FC"),
+        "FINACOMIENZO": ("FS", "FC"),
+        "FINISHTOSTART": ("FS", "FC"),
+        "CC": ("SS", "CC"),
+        "SS": ("SS", "CC"),
+        "COMIENZOCOMIENZO": ("SS", "CC"),
+        "STARTTOSTART": ("SS", "CC"),
+        "FF": ("FF", "FF"),
+        "FINFIN": ("FF", "FF"),
+        "FINAFIN": ("FF", "FF"),
+        "FINISHTOFINISH": ("FF", "FF"),
+        "CF": ("SF", "CF"),
+        "SF": ("SF", "CF"),
+        "COMIENZOFIN": ("SF", "CF"),
+        "STARTTOFINISH": ("SF", "CF"),
+    }
+    matched = mapping.get(norm)
+    if matched is None:
+        raise MSProjectAdapterError(
+            f"Tipo de vínculo inválido: {raw_type!r}. Valores permitidos: FC/FS, CC/SS, FF, CF/SF.",
+            error_code="invalid_link_type",
+        )
+    return matched
+
+
+def _validate_iso_date_field(raw: str | None, field_name: str) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    parsed = parse_project_datetime(text)
+    if parsed is None:
+        raise MSProjectAdapterError(
+            f"Fecha inválida en '{field_name}': {raw!r}. Usa formato ISO YYYY-MM-DD.",
+            error_code="invalid_date",
+        )
+    return parsed.isoformat()
+
+
+def validate_update_task_progress_request(
+    *,
+    tarea_id: int | None = None,
+    nombre_tarea: str | None = None,
+    porcentaje_completado: float | None = None,
+    inicio_real: str | None = None,
+    fin_real: str | None = None,
+    duracion_restante_dias: float | None = None,
+    coste_real: float | None = None,
+    actualizaciones: list[dict[str, Any] | TaskProgressUpdateInput] | None = None,
+) -> list[TaskProgressUpdateInput]:
+    """Valida actualizaciones individuales o por lote de avance real en tareas."""
+    raw_items: list[dict[str, Any] | TaskProgressUpdateInput] = []
+    if any(
+        val is not None
+        for val in (
+            tarea_id,
+            nombre_tarea,
+            porcentaje_completado,
+            inicio_real,
+            fin_real,
+            duracion_restante_dias,
+            coste_real,
+        )
+    ):
+        raw_items.append(
+            {
+                "tarea_id": tarea_id,
+                "nombre_tarea": nombre_tarea,
+                "porcentaje_completado": porcentaje_completado,
+                "inicio_real": inicio_real,
+                "fin_real": fin_real,
+                "duracion_restante_dias": duracion_restante_dias,
+                "coste_real": coste_real,
+            }
+        )
+    if actualizaciones:
+        raw_items.extend(actualizaciones)
+
+    if not raw_items:
+        raise MSProjectAdapterError(
+            "Debes indicar al menos una actualización de avance para una tarea.",
+            error_code="missing_progress_updates",
+        )
+
+    validated: list[TaskProgressUpdateInput] = []
+    for idx, raw_item in enumerate(raw_items):
+        if isinstance(raw_item, TaskProgressUpdateInput):
+            data = raw_item.model_dump()
+        elif isinstance(raw_item, dict):
+            data = dict(raw_item)
+        else:
+            raise MSProjectAdapterError(
+                f"Elemento #{idx + 1} inválido en actualizaciones de avance.",
+                error_code="invalid_progress_item",
+            )
+
+        t_id = data.get("tarea_id")
+        clean_name = (
+            str(data["nombre_tarea"]).strip()
+            if isinstance(data.get("nombre_tarea"), str) and str(data["nombre_tarea"]).strip()
+            else None
+        )
+        if t_id is None and clean_name is None:
+            raise MSProjectAdapterError(
+                f"Actualización #{idx + 1}: debes indicar 'tarea_id' o 'nombre_tarea'.",
+                error_code="invalid_task_selector",
+            )
+        if t_id is not None and int(t_id) < 1:
+            raise MSProjectAdapterError(
+                f"El ID de tarea debe ser >= 1 (recibido: {t_id}).",
+                error_code="invalid_task_id",
+            )
+
+        pct = data.get("porcentaje_completado")
+        if pct is not None:
+            pct_val = round(float(pct), 2)
+            if pct_val < 0.0 or pct_val > 100.0:
+                raise MSProjectAdapterError(
+                    f"El porcentaje completado debe estar entre 0 y 100 (recibido: {pct}).",
+                    error_code="invalid_percent_complete",
+                )
+        else:
+            pct_val = None
+
+        rem_dur = data.get("duracion_restante_dias")
+        if rem_dur is not None:
+            rem_dur_val = round(float(rem_dur), 2)
+            if rem_dur_val < 0.0:
+                raise MSProjectAdapterError(
+                    f"La duración restante debe ser >= 0 (recibido: {rem_dur}).",
+                    error_code="invalid_duration",
+                )
+        else:
+            rem_dur_val = None
+
+        act_cost = data.get("coste_real")
+        if act_cost is not None:
+            act_cost_val = round(float(act_cost), 2)
+            if act_cost_val < 0.0:
+                raise MSProjectAdapterError(
+                    f"El coste real debe ser >= 0 (recibido: {act_cost}).",
+                    error_code="invalid_cost",
+                )
+        else:
+            act_cost_val = None
+
+        act_start_iso = _validate_iso_date_field(data.get("inicio_real"), "inicio_real")
+        act_finish_iso = _validate_iso_date_field(data.get("fin_real"), "fin_real")
+
+        if (
+            pct_val is None
+            and act_start_iso is None
+            and act_finish_iso is None
+            and rem_dur_val is None
+            and act_cost_val is None
+        ):
+            raise MSProjectAdapterError(
+                f"Actualización #{idx + 1}: indica al menos un campo de avance "
+                "(porcentaje_completado, inicio_real, fin_real, duracion_restante_dias o coste_real).",
+                error_code="no_progress_fields",
+            )
+
+        if act_finish_iso is not None and pct_val is not None and pct_val < 100.0:
+            raise MSProjectAdapterError(
+                "No se puede fijar 'fin_real' si 'porcentaje_completado' es menor de 100%.",
+                error_code="inconsistent_actual_finish",
+            )
+
+        if act_start_iso is not None and act_finish_iso is not None:
+            start_dt = parse_project_datetime(act_start_iso)
+            finish_dt = parse_project_datetime(act_finish_iso)
+            if start_dt is not None and finish_dt is not None and finish_dt.date() < start_dt.date():
+                raise MSProjectAdapterError(
+                    "La fecha 'fin_real' no puede ser anterior a 'inicio_real'.",
+                    error_code="invalid_date_range",
+                )
+
+        validated.append(
+            TaskProgressUpdateInput(
+                tarea_id=int(t_id) if t_id is not None else None,
+                nombre_tarea=clean_name,
+                porcentaje_completado=pct_val,
+                inicio_real=act_start_iso,
+                fin_real=act_finish_iso,
+                duracion_restante_dias=rem_dur_val,
+                coste_real=act_cost_val,
+            )
+        )
+
+    return validated
+
+
+def validate_update_task_request(
+    *,
+    tarea_id: int | None = None,
+    nombre_tarea: str | None = None,
+    nuevo_nombre: str | None = None,
+    duracion_dias: float | None = None,
+    convertir_en_hito: bool | None = None,
+    fecha_inicio: str | None = None,
+    fecha_fin: str | None = None,
+    coste: float | None = None,
+    coste_fijo: float | None = None,
+    notas: str | None = None,
+    modo_notas: Literal["reemplazar", "anadir"] = "reemplazar",
+) -> ValidatedUpdateTaskRequest:
+    """Valida en Python puro los cambios solicitados sobre una tarea existente."""
+    clean_selector_name = (
+        nombre_tarea.strip() if isinstance(nombre_tarea, str) and nombre_tarea.strip() else None
+    )
+    if tarea_id is None and clean_selector_name is None:
+        raise MSProjectAdapterError(
+            "Debes indicar 'tarea_id' o 'nombre_tarea' para identificar la tarea a modificar.",
+            error_code="invalid_task_selector",
+        )
+    if tarea_id is not None and int(tarea_id) < 1:
+        raise MSProjectAdapterError(
+            f"El ID de tarea debe ser >= 1 (recibido: {tarea_id}).",
+            error_code="invalid_task_id",
+        )
+
+    clean_notes_mode = str(modo_notas or "reemplazar").strip().lower()
+    if clean_notes_mode not in ("reemplazar", "anadir"):
+        raise MSProjectAdapterError(
+            f"modo_notas inválido: {modo_notas!r}. Usa 'reemplazar' o 'anadir'.",
+            error_code="invalid_notes_mode",
+        )
+
+    clean_new_name: str | None = None
+    if nuevo_nombre is not None:
+        clean_new_name = nuevo_nombre.strip() if isinstance(nuevo_nombre, str) else ""
+        if not clean_new_name:
+            raise MSProjectAdapterError(
+                "El nuevo nombre de la tarea no puede estar vacío.",
+                error_code="invalid_task_name",
+            )
+
+    dur_val: float | None = None
+    if duracion_dias is not None:
+        dur_val = round(float(duracion_dias), 2)
+        if dur_val < 0.0:
+            raise MSProjectAdapterError(
+                f"La duración en días debe ser >= 0 (recibido: {duracion_dias}).",
+                error_code="invalid_duration",
+            )
+
+    if convertir_en_hito is True and dur_val is not None and dur_val > 0.0:
+        raise MSProjectAdapterError(
+            f"Un hito debe tener duración 0 días (recibido: {dur_val}).",
+            error_code="invalid_milestone_duration",
+        )
+
+    cost_val: float | None = None
+    if coste is not None:
+        cost_val = round(float(coste), 2)
+        if cost_val < 0.0:
+            raise MSProjectAdapterError(
+                f"El coste debe ser >= 0 (recibido: {coste}).",
+                error_code="invalid_cost",
+            )
+
+    fixed_cost_val: float | None = None
+    if coste_fijo is not None:
+        fixed_cost_val = round(float(coste_fijo), 2)
+        if fixed_cost_val < 0.0:
+            raise MSProjectAdapterError(
+                f"El coste fijo debe ser >= 0 (recibido: {coste_fijo}).",
+                error_code="invalid_cost",
+            )
+
+    start_iso = _validate_iso_date_field(fecha_inicio, "fecha_inicio")
+    finish_iso = _validate_iso_date_field(fecha_fin, "fecha_fin")
+    if start_iso is not None and finish_iso is not None:
+        start_dt = parse_project_datetime(start_iso)
+        finish_dt = parse_project_datetime(finish_iso)
+        if start_dt is not None and finish_dt is not None and finish_dt.date() < start_dt.date():
+            raise MSProjectAdapterError(
+                "La fecha 'fecha_fin' no puede ser anterior a 'fecha_inicio'.",
+                error_code="invalid_date_range",
+            )
+
+    clean_notes = notas if notas is not None else None
+    if not any(
+        val is not None
+        for val in (
+            clean_new_name,
+            dur_val,
+            convertir_en_hito,
+            start_iso,
+            finish_iso,
+            cost_val,
+            fixed_cost_val,
+            clean_notes,
+        )
+    ):
+        raise MSProjectAdapterError(
+            "Debes indicar al menos un atributo a modificar (nuevo_nombre, duracion_dias, "
+            "convertir_en_hito, fecha_inicio, fecha_fin, coste, coste_fijo o notas).",
+            error_code="no_changes_requested",
+        )
+
+    return ValidatedUpdateTaskRequest(
+        tarea_id=int(tarea_id) if tarea_id is not None else None,
+        nombre_tarea=clean_selector_name,
+        nuevo_nombre=clean_new_name,
+        duracion_dias=dur_val,
+        convertir_en_hito=convertir_en_hito,
+        fecha_inicio=start_iso,
+        fecha_fin=finish_iso,
+        coste=cost_val,
+        coste_fijo=fixed_cost_val,
+        notas=clean_notes,
+        modo_notas=clean_notes_mode,  # type: ignore[arg-type]
+    )
+
+
+def validate_manage_task_links_request(
+    *,
+    predecesora_id: int | None = None,
+    sucesora_id: int | None = None,
+    tipo_vinculo: str = "FC",
+    retardo_dias: float = 0.0,
+    accion: Literal["vincular", "eliminar"] = "vincular",
+    vinculos: list[dict[str, Any] | TaskLinkOperationInput] | None = None,
+    reemplazar_predecesoras_existentes: bool = False,
+) -> tuple[list[TaskLinkOperationInput], bool]:
+    """Valida operaciones individuales o por lote de dependencias ``FC/CC/FF/CF`` y lags."""
+    raw_items: list[dict[str, Any] | TaskLinkOperationInput] = []
+    if predecesora_id is not None or sucesora_id is not None:
+        raw_items.append(
+            {
+                "predecesora_id": predecesora_id,
+                "sucesora_id": sucesora_id,
+                "tipo_vinculo": tipo_vinculo,
+                "retardo_dias": retardo_dias,
+                "accion": accion,
+            }
+        )
+    if vinculos:
+        raw_items.extend(vinculos)
+
+    if not raw_items:
+        raise MSProjectAdapterError(
+            "Debes indicar al menos un vínculo entre 'predecesora_id' y 'sucesora_id'.",
+            error_code="missing_task_links",
+        )
+
+    validated: list[TaskLinkOperationInput] = []
+    for idx, raw_item in enumerate(raw_items):
+        if isinstance(raw_item, TaskLinkOperationInput):
+            pred_raw = raw_item.predecesora_id
+            succ_raw = raw_item.sucesora_id
+            type_raw: str | None = raw_item.tipo_vinculo
+            lag_raw = raw_item.retardo_dias
+            act_raw: str | None = raw_item.accion
+        elif isinstance(raw_item, dict):
+            pred_raw = raw_item.get("predecesora_id")
+            succ_raw = raw_item.get("sucesora_id")
+            type_raw = raw_item.get("tipo_vinculo", "FC")
+            lag_raw = raw_item.get("retardo_dias", 0.0)
+            act_raw = raw_item.get("accion", "vincular")
+        else:
+            raise MSProjectAdapterError(
+                f"Elemento #{idx + 1} inválido en 'vinculos'.",
+                error_code="invalid_link_item",
+            )
+
+        if pred_raw is None or succ_raw is None:
+            raise MSProjectAdapterError(
+                f"Vínculo #{idx + 1}: 'predecesora_id' y 'sucesora_id' son obligatorios.",
+                error_code="invalid_task_id",
+            )
+        pred_id = int(pred_raw)
+        succ_id = int(succ_raw)
+        if pred_id < 1 or succ_id < 1:
+            raise MSProjectAdapterError(
+                f"Los IDs de tarea deben ser >= 1 (recibido: {pred_id} -> {succ_id}).",
+                error_code="invalid_task_id",
+            )
+        if pred_id == succ_id:
+            raise MSProjectAdapterError(
+                f"Una tarea no puede depender de sí misma (ID {pred_id}).",
+                error_code="self_dependency_not_allowed",
+            )
+
+        norm_en, norm_es = normalize_link_type(type_raw)
+        clean_action = str(act_raw or "vincular").strip().lower()
+        if clean_action not in ("vincular", "eliminar"):
+            raise MSProjectAdapterError(
+                f"Acción inválida en vínculo #{idx + 1}: {act_raw!r}. Usa 'vincular' o 'eliminar'.",
+                error_code="invalid_link_action",
+            )
+
+        validated.append(
+            TaskLinkOperationInput(
+                predecesora_id=pred_id,
+                sucesora_id=succ_id,
+                tipo_vinculo=norm_en,
+                tipo_vinculo_es=norm_es,
+                retardo_dias=round(float(lag_raw if lag_raw is not None else 0.0), 2),
+                accion=clean_action,  # type: ignore[arg-type]
+            )
+        )
+
+    return validated, bool(reemplazar_predecesoras_existentes)
+
+
+def validate_assign_equipment_request(
+    *,
+    tarea_id: int | None = None,
+    nombre_tarea: str | None = None,
+    tareas_ids: list[int] | None = None,
+    recurso_id: int | None = None,
+    nombre_recurso: str | None = None,
+    tipo_recurso: Literal["trabajo", "material", "coste"] = "trabajo",
+    unidades: float = 1.0,
+    grupo: str | None = None,
+    etiqueta_material: str | None = None,
+    tarifa_estandar: float | None = None,
+    tarifa_horas_extra: float | None = None,
+    coste_por_uso: float | None = None,
+    unidades_maximas: float | None = None,
+    coste_asignacion: float | None = None,
+    equipos: list[dict[str, Any] | EquipmentSpecInput] | None = None,
+    crear_si_no_existe: bool = True,
+    actualizar_tarifa_si_existe: bool = False,
+    modo_si_ya_asignado: Literal["actualizar", "omitir", "error"] = "actualizar",
+) -> ValidatedAssignEquipmentRequest:
+    """Valida alta/actualización de equipos/recursos y su asignación a tareas."""
+    clean_task_name = (
+        nombre_tarea.strip() if isinstance(nombre_tarea, str) and nombre_tarea.strip() else None
+    )
+    if tarea_id is not None and int(tarea_id) < 1:
+        raise MSProjectAdapterError(
+            f"El ID de tarea debe ser >= 1 (recibido: {tarea_id}).",
+            error_code="invalid_task_id",
+        )
+
+    dedup_task_ids: list[int] = []
+    if tarea_id is not None:
+        dedup_task_ids.append(int(tarea_id))
+    for raw_tid in tareas_ids or []:
+        tid_val = int(raw_tid)
+        if tid_val < 1:
+            raise MSProjectAdapterError(
+                f"Todos los IDs en 'tareas_ids' deben ser >= 1 (recibido: {tid_val}).",
+                error_code="invalid_task_id",
+            )
+        if tid_val not in dedup_task_ids:
+            dedup_task_ids.append(tid_val)
+
+    clean_dup_mode = str(modo_si_ya_asignado or "actualizar").strip().lower()
+    if clean_dup_mode not in ("actualizar", "omitir", "error"):
+        raise MSProjectAdapterError(
+            f"modo_si_ya_asignado inválido: {modo_si_ya_asignado!r}. "
+            "Usa 'actualizar', 'omitir' o 'error'.",
+            error_code="invalid_duplicate_mode",
+        )
+
+    raw_equipos: list[dict[str, Any] | EquipmentSpecInput] = []
+    has_single_res = recurso_id is not None or (
+        isinstance(nombre_recurso, str) and bool(nombre_recurso.strip())
+    )
+    if has_single_res:
+        raw_equipos.append(
+            {
+                "recurso_id": recurso_id,
+                "nombre_recurso": nombre_recurso,
+                "tipo_recurso": tipo_recurso,
+                "unidades": unidades,
+                "grupo": grupo,
+                "etiqueta_material": etiqueta_material,
+                "tarifa_estandar": tarifa_estandar,
+                "tarifa_horas_extra": tarifa_horas_extra,
+                "coste_por_uso": coste_por_uso,
+                "unidades_maximas": unidades_maximas,
+                "coste_asignacion": coste_asignacion,
+            }
+        )
+    if equipos:
+        raw_equipos.extend(equipos)
+
+    if not raw_equipos:
+        raise MSProjectAdapterError(
+            "Debes especificar al menos un recurso/equipo en 'nombre_recurso', 'recurso_id' o 'equipos'.",
+            error_code="missing_equipment_items",
+        )
+
+    type_map: dict[str, Literal["trabajo", "material", "coste"]] = {
+        "trabajo": "trabajo",
+        "work": "trabajo",
+        "equipo": "trabajo",
+        "maquinaria": "trabajo",
+        "material": "material",
+        "coste": "coste",
+        "costo": "coste",
+        "cost": "coste",
+    }
+
+    validated_equipos: list[EquipmentSpecInput] = []
+    for idx, raw_eq in enumerate(raw_equipos):
+        if isinstance(raw_eq, EquipmentSpecInput):
+            data = raw_eq.model_dump()
+        elif isinstance(raw_eq, dict):
+            data = dict(raw_eq)
+        else:
+            raise MSProjectAdapterError(
+                f"Elemento #{idx + 1} inválido en 'equipos'.",
+                error_code="invalid_equipment_item",
+            )
+
+        rid = data.get("recurso_id")
+        rname = (
+            str(data["nombre_recurso"]).strip()
+            if isinstance(data.get("nombre_recurso"), str) and str(data["nombre_recurso"]).strip()
+            else None
+        )
+        if rid is None and rname is None:
+            raise MSProjectAdapterError(
+                f"Equipo #{idx + 1}: debes indicar 'recurso_id' o 'nombre_recurso'.",
+                error_code="invalid_resource_selector",
+            )
+        if rid is not None and int(rid) < 1:
+            raise MSProjectAdapterError(
+                f"El ID de recurso debe ser >= 1 (recibido: {rid}).",
+                error_code="invalid_resource_id",
+            )
+
+        raw_rtype = str(data.get("tipo_recurso") or "trabajo").strip().lower()
+        norm_rtype = type_map.get(raw_rtype)
+        if norm_rtype is None:
+            raise MSProjectAdapterError(
+                f"tipo_recurso inválido: {data.get('tipo_recurso')!r}. "
+                "Usa 'trabajo', 'material' o 'coste'.",
+                error_code="invalid_resource_type",
+            )
+
+        raw_units = data.get("unidades", 1.0)
+        units_val = round(float(1.0 if raw_units is None else raw_units), 4)
+        if norm_rtype in ("trabajo", "material"):
+            if units_val <= 0.0:
+                raise MSProjectAdapterError(
+                    f"Las unidades asignadas deben ser > 0 (recibido: {raw_units}).",
+                    error_code="invalid_units",
+                )
+        elif units_val < 0.0:
+            raise MSProjectAdapterError(
+                f"Las unidades no pueden ser negativas (recibido: {raw_units}).",
+                error_code="invalid_units",
+            )
+
+        max_u = data.get("unidades_maximas")
+        max_u_val: float | None = None
+        if max_u is not None:
+            max_u_val = round(float(max_u), 4)
+            if max_u_val <= 0.0:
+                raise MSProjectAdapterError(
+                    f"unidades_maximas debe ser > 0 (recibido: {max_u}).",
+                    error_code="invalid_max_units",
+                )
+
+        def _check_non_negative_rate(key: str) -> float | None:
+            val = data.get(key)
+            if val is None:
+                return None
+            num = round(float(val), 4)
+            if num < 0.0:
+                raise MSProjectAdapterError(
+                    f"El valor de '{key}' debe ser >= 0 (recibido: {val}).",
+                    error_code="invalid_rate_or_cost",
+                )
+            return num
+
+        std_rate = _check_non_negative_rate("tarifa_estandar")
+        ovt_rate = _check_non_negative_rate("tarifa_horas_extra")
+        cpu_rate = _check_non_negative_rate("coste_por_uso")
+        asg_cost = _check_non_negative_rate("coste_asignacion")
+
+        clean_grp = (
+            str(data["grupo"]).strip()
+            if isinstance(data.get("grupo"), str) and str(data["grupo"]).strip()
+            else None
+        )
+        clean_mat = (
+            str(data["etiqueta_material"]).strip()
+            if isinstance(data.get("etiqueta_material"), str)
+            and str(data["etiqueta_material"]).strip()
+            else None
+        )
+
+        validated_equipos.append(
+            EquipmentSpecInput(
+                recurso_id=int(rid) if rid is not None else None,
+                nombre_recurso=rname,
+                tipo_recurso=norm_rtype,
+                unidades=units_val,
+                grupo=clean_grp,
+                etiqueta_material=clean_mat,
+                tarifa_estandar=std_rate,
+                tarifa_horas_extra=ovt_rate,
+                coste_por_uso=cpu_rate,
+                unidades_maximas=max_u_val,
+                coste_asignacion=asg_cost,
+            )
+        )
+
+    return ValidatedAssignEquipmentRequest(
+        tarea_id=int(tarea_id) if tarea_id is not None else None,
+        nombre_tarea=clean_task_name,
+        tareas_ids=dedup_task_ids,
+        equipos=validated_equipos,
+        crear_si_no_existe=bool(crear_si_no_existe),
+        actualizar_tarifa_si_existe=bool(actualizar_tarifa_si_existe),
+        modo_si_ya_asignado=clean_dup_mode,  # type: ignore[arg-type]
     )
 
 
@@ -1261,6 +2153,901 @@ class DesktopCOMAdapter:
             if _is_com_exception(exc, com_error_cls):
                 raise MSProjectCOMError(
                     f"Error COM al crear tarea {req.nombre!r}: {exc}",
+                    hresult=_extract_hresult(exc),
+                ) from exc
+            raise
+
+    def _resolve_task_by_selector(
+        self,
+        all_tasks: list[Any],
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+    ) -> Any:
+        if tarea_id is not None:
+            for task in all_tasks:
+                if int(_safe_getattr(task, "ID", -1)) == int(tarea_id):
+                    return task
+            raise TaskNotFoundError(tarea_id)
+
+        clean_name = (nombre_tarea or "").strip()
+        if not clean_name:
+            raise MSProjectAdapterError(
+                "Debes indicar 'tarea_id' o 'nombre_tarea'.",
+                error_code="invalid_task_selector",
+            )
+        q_norm = _normalize_search_text(clean_name)
+        exact = [
+            t
+            for t in all_tasks
+            if _normalize_search_text(str(_safe_getattr(t, "Name", "") or "")) == q_norm
+        ]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            raise MSProjectAdapterError(
+                f"Existen múltiples tareas con el nombre exacto {clean_name!r}. Indica 'tarea_id'.",
+                error_code="ambiguous_task_name",
+                details={
+                    "matches": [
+                        {
+                            "id": int(_safe_getattr(t, "ID", 0)),
+                            "name": str(_safe_getattr(t, "Name", "") or ""),
+                            "summary": bool(_safe_getattr(t, "Summary", False)),
+                        }
+                        for t in exact
+                    ]
+                },
+            )
+        partial = [
+            t
+            for t in all_tasks
+            if q_norm in _normalize_search_text(str(_safe_getattr(t, "Name", "") or ""))
+        ]
+        if not partial:
+            raise TaskNotFoundError(clean_name)
+        if len(partial) > 1:
+            raise MSProjectAdapterError(
+                f"El nombre {clean_name!r} coincide con múltiples tareas: "
+                + ", ".join(str(_safe_getattr(t, "Name", "")) for t in partial),
+                error_code="ambiguous_task_name",
+                details={
+                    "matches": [
+                        {
+                            "id": int(_safe_getattr(t, "ID", 0)),
+                            "name": str(_safe_getattr(t, "Name", "") or ""),
+                            "summary": bool(_safe_getattr(t, "Summary", False)),
+                        }
+                        for t in partial
+                    ]
+                },
+            )
+        return partial[0]
+
+    @staticmethod
+    def _build_task_ancestors_map(all_tasks: list[Any]) -> dict[int, set[int]]:
+        ancestors_of: dict[int, set[int]] = {}
+        stack: list[tuple[int, int]] = []
+        for task in all_tasks:
+            tid = int(_safe_getattr(task, "ID", 0))
+            if tid <= 0:
+                continue
+            lvl = max(1, int(_safe_float(_safe_getattr(task, "OutlineLevel", 1), 1.0)))
+            while stack and stack[-1][1] >= lvl:
+                stack.pop()
+            ancestors_of[tid] = {anc_id for anc_id, _ in stack}
+            stack.append((tid, lvl))
+        return ancestors_of
+
+    def update_task_progress(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        porcentaje_completado: float | None = None,
+        inicio_real: str | None = None,
+        fin_real: str | None = None,
+        duracion_restante_dias: float | None = None,
+        coste_real: float | None = None,
+        actualizaciones: list[dict[str, Any] | TaskProgressUpdateInput] | None = None,
+        aplicar_a_subtareas_si_resumen: bool = True,
+    ) -> UpdatedTaskProgressResult:
+        """Actualiza avance real (%, fechas reales, duración restante, coste real) vía COM."""
+        updates = validate_update_task_progress_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            porcentaje_completado=porcentaje_completado,
+            inicio_real=inicio_real,
+            fin_real=fin_real,
+            duracion_restante_dias=duracion_restante_dias,
+            coste_real=coste_real,
+            actualizaciones=actualizaciones,
+        )
+
+        project, com_error_cls = self._get_active_project()
+        hours_per_day = self._get_hours_per_day(project)
+        minutes_per_day = hours_per_day * 60.0
+        project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
+
+        try:
+            all_tasks = [
+                t
+                for t in self._iter_collection(_safe_getattr(project, "Tasks", []))
+                if t is not None
+            ]
+
+            planned: list[tuple[Any, TaskProgressUpdateInput, int | None]] = []
+            for upd in updates:
+                target = self._resolve_task_by_selector(
+                    all_tasks, upd.tarea_id, upd.nombre_tarea
+                )
+                if bool(_safe_getattr(target, "Summary", False)):
+                    summary_id = int(_safe_getattr(target, "ID", 0))
+                    if (
+                        not aplicar_a_subtareas_si_resumen
+                        or upd.duracion_restante_dias is not None
+                        or upd.coste_real is not None
+                    ):
+                        raise MSProjectAdapterError(
+                            f"La tarea ID {summary_id} ('{_safe_getattr(target, 'Name', '')}') "
+                            "es una tarea resumen; activa 'aplicar_a_subtareas_si_resumen' "
+                            "(sin duración restante ni coste real directos) o selecciona sus subtareas.",
+                            error_code="cannot_edit_summary_progress",
+                        )
+                    leaf_tasks, _ = self._select_scope_tasks(all_tasks, summary_id)
+                    if not leaf_tasks:
+                        raise MSProjectAdapterError(
+                            f"La tarea resumen ID {summary_id} no tiene subtareas operativas.",
+                            error_code="cannot_edit_summary_progress",
+                        )
+                    for leaf in leaf_tasks:
+                        planned.append((leaf, upd, summary_id))
+                else:
+                    planned.append((target, upd, None))
+
+            results: list[UpdatedTaskProgressItem] = []
+            for task_obj, upd, expanded_from_id in planned:
+                prev_pct = round(
+                    _safe_float(_safe_getattr(task_obj, "PercentComplete", 0.0), 0.0), 2
+                )
+                if upd.inicio_real is not None:
+                    task_obj.ActualStart = upd.inicio_real
+                if upd.porcentaje_completado is not None:
+                    task_obj.PercentComplete = round(float(upd.porcentaje_completado), 2)
+                if upd.duracion_restante_dias is not None:
+                    task_obj.RemainingDuration = round(
+                        float(upd.duracion_restante_dias) * minutes_per_day, 2
+                    )
+                if upd.fin_real is not None:
+                    if upd.porcentaje_completado is None:
+                        task_obj.PercentComplete = 100.0
+                    task_obj.ActualFinish = upd.fin_real
+                if upd.coste_real is not None:
+                    task_obj.ActualCost = round(float(upd.coste_real), 2)
+
+                pct_after = round(
+                    _safe_float(_safe_getattr(task_obj, "PercentComplete", 0.0), 0.0), 2
+                )
+                rem_raw = _safe_getattr(task_obj, "RemainingDuration", None)
+                rem_days = (
+                    round(_safe_float(rem_raw, 0.0) / minutes_per_day, 2)
+                    if rem_raw is not None and minutes_per_day > 0
+                    else None
+                )
+                act_cost_raw = _safe_getattr(task_obj, "ActualCost", None)
+                act_cost_val = (
+                    round(_safe_float(act_cost_raw, 0.0), 2)
+                    if act_cost_raw is not None
+                    else None
+                )
+                tot_cost_raw = _safe_getattr(task_obj, "Cost", None)
+                tot_cost_val = (
+                    round(_safe_float(tot_cost_raw, 0.0), 2)
+                    if tot_cost_raw is not None
+                    else None
+                )
+                results.append(
+                    UpdatedTaskProgressItem(
+                        task_id=int(_safe_getattr(task_obj, "ID", 0)),
+                        unique_id=_safe_getattr(task_obj, "UniqueID", None),
+                        name=str(_safe_getattr(task_obj, "Name", "") or ""),
+                        expanded_from_summary_id=expanded_from_id,
+                        previous_percent_complete=prev_pct,
+                        percent_complete=pct_after,
+                        actual_start=(
+                            _format_project_date(_safe_getattr(task_obj, "ActualStart", None))
+                            or upd.inicio_real
+                        ),
+                        actual_finish=(
+                            _format_project_date(_safe_getattr(task_obj, "ActualFinish", None))
+                            or upd.fin_real
+                        ),
+                        remaining_duration_days=rem_days,
+                        actual_cost=act_cost_val,
+                        total_cost=tot_cost_val,
+                    )
+                )
+
+            return UpdatedTaskProgressResult(
+                project_name=project_name,
+                updated_count=len(results),
+                updated_tasks=results,
+            )
+        except MSProjectAdapterError:
+            raise
+        except Exception as exc:
+            if _is_com_exception(exc, com_error_cls):
+                raise MSProjectCOMError(
+                    f"Error COM al actualizar avance de tareas: {exc}",
+                    hresult=_extract_hresult(exc),
+                ) from exc
+            raise
+
+    def update_task(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        nuevo_nombre: str | None = None,
+        duracion_dias: float | None = None,
+        convertir_en_hito: bool | None = None,
+        fecha_inicio: str | None = None,
+        fecha_fin: str | None = None,
+        coste: float | None = None,
+        coste_fijo: float | None = None,
+        notas: str | None = None,
+        modo_notas: Literal["reemplazar", "anadir"] = "reemplazar",
+    ) -> UpdatedTaskResult:
+        """Modifica atributos de una tarea existente vía COM respetando tareas resumen."""
+        req = validate_update_task_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            nuevo_nombre=nuevo_nombre,
+            duracion_dias=duracion_dias,
+            convertir_en_hito=convertir_en_hito,
+            fecha_inicio=fecha_inicio,
+            fecha_fin=fecha_fin,
+            coste=coste,
+            coste_fijo=coste_fijo,
+            notas=notas,
+            modo_notas=modo_notas,
+        )
+
+        project, com_error_cls = self._get_active_project()
+        hours_per_day = self._get_hours_per_day(project)
+        minutes_per_day = hours_per_day * 60.0
+        project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
+
+        try:
+            all_tasks = [
+                t
+                for t in self._iter_collection(_safe_getattr(project, "Tasks", []))
+                if t is not None
+            ]
+            task = self._resolve_task_by_selector(all_tasks, req.tarea_id, req.nombre_tarea)
+            is_summary = bool(_safe_getattr(task, "Summary", False))
+            if is_summary:
+                if req.duracion_dias is not None:
+                    raise MSProjectAdapterError(
+                        "La duración de una tarea resumen se calcula automáticamente a partir de sus subtareas.",
+                        error_code="cannot_set_summary_duration",
+                    )
+                if req.coste is not None:
+                    raise MSProjectAdapterError(
+                        "El coste de una tarea resumen se agrega desde sus subtareas (solo puedes editar coste_fijo si procede).",
+                        error_code="cannot_set_summary_cost",
+                    )
+                if req.convertir_en_hito is not None:
+                    raise MSProjectAdapterError(
+                        "No se puede convertir una tarea resumen con subtareas en hito.",
+                        error_code="cannot_convert_summary_to_milestone",
+                    )
+
+            prev_name = str(_safe_getattr(task, "Name", "") or "")
+            changes: list[str] = []
+
+            if req.nuevo_nombre is not None:
+                task.Name = req.nuevo_nombre
+                changes.append("nombre")
+            if req.convertir_en_hito is not None:
+                task.Milestone = bool(req.convertir_en_hito)
+                changes.append("milestone")
+                if req.convertir_en_hito is True and req.duracion_dias is None:
+                    task.Duration = 0.0
+                    changes.append("duracion_dias")
+            if req.duracion_dias is not None:
+                task.Duration = round(float(req.duracion_dias) * minutes_per_day, 2)
+                if "duracion_dias" not in changes:
+                    changes.append("duracion_dias")
+            if req.fecha_inicio is not None:
+                task.Start = req.fecha_inicio
+                changes.append("fecha_inicio")
+            if req.fecha_fin is not None:
+                task.Finish = req.fecha_fin
+                changes.append("fecha_fin")
+            if req.coste is not None:
+                task.Cost = float(req.coste)
+                changes.append("coste")
+            if req.coste_fijo is not None:
+                task.FixedCost = float(req.coste_fijo)
+                changes.append("coste_fijo")
+            if req.notas is not None:
+                if req.modo_notas == "anadir":
+                    existing_notes = str(_safe_getattr(task, "Notes", "") or "")
+                    if existing_notes.strip():
+                        task.Notes = f"{existing_notes.rstrip()}\n{req.notas}"
+                    else:
+                        task.Notes = req.notas
+                else:
+                    task.Notes = req.notas
+                changes.append("notas")
+
+            final_dur_mins = _safe_float(_safe_getattr(task, "Duration", 0.0), 0.0)
+            final_dur_days = (
+                round(final_dur_mins / minutes_per_day, 2) if minutes_per_day > 0 else 0.0
+            )
+            raw_fixed = _safe_getattr(task, "FixedCost", None)
+            final_fixed = (
+                round(_safe_float(raw_fixed, 0.0), 2) if raw_fixed is not None else None
+            )
+
+            return UpdatedTaskResult(
+                project_name=project_name,
+                task_id=int(_safe_getattr(task, "ID", 0)),
+                unique_id=_safe_getattr(task, "UniqueID", None),
+                previous_name=prev_name,
+                name=str(_safe_getattr(task, "Name", "") or ""),
+                is_summary=bool(_safe_getattr(task, "Summary", False)),
+                is_milestone=bool(_safe_getattr(task, "Milestone", False)),
+                duration_days=final_dur_days,
+                start=_format_project_date(_safe_getattr(task, "Start", None)),
+                finish=_format_project_date(_safe_getattr(task, "Finish", None)),
+                cost=round(_safe_float(_safe_getattr(task, "Cost", 0.0), 0.0), 2),
+                fixed_cost=final_fixed,
+                notes=str(_safe_getattr(task, "Notes", "") or ""),
+                changes_applied=changes,
+            )
+        except MSProjectAdapterError:
+            raise
+        except Exception as exc:
+            if _is_com_exception(exc, com_error_cls):
+                raise MSProjectCOMError(
+                    f"Error COM al modificar tarea: {exc}",
+                    hresult=_extract_hresult(exc),
+                ) from exc
+            raise
+
+    def manage_task_links(
+        self,
+        *,
+        predecesora_id: int | None = None,
+        sucesora_id: int | None = None,
+        tipo_vinculo: str = "FC",
+        retardo_dias: float = 0.0,
+        accion: Literal["vincular", "eliminar"] = "vincular",
+        vinculos: list[dict[str, Any] | TaskLinkOperationInput] | None = None,
+        reemplazar_predecesoras_existentes: bool = False,
+    ) -> ManageTaskLinksResult:
+        """Crea, actualiza o elimina vínculos ``FC/CC/FF/CF`` y lags en COM."""
+        links, replace_existing = validate_manage_task_links_request(
+            predecesora_id=predecesora_id,
+            sucesora_id=sucesora_id,
+            tipo_vinculo=tipo_vinculo,
+            retardo_dias=retardo_dias,
+            accion=accion,
+            vinculos=vinculos,
+            reemplazar_predecesoras_existentes=reemplazar_predecesoras_existentes,
+        )
+
+        project, com_error_cls = self._get_active_project()
+        hours_per_day = self._get_hours_per_day(project)
+        minutes_per_day = hours_per_day * 60.0
+        project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
+
+        pj_type_map: dict[str, int] = {
+            "FF": PJ_LINK_FINISH_TO_FINISH,
+            "FS": PJ_LINK_FINISH_TO_START,
+            "SF": PJ_LINK_START_TO_FINISH,
+            "SS": PJ_LINK_START_TO_START,
+        }
+
+        try:
+            all_tasks = [
+                t
+                for t in self._iter_collection(_safe_getattr(project, "Tasks", []))
+                if t is not None
+            ]
+            task_by_id = {int(_safe_getattr(t, "ID", 0)): t for t in all_tasks}
+            ancestors_of = self._build_task_ancestors_map(all_tasks)
+
+            # Prevalidación completa antes de mutar vínculos COM
+            for link in links:
+                if link.predecesora_id not in task_by_id:
+                    raise TaskNotFoundError(link.predecesora_id)
+                if link.sucesora_id not in task_by_id:
+                    raise TaskNotFoundError(link.sucesora_id)
+                if (
+                    link.predecesora_id in ancestors_of.get(link.sucesora_id, set())
+                    or link.sucesora_id in ancestors_of.get(link.predecesora_id, set())
+                ):
+                    raise MSProjectAdapterError(
+                        f"No se puede vincular una tarea resumen con una de sus descendientes "
+                        f"({link.predecesora_id} -> {link.sucesora_id}).",
+                        error_code="hierarchy_dependency_not_allowed",
+                    )
+
+            replaced_successors: list[int] = []
+            if replace_existing:
+                seen_succs: list[int] = []
+                for link in links:
+                    if link.accion == "vincular" and link.sucesora_id not in seen_succs:
+                        seen_succs.append(link.sucesora_id)
+                for succ_id in seen_succs:
+                    succ_task = task_by_id[succ_id]
+                    deps_col = _safe_getattr(succ_task, "TaskDependencies", None)
+                    if deps_col is not None:
+                        for dep in list(self._iter_collection(deps_col)):
+                            if dep is None:
+                                continue
+                            dep_to_id = int(
+                                _safe_getattr(_safe_getattr(dep, "To", None), "ID", succ_id)
+                            )
+                            if dep_to_id == succ_id:
+                                dep.Delete()
+                        replaced_successors.append(succ_id)
+
+            items: list[AppliedTaskLinkItem] = []
+            for link in links:
+                pred_task = task_by_id[link.predecesora_id]
+                succ_task = task_by_id[link.sucesora_id]
+                pred_name = str(_safe_getattr(pred_task, "Name", "") or "")
+                succ_name = str(_safe_getattr(succ_task, "Name", "") or "")
+
+                pj_type = pj_type_map[link.tipo_vinculo]
+                lag_mins = round(float(link.retardo_dias) * minutes_per_day, 2)
+                lag_com_arg: int | float = (
+                    int(lag_mins) if abs(lag_mins - round(lag_mins)) < 1e-6 else lag_mins
+                )
+
+                deps_col = _safe_getattr(succ_task, "TaskDependencies", None)
+                existing_dep: Any = None
+                if deps_col is not None:
+                    for dep in self._iter_collection(deps_col):
+                        if dep is None:
+                            continue
+                        dep_from_id = int(
+                            _safe_getattr(_safe_getattr(dep, "From", None), "ID", 0)
+                        )
+                        dep_to_id = int(
+                            _safe_getattr(
+                                _safe_getattr(dep, "To", None), "ID", link.sucesora_id
+                            )
+                        )
+                        if dep_from_id == link.predecesora_id and dep_to_id == link.sucesora_id:
+                            existing_dep = dep
+                            break
+
+                action_performed: Literal["created", "updated", "removed", "not_found_noop"]
+                if link.accion == "eliminar":
+                    if existing_dep is not None:
+                        existing_dep.Delete()
+                        action_performed = "removed"
+                    else:
+                        action_performed = "not_found_noop"
+                else:
+                    if existing_dep is not None:
+                        existing_dep.Type = pj_type
+                        existing_dep.Lag = lag_com_arg
+                        action_performed = "updated"
+                    elif deps_col is not None:
+                        deps_col.Add(pred_task, pj_type, lag_com_arg)
+                        action_performed = "created"
+                    elif pj_type == PJ_LINK_FINISH_TO_START and abs(lag_mins) < 1e-6:
+                        succ_task.LinkPredecessors(pred_task)
+                        action_performed = "created"
+                    else:
+                        raise MSProjectCOMError(
+                            "La colección TaskDependencies no está disponible para crear vínculos con tipo/retardo."
+                        )
+
+                succ_preds = str(_safe_getattr(succ_task, "Predecessors", "") or "")
+                items.append(
+                    AppliedTaskLinkItem(
+                        predecesora_id=link.predecesora_id,
+                        predecesora_name=pred_name,
+                        sucesora_id=link.sucesora_id,
+                        sucesora_name=succ_name,
+                        link_type=link.tipo_vinculo,
+                        link_type_es=link.tipo_vinculo_es,
+                        lag_days=link.retardo_dias,
+                        lag_minutes=lag_mins,
+                        action_performed=action_performed,
+                        successor_predecessors=succ_preds,
+                    )
+                )
+
+            return ManageTaskLinksResult(
+                project_name=project_name,
+                links_processed=len(items),
+                replaced_existing_on_successors=replaced_successors,
+                items=items,
+            )
+        except MSProjectAdapterError:
+            raise
+        except Exception as exc:
+            if _is_com_exception(exc, com_error_cls):
+                raise MSProjectCOMError(
+                    f"Error COM al gestionar vínculos entre tareas: {exc}",
+                    hresult=_extract_hresult(exc),
+                ) from exc
+            raise
+
+    @staticmethod
+    def _apply_com_resource_fields(
+        res_obj: Any,
+        *,
+        res_type: Literal["trabajo", "material", "coste"],
+        spec: EquipmentSpecInput,
+        is_new: bool,
+    ) -> bool:
+        """Aplica atributos al recurso COM evitando COM 1101 por tipo de recurso."""
+        changed = False
+        if is_new:
+            pj_type = {
+                "trabajo": PJ_RESOURCE_TYPE_WORK,
+                "material": PJ_RESOURCE_TYPE_MATERIAL,
+                "coste": PJ_RESOURCE_TYPE_COST,
+            }[res_type]
+            res_obj.Type = pj_type
+
+        if spec.grupo is not None:
+            res_obj.Group = spec.grupo
+            changed = True
+        if res_type == "material" and spec.etiqueta_material is not None:
+            res_obj.MaterialLabel = spec.etiqueta_material
+            changed = True
+        if res_type == "trabajo" and spec.unidades_maximas is not None:
+            res_obj.MaxUnits = float(spec.unidades_maximas)
+            changed = True
+        if res_type in ("trabajo", "material") and spec.tarifa_estandar is not None:
+            res_obj.StandardRate = float(spec.tarifa_estandar)
+            changed = True
+        if res_type == "trabajo" and spec.tarifa_horas_extra is not None:
+            res_obj.OvertimeRate = float(spec.tarifa_horas_extra)
+            changed = True
+        if res_type in ("trabajo", "material") and spec.coste_por_uso is not None:
+            res_obj.CostPerUse = float(spec.coste_por_uso)
+            changed = True
+        return changed
+
+    def assign_equipment_to_tasks(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        tareas_ids: list[int] | None = None,
+        recurso_id: int | None = None,
+        nombre_recurso: str | None = None,
+        tipo_recurso: Literal["trabajo", "material", "coste"] = "trabajo",
+        unidades: float = 1.0,
+        grupo: str | None = None,
+        etiqueta_material: str | None = None,
+        tarifa_estandar: float | None = None,
+        tarifa_horas_extra: float | None = None,
+        coste_por_uso: float | None = None,
+        unidades_maximas: float | None = None,
+        coste_asignacion: float | None = None,
+        equipos: list[dict[str, Any] | EquipmentSpecInput] | None = None,
+        crear_si_no_existe: bool = True,
+        actualizar_tarifa_si_existe: bool = False,
+        modo_si_ya_asignado: Literal["actualizar", "omitir", "error"] = "actualizar",
+    ) -> AssignEquipmentResult:
+        """Crea equipos/recursos si faltan y los asigna a tareas operativas vía COM."""
+        req = validate_assign_equipment_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            tareas_ids=tareas_ids,
+            recurso_id=recurso_id,
+            nombre_recurso=nombre_recurso,
+            tipo_recurso=tipo_recurso,
+            unidades=unidades,
+            grupo=grupo,
+            etiqueta_material=etiqueta_material,
+            tarifa_estandar=tarifa_estandar,
+            tarifa_horas_extra=tarifa_horas_extra,
+            coste_por_uso=coste_por_uso,
+            unidades_maximas=unidades_maximas,
+            coste_asignacion=coste_asignacion,
+            equipos=equipos,
+            crear_si_no_existe=crear_si_no_existe,
+            actualizar_tarifa_si_existe=actualizar_tarifa_si_existe,
+            modo_si_ya_asignado=modo_si_ya_asignado,
+        )
+
+        project, com_error_cls = self._get_active_project()
+        project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
+
+        try:
+            all_tasks = [
+                t
+                for t in self._iter_collection(_safe_getattr(project, "Tasks", []))
+                if t is not None
+            ]
+            target_tasks: list[Any] = []
+            seen_target_ids: set[int] = set()
+            for tid in req.tareas_ids:
+                t_obj = self._resolve_task_by_selector(all_tasks, tarea_id=tid)
+                t_num = int(_safe_getattr(t_obj, "ID", tid))
+                if t_num not in seen_target_ids:
+                    seen_target_ids.add(t_num)
+                    target_tasks.append(t_obj)
+            if req.nombre_tarea is not None and req.tarea_id is None:
+                t_obj = self._resolve_task_by_selector(
+                    all_tasks, nombre_tarea=req.nombre_tarea
+                )
+                t_num = int(_safe_getattr(t_obj, "ID", 0))
+                if t_num not in seen_target_ids:
+                    seen_target_ids.add(t_num)
+                    target_tasks.append(t_obj)
+
+            for t_obj in target_tasks:
+                if bool(_safe_getattr(t_obj, "Summary", False)):
+                    raise MSProjectAdapterError(
+                        f"No se pueden asignar equipos directamente a la tarea resumen ID "
+                        f"{int(_safe_getattr(t_obj, 'ID', 0))} ('{_safe_getattr(t_obj, 'Name', '')}').",
+                        error_code="cannot_assign_resource_to_summary",
+                    )
+
+            resources_collection = _safe_getattr(project, "Resources", None)
+            all_resources = [
+                r for r in self._iter_collection(resources_collection or []) if r is not None
+            ]
+
+            def _lookup_existing_resource(spec: EquipmentSpecInput) -> Any | None:
+                if spec.recurso_id is not None:
+                    for r in all_resources:
+                        if int(_safe_getattr(r, "ID", 0)) == int(spec.recurso_id):
+                            return r
+                    raise ResourceNotFoundError(spec.recurso_id)
+
+                assert spec.nombre_recurso is not None
+                q_norm = _normalize_search_text(spec.nombre_recurso)
+                exact = [
+                    r
+                    for r in all_resources
+                    if _normalize_search_text(str(_safe_getattr(r, "Name", "") or "")) == q_norm
+                ]
+                if exact:
+                    return exact[0]
+
+                has_catalog_defs = any(
+                    val is not None
+                    for val in (
+                        spec.grupo,
+                        spec.etiqueta_material,
+                        spec.tarifa_estandar,
+                        spec.tarifa_horas_extra,
+                        spec.coste_por_uso,
+                        spec.unidades_maximas,
+                    )
+                )
+                if not req.crear_si_no_existe or not has_catalog_defs:
+                    partial = [
+                        r
+                        for r in all_resources
+                        if q_norm
+                        in _normalize_search_text(str(_safe_getattr(r, "Name", "") or ""))
+                    ]
+                    if len(partial) == 1:
+                        return partial[0]
+                    if len(partial) > 1:
+                        raise MSProjectAdapterError(
+                            f"El nombre {spec.nombre_recurso!r} coincide con múltiples recursos: "
+                            + ", ".join(str(_safe_getattr(r, "Name", "")) for r in partial),
+                            error_code="ambiguous_resource_name",
+                            details={
+                                "matches": [
+                                    {
+                                        "id": int(_safe_getattr(r, "ID", 0)),
+                                        "name": str(_safe_getattr(r, "Name", "")),
+                                    }
+                                    for r in partial
+                                ]
+                            },
+                        )
+                return None
+
+            # Prevalidación sin mutar antes de crear o asignar
+            planned_specs: list[tuple[EquipmentSpecInput, Any | None]] = []
+            for spec in req.equipos:
+                existing_res = _lookup_existing_resource(spec)
+                if existing_res is None:
+                    if not req.crear_si_no_existe:
+                        raise ResourceNotFoundError(
+                            spec.recurso_id
+                            if spec.recurso_id is not None
+                            else str(spec.nombre_recurso)
+                        )
+                    add_fn = _safe_getattr(resources_collection, "Add", None)
+                    if not callable(add_fn):
+                        raise MSProjectCOMError(
+                            "La colección ActiveProject.Resources no soporta Add() para crear recursos."
+                        )
+                elif req.modo_si_ya_asignado == "error":
+                    ex_rid = int(_safe_getattr(existing_res, "ID", 0))
+                    ex_rname = str(_safe_getattr(existing_res, "Name", "") or "")
+                    for t_obj in target_tasks:
+                        for asg in self._iter_collection(_safe_getattr(t_obj, "Assignments", [])):
+                            if asg is None:
+                                continue
+                            asg_rid = int(
+                                _safe_getattr(
+                                    asg,
+                                    "ResourceID",
+                                    _safe_getattr(_safe_getattr(asg, "Resource", None), "ID", 0),
+                                )
+                            )
+                            if asg_rid == ex_rid:
+                                raise MSProjectAdapterError(
+                                    f"El recurso ID {ex_rid} ('{ex_rname}') ya está asignado a la tarea "
+                                    f"ID {int(_safe_getattr(t_obj, 'ID', 0))}.",
+                                    error_code="resource_already_assigned",
+                                )
+                planned_specs.append((spec, existing_res))
+
+            resolved_resources: list[tuple[EquipmentSpecInput, Any, Literal["trabajo", "material", "coste"], EnsureResourceInfo]] = []
+            resources_created_count = 0
+
+            for spec, existing_res in planned_specs:
+                created = False
+                catalog_updated = False
+                if existing_res is None:
+                    assert spec.nombre_recurso is not None
+                    res_obj = resources_collection.Add(spec.nombre_recurso)
+                    all_resources.append(res_obj)
+                    res_type = spec.tipo_recurso
+                    self._apply_com_resource_fields(
+                        res_obj, res_type=res_type, spec=spec, is_new=True
+                    )
+                    created = True
+                    resources_created_count += 1
+                else:
+                    res_obj = existing_res
+                    res_type = _map_resource_type(
+                        _safe_getattr(res_obj, "Type", PJ_RESOURCE_TYPE_WORK)
+                    )
+                    if req.actualizar_tarifa_si_existe:
+                        catalog_updated = self._apply_com_resource_fields(
+                            res_obj, res_type=res_type, spec=spec, is_new=False
+                        )
+
+                rid = int(_safe_getattr(res_obj, "ID", 0))
+                std_rate_val, _ = (
+                    _parse_rate_value(_safe_getattr(res_obj, "StandardRate", None))
+                    if res_type in ("trabajo", "material")
+                    else (None, None)
+                )
+                cpu_val, _ = (
+                    _parse_rate_value(_safe_getattr(res_obj, "CostPerUse", None))
+                    if res_type in ("trabajo", "material")
+                    else (None, None)
+                )
+                max_u_val = (
+                    round(_safe_units(_safe_getattr(res_obj, "MaxUnits", 1.0), 1.0), 4)
+                    if res_type == "trabajo"
+                    else None
+                )
+                res_info = EnsureResourceInfo(
+                    resource_id=rid,
+                    unique_id=_safe_getattr(res_obj, "UniqueID", None),
+                    name=str(_safe_getattr(res_obj, "Name", spec.nombre_recurso or "")),
+                    resource_type=res_type,
+                    created=created,
+                    catalog_updated=catalog_updated,
+                    group=str(_safe_getattr(res_obj, "Group", "") or ""),
+                    material_label=(
+                        str(_safe_getattr(res_obj, "MaterialLabel", "") or "")
+                        if res_type == "material"
+                        else ""
+                    ),
+                    max_units=max_u_val,
+                    standard_rate=std_rate_val,
+                    cost_per_use=cpu_val,
+                )
+                resolved_resources.append((spec, res_obj, res_type, res_info))
+
+            applied_assignments: list[AppliedEquipmentAssignmentItem] = []
+            assignments_created_count = 0
+            assignments_updated_count = 0
+
+            for t_obj in target_tasks:
+                t_id = int(_safe_getattr(t_obj, "ID", 0))
+                t_name = str(_safe_getattr(t_obj, "Name", "") or "")
+                asgs_col = _safe_getattr(t_obj, "Assignments", None)
+
+                for spec, res_obj, res_type, res_info in resolved_resources:
+                    r_id = int(res_info.resource_id)
+                    existing_asg: Any = None
+                    for asg in self._iter_collection(asgs_col or []):
+                        if asg is None:
+                            continue
+                        asg_rid = int(
+                            _safe_getattr(
+                                asg,
+                                "ResourceID",
+                                _safe_getattr(_safe_getattr(asg, "Resource", None), "ID", 0),
+                            )
+                        )
+                        if asg_rid == r_id:
+                            existing_asg = asg
+                            break
+
+                    action_performed: Literal["assigned", "updated", "skipped"]
+                    target_asg: Any
+                    if existing_asg is not None:
+                        target_asg = existing_asg
+                        if req.modo_si_ya_asignado == "omitir":
+                            action_performed = "skipped"
+                        else:
+                            if res_type in ("trabajo", "material"):
+                                target_asg.Units = float(spec.unidades)
+                            if spec.coste_asignacion is not None:
+                                target_asg.Cost = float(spec.coste_asignacion)
+                            action_performed = "updated"
+                            assignments_updated_count += 1
+                    else:
+                        add_asg_fn = _safe_getattr(asgs_col, "Add", None)
+                        if not callable(add_asg_fn):
+                            raise MSProjectCOMError(
+                                f"La colección Assignments de la tarea ID {t_id} no soporta Add()."
+                            )
+                        target_asg = add_asg_fn(t_id, r_id)
+                        if res_type in ("trabajo", "material"):
+                            target_asg.Units = float(spec.unidades)
+                        if spec.coste_asignacion is not None:
+                            target_asg.Cost = float(spec.coste_asignacion)
+                        action_performed = "assigned"
+                        assignments_created_count += 1
+
+                    eff_units = (
+                        round(_safe_units(_safe_getattr(target_asg, "Units", spec.unidades), spec.unidades), 4)
+                        if res_type in ("trabajo", "material")
+                        else 1.0
+                    )
+                    work_hrs = round(
+                        _safe_float(_safe_getattr(target_asg, "Work", 0.0), 0.0) / 60.0, 2
+                    )
+                    asg_cost_val = round(
+                        _safe_float(_safe_getattr(target_asg, "Cost", 0.0), 0.0), 2
+                    )
+                    applied_assignments.append(
+                        AppliedEquipmentAssignmentItem(
+                            task_id=t_id,
+                            task_name=t_name,
+                            resource_id=r_id,
+                            resource_name=res_info.name,
+                            resource_type=res_type,
+                            units=eff_units,
+                            units_pct=round(eff_units * 100.0, 2),
+                            work_hours=work_hrs,
+                            assignment_cost=asg_cost_val,
+                            action_performed=action_performed,
+                        )
+                    )
+
+            return AssignEquipmentResult(
+                project_name=project_name,
+                resources_created_count=resources_created_count,
+                assignments_created_count=assignments_created_count,
+                assignments_updated_count=assignments_updated_count,
+                resources=[info for _, _, _, info in resolved_resources],
+                assignments=applied_assignments,
+            )
+        except MSProjectAdapterError:
+            raise
+        except Exception as exc:
+            if _is_com_exception(exc, com_error_cls):
+                raise MSProjectCOMError(
+                    f"Error COM al crear/asignar equipos: {exc}",
                     hresult=_extract_hresult(exc),
                 ) from exc
             raise
@@ -3175,6 +4962,941 @@ class ProjectOnlineCSOMAdapter:
                 created_subtasks=created_subtasks_info,
                 grouped_existing_task_ids=list(req.existing_ids),
                 project_name=self.config.project_id,
+            )
+        finally:
+            if checked_out:
+                try:
+                    self._request("POST", "/Draft/checkIn(true)")
+                except Exception as checkin_exc:
+                    logger.error(
+                        "Error ejecutando checkIn(true) en Project Online: %s",
+                        checkin_exc,
+                    )
+
+    @staticmethod
+    def _resolve_csom_task_row(
+        indexed_tasks: list[tuple[int, dict[str, Any]]],
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        if tarea_id is not None:
+            for t_num, item in indexed_tasks:
+                if t_num == int(tarea_id):
+                    return t_num, item
+            raise TaskNotFoundError(tarea_id)
+
+        clean_name = (nombre_tarea or "").strip()
+        if not clean_name:
+            raise MSProjectAdapterError(
+                "Debes indicar 'tarea_id' o 'nombre_tarea'.",
+                error_code="invalid_task_selector",
+            )
+        q_norm = _normalize_search_text(clean_name)
+        exact = [
+            (t_num, item)
+            for t_num, item in indexed_tasks
+            if _normalize_search_text(str(item.get("Name") or "")) == q_norm
+        ]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            raise MSProjectAdapterError(
+                f"Existen múltiples tareas con el nombre exacto {clean_name!r}. Indica 'tarea_id'.",
+                error_code="ambiguous_task_name",
+            )
+        partial = [
+            (t_num, item)
+            for t_num, item in indexed_tasks
+            if q_norm in _normalize_search_text(str(item.get("Name") or ""))
+        ]
+        if not partial:
+            raise TaskNotFoundError(clean_name)
+        if len(partial) > 1:
+            raise MSProjectAdapterError(
+                f"El nombre {clean_name!r} coincide con múltiples tareas: "
+                + ", ".join(str(it.get("Name") or "") for _, it in partial),
+                error_code="ambiguous_task_name",
+            )
+        return partial[0]
+
+    @staticmethod
+    def _build_csom_ancestors_map(
+        indexed_tasks: list[tuple[int, dict[str, Any]]],
+    ) -> dict[int, set[int]]:
+        ancestors_of: dict[int, set[int]] = {}
+        stack: list[tuple[int, int]] = []
+        for tid, item in indexed_tasks:
+            lvl = max(1, int(item.get("OutlineLevel") or 1))
+            while stack and stack[-1][1] >= lvl:
+                stack.pop()
+            ancestors_of[tid] = {anc_id for anc_id, _ in stack}
+            stack.append((tid, lvl))
+        return ancestors_of
+
+    def update_task_progress(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        porcentaje_completado: float | None = None,
+        inicio_real: str | None = None,
+        fin_real: str | None = None,
+        duracion_restante_dias: float | None = None,
+        coste_real: float | None = None,
+        actualizaciones: list[dict[str, Any] | TaskProgressUpdateInput] | None = None,
+        aplicar_a_subtareas_si_resumen: bool = True,
+    ) -> UpdatedTaskProgressResult:
+        """Actualiza avance real en Project Online vía ``Check-out -> Draft -> Publish``."""
+        updates = validate_update_task_progress_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            porcentaje_completado=porcentaje_completado,
+            inicio_real=inicio_real,
+            fin_real=fin_real,
+            duracion_restante_dias=duracion_restante_dias,
+            coste_real=coste_real,
+            actualizaciones=actualizaciones,
+        )
+
+        checked_out = False
+        try:
+            self._request("POST", "/checkOut()")
+            checked_out = True
+
+            raw_tasks = self._extract_odata_results(self._request("GET", "/Draft/Tasks"))
+            indexed_tasks: list[tuple[int, dict[str, Any]]] = []
+            for idx, item in enumerate(raw_tasks, start=1):
+                t_num = int(item.get("TaskIndex") or item.get("InternalId") or idx)
+                indexed_tasks.append((t_num, item))
+
+            planned: list[tuple[int, dict[str, Any], TaskProgressUpdateInput, int | None]] = []
+            for upd in updates:
+                t_num, row = self._resolve_csom_task_row(
+                    indexed_tasks,
+                    tarea_id=upd.tarea_id,
+                    nombre_tarea=upd.nombre_tarea,
+                )
+                if bool(row.get("IsSummary", False)):
+                    if (
+                        not aplicar_a_subtareas_si_resumen
+                        or upd.duracion_restante_dias is not None
+                        or upd.coste_real is not None
+                    ):
+                        raise MSProjectAdapterError(
+                            f"La tarea ID {t_num} ('{row.get('Name', '')}') es una tarea resumen.",
+                            error_code="cannot_edit_summary_progress",
+                        )
+                    leaf_rows, _ = self._select_csom_scope(indexed_tasks, t_num)
+                    if not leaf_rows:
+                        raise MSProjectAdapterError(
+                            f"La tarea resumen ID {t_num} no tiene subtareas operativas.",
+                            error_code="cannot_edit_summary_progress",
+                        )
+                    for leaf_num, leaf_row in leaf_rows:
+                        planned.append((leaf_num, leaf_row, upd, t_num))
+                else:
+                    planned.append((t_num, row, upd, None))
+
+            results: list[UpdatedTaskProgressItem] = []
+            for t_num, row, upd, expanded_from_id in planned:
+                guid = str(row.get("Id") or "")
+                prev_pct = round(_safe_float(row.get("PercentComplete"), 0.0), 2)
+                patch_payload: dict[str, Any] = {}
+                if upd.inicio_real is not None:
+                    patch_payload["ActualStart"] = upd.inicio_real
+                if upd.porcentaje_completado is not None:
+                    patch_payload["PercentComplete"] = round(float(upd.porcentaje_completado), 2)
+                if upd.duracion_restante_dias is not None:
+                    patch_payload["RemainingDuration"] = f"{upd.duracion_restante_dias:g}d"
+                if upd.fin_real is not None:
+                    if upd.porcentaje_completado is None:
+                        patch_payload["PercentComplete"] = 100.0
+                    patch_payload["ActualFinish"] = upd.fin_real
+                if upd.coste_real is not None:
+                    patch_payload["ActualCost"] = round(float(upd.coste_real), 2)
+
+                self._request("PATCH", f"/Draft/Tasks('{guid}')", payload=patch_payload)
+
+                pct_after = (
+                    round(float(patch_payload["PercentComplete"]), 2)
+                    if "PercentComplete" in patch_payload
+                    else prev_pct
+                )
+                results.append(
+                    UpdatedTaskProgressItem(
+                        task_id=t_num,
+                        unique_id=guid or t_num,
+                        name=str(row.get("Name") or ""),
+                        expanded_from_summary_id=expanded_from_id,
+                        previous_percent_complete=prev_pct,
+                        percent_complete=pct_after,
+                        actual_start=(
+                            upd.inicio_real
+                            or _format_project_date(row.get("ActualStart"))
+                        ),
+                        actual_finish=(
+                            upd.fin_real
+                            or _format_project_date(row.get("ActualFinish"))
+                        ),
+                        remaining_duration_days=(
+                            upd.duracion_restante_dias
+                            if upd.duracion_restante_dias is not None
+                            else self._parse_csom_optional_days(row.get("RemainingDuration"))
+                        ),
+                        actual_cost=(
+                            upd.coste_real
+                            if upd.coste_real is not None
+                            else (
+                                round(_safe_float(row.get("ActualCost"), 0.0), 2)
+                                if row.get("ActualCost") is not None
+                                else None
+                            )
+                        ),
+                        total_cost=(
+                            round(_safe_float(row.get("Cost"), 0.0), 2)
+                            if row.get("Cost") is not None
+                            else None
+                        ),
+                    )
+                )
+
+            self._request("POST", "/Draft/publish(true)")
+            return UpdatedTaskProgressResult(
+                project_name=self.config.project_id,
+                updated_count=len(results),
+                updated_tasks=results,
+            )
+        finally:
+            if checked_out:
+                try:
+                    self._request("POST", "/Draft/checkIn(true)")
+                except Exception as checkin_exc:
+                    logger.error(
+                        "Error ejecutando checkIn(true) en Project Online: %s",
+                        checkin_exc,
+                    )
+
+    def update_task(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        nuevo_nombre: str | None = None,
+        duracion_dias: float | None = None,
+        convertir_en_hito: bool | None = None,
+        fecha_inicio: str | None = None,
+        fecha_fin: str | None = None,
+        coste: float | None = None,
+        coste_fijo: float | None = None,
+        notas: str | None = None,
+        modo_notas: Literal["reemplazar", "anadir"] = "reemplazar",
+    ) -> UpdatedTaskResult:
+        """Modifica atributos de una tarea en Project Online vía Draft PATCH."""
+        req = validate_update_task_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            nuevo_nombre=nuevo_nombre,
+            duracion_dias=duracion_dias,
+            convertir_en_hito=convertir_en_hito,
+            fecha_inicio=fecha_inicio,
+            fecha_fin=fecha_fin,
+            coste=coste,
+            coste_fijo=coste_fijo,
+            notas=notas,
+            modo_notas=modo_notas,
+        )
+
+        checked_out = False
+        try:
+            self._request("POST", "/checkOut()")
+            checked_out = True
+
+            raw_tasks = self._extract_odata_results(self._request("GET", "/Draft/Tasks"))
+            indexed_tasks = [
+                (int(it.get("TaskIndex") or it.get("InternalId") or idx), it)
+                for idx, it in enumerate(raw_tasks, start=1)
+            ]
+            t_num, row = self._resolve_csom_task_row(
+                indexed_tasks,
+                tarea_id=req.tarea_id,
+                nombre_tarea=req.nombre_tarea,
+            )
+            guid = str(row.get("Id") or "")
+            is_summary = bool(row.get("IsSummary", False))
+            if is_summary:
+                if req.duracion_dias is not None:
+                    raise MSProjectAdapterError(
+                        "La duración de una tarea resumen se calcula automáticamente.",
+                        error_code="cannot_set_summary_duration",
+                    )
+                if req.coste is not None:
+                    raise MSProjectAdapterError(
+                        "El coste de una tarea resumen se calcula automáticamente.",
+                        error_code="cannot_set_summary_cost",
+                    )
+                if req.convertir_en_hito is not None:
+                    raise MSProjectAdapterError(
+                        "No se puede convertir una tarea resumen con subtareas en hito.",
+                        error_code="cannot_convert_summary_to_milestone",
+                    )
+
+            prev_name = str(row.get("Name") or "")
+            patch_payload: dict[str, Any] = {}
+            changes: list[str] = []
+
+            if req.nuevo_nombre is not None:
+                patch_payload["Name"] = req.nuevo_nombre
+                changes.append("nombre")
+            if req.convertir_en_hito is not None:
+                patch_payload["IsMilestone"] = bool(req.convertir_en_hito)
+                changes.append("milestone")
+                if req.convertir_en_hito is True and req.duracion_dias is None:
+                    patch_payload["Duration"] = "0d"
+                    changes.append("duracion_dias")
+            if req.duracion_dias is not None:
+                patch_payload["Duration"] = f"{req.duracion_dias:g}d"
+                if "duracion_dias" not in changes:
+                    changes.append("duracion_dias")
+            if req.fecha_inicio is not None:
+                patch_payload["Start"] = req.fecha_inicio
+                changes.append("fecha_inicio")
+            if req.fecha_fin is not None:
+                patch_payload["Finish"] = req.fecha_fin
+                changes.append("fecha_fin")
+            if req.coste is not None:
+                patch_payload["Cost"] = float(req.coste)
+                changes.append("coste")
+            if req.coste_fijo is not None:
+                patch_payload["FixedCost"] = float(req.coste_fijo)
+                changes.append("coste_fijo")
+            if req.notas is not None:
+                if req.modo_notas == "anadir":
+                    existing_notes = str(row.get("Notes") or "")
+                    patch_payload["Notes"] = (
+                        f"{existing_notes.rstrip()}\n{req.notas}"
+                        if existing_notes.strip()
+                        else req.notas
+                    )
+                else:
+                    patch_payload["Notes"] = req.notas
+                changes.append("notas")
+
+            self._request("PATCH", f"/Draft/Tasks('{guid}')", payload=patch_payload)
+            self._request("POST", "/Draft/publish(true)")
+
+            final_dur_days = (
+                0.0
+                if req.convertir_en_hito is True and req.duracion_dias is None
+                else (
+                    req.duracion_dias
+                    if req.duracion_dias is not None
+                    else self._parse_csom_duration_days(row.get("Duration", "0d"))
+                )
+            )
+            final_fixed = (
+                req.coste_fijo
+                if req.coste_fijo is not None
+                else (
+                    round(_safe_float(row.get("FixedCost"), 0.0), 2)
+                    if row.get("FixedCost") is not None
+                    else None
+                )
+            )
+
+            return UpdatedTaskResult(
+                project_name=self.config.project_id,
+                task_id=t_num,
+                unique_id=guid or t_num,
+                previous_name=prev_name,
+                name=str(patch_payload.get("Name") or prev_name),
+                is_summary=is_summary,
+                is_milestone=bool(
+                    patch_payload.get("IsMilestone", row.get("IsMilestone", False))
+                ),
+                duration_days=final_dur_days,
+                start=_format_project_date(patch_payload.get("Start") or row.get("Start")),
+                finish=_format_project_date(patch_payload.get("Finish") or row.get("Finish")),
+                cost=round(
+                    _safe_float(patch_payload.get("Cost", row.get("Cost")), 0.0), 2
+                ),
+                fixed_cost=final_fixed,
+                notes=str(patch_payload.get("Notes", row.get("Notes") or "")),
+                changes_applied=changes,
+            )
+        finally:
+            if checked_out:
+                try:
+                    self._request("POST", "/Draft/checkIn(true)")
+                except Exception as checkin_exc:
+                    logger.error(
+                        "Error ejecutando checkIn(true) en Project Online: %s",
+                        checkin_exc,
+                    )
+
+    def manage_task_links(
+        self,
+        *,
+        predecesora_id: int | None = None,
+        sucesora_id: int | None = None,
+        tipo_vinculo: str = "FC",
+        retardo_dias: float = 0.0,
+        accion: Literal["vincular", "eliminar"] = "vincular",
+        vinculos: list[dict[str, Any] | TaskLinkOperationInput] | None = None,
+        reemplazar_predecesoras_existentes: bool = False,
+    ) -> ManageTaskLinksResult:
+        """Gestiona vínculos ``FC/CC/FF/CF`` y lags en ``/Draft/TaskLinks`` de Project Online."""
+        links, replace_existing = validate_manage_task_links_request(
+            predecesora_id=predecesora_id,
+            sucesora_id=sucesora_id,
+            tipo_vinculo=tipo_vinculo,
+            retardo_dias=retardo_dias,
+            accion=accion,
+            vinculos=vinculos,
+            reemplazar_predecesoras_existentes=reemplazar_predecesoras_existentes,
+        )
+
+        dep_type_map: dict[str, int] = {
+            "FF": PJ_LINK_FINISH_TO_FINISH,
+            "FS": PJ_LINK_FINISH_TO_START,
+            "SF": PJ_LINK_START_TO_FINISH,
+            "SS": PJ_LINK_START_TO_START,
+        }
+
+        checked_out = False
+        try:
+            self._request("POST", "/checkOut()")
+            checked_out = True
+
+            raw_tasks = self._extract_odata_results(self._request("GET", "/Draft/Tasks"))
+            indexed_tasks = [
+                (int(it.get("TaskIndex") or it.get("InternalId") or idx), it)
+                for idx, it in enumerate(raw_tasks, start=1)
+            ]
+            row_by_id = {tid: row for tid, row in indexed_tasks}
+            guid_by_id = {tid: str(row.get("Id") or "") for tid, row in indexed_tasks}
+            ancestors_of = self._build_csom_ancestors_map(indexed_tasks)
+
+            for link in links:
+                if link.predecesora_id not in row_by_id or not guid_by_id.get(link.predecesora_id):
+                    raise TaskNotFoundError(link.predecesora_id)
+                if link.sucesora_id not in row_by_id or not guid_by_id.get(link.sucesora_id):
+                    raise TaskNotFoundError(link.sucesora_id)
+                if (
+                    link.predecesora_id in ancestors_of.get(link.sucesora_id, set())
+                    or link.sucesora_id in ancestors_of.get(link.predecesora_id, set())
+                ):
+                    raise MSProjectAdapterError(
+                        f"No se puede vincular una tarea resumen con una de sus descendientes "
+                        f"({link.predecesora_id} -> {link.sucesora_id}).",
+                        error_code="hierarchy_dependency_not_allowed",
+                    )
+
+            try:
+                raw_links = self._extract_odata_results(
+                    self._request("GET", "/Draft/TaskLinks")
+                )
+            except ProjectOnlineCSOMError as exc:
+                if exc.details.get("http_status") == 404:
+                    raw_links = self._extract_odata_results(self._request("GET", "/TaskLinks"))
+                else:
+                    raise
+
+            existing_links_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+            for lk in raw_links:
+                s_guid = str(lk.get("StartId") or "")
+                e_guid = str(lk.get("EndId") or "")
+                if s_guid and e_guid:
+                    existing_links_by_pair[(s_guid, e_guid)] = dict(lk)
+
+            replaced_successors: list[int] = []
+            if replace_existing:
+                seen_succs: list[int] = []
+                for link in links:
+                    if link.accion == "vincular" and link.sucesora_id not in seen_succs:
+                        seen_succs.append(link.sucesora_id)
+                for succ_id in seen_succs:
+                    succ_guid = guid_by_id[succ_id]
+                    to_delete = [
+                        pair
+                        for pair in existing_links_by_pair
+                        if pair[1] == succ_guid
+                    ]
+                    for pair in to_delete:
+                        lk_obj = existing_links_by_pair.pop(pair)
+                        lk_id = str(lk_obj.get("Id") or "")
+                        if lk_id:
+                            self._request("DELETE", f"/Draft/TaskLinks('{lk_id}')")
+                    replaced_successors.append(succ_id)
+
+            items: list[AppliedTaskLinkItem] = []
+            for link in links:
+                pred_guid = guid_by_id[link.predecesora_id]
+                succ_guid = guid_by_id[link.sucesora_id]
+                pred_name = str(row_by_id[link.predecesora_id].get("Name") or "")
+                succ_name = str(row_by_id[link.sucesora_id].get("Name") or "")
+
+                dep_type = dep_type_map[link.tipo_vinculo]
+                lag_mins = round(float(link.retardo_dias) * 8.0 * 60.0, 2)
+                lag_tenths = int(round(float(link.retardo_dias) * 8.0 * 600.0))
+                existing_lk = existing_links_by_pair.get((pred_guid, succ_guid))
+
+                action_performed: Literal["created", "updated", "removed", "not_found_noop"]
+                if link.accion == "eliminar":
+                    if existing_lk is not None:
+                        lk_id = str(existing_lk.get("Id") or "")
+                        self._request("DELETE", f"/Draft/TaskLinks('{lk_id}')")
+                        existing_links_by_pair.pop((pred_guid, succ_guid), None)
+                        action_performed = "removed"
+                    else:
+                        action_performed = "not_found_noop"
+                else:
+                    if existing_lk is not None:
+                        lk_id = str(existing_lk.get("Id") or "")
+                        self._request(
+                            "PATCH",
+                            f"/Draft/TaskLinks('{lk_id}')",
+                            payload={
+                                "DependencyType": dep_type,
+                                "LinkLag": lag_tenths,
+                            },
+                        )
+                        existing_lk["DependencyType"] = dep_type
+                        existing_lk["LinkLag"] = lag_tenths
+                        action_performed = "updated"
+                    else:
+                        new_lk_id = str(uuid.uuid4())
+                        self._request(
+                            "POST",
+                            "/Draft/TaskLinks/add",
+                            payload={
+                                "Id": new_lk_id,
+                                "StartId": pred_guid,
+                                "EndId": succ_guid,
+                                "DependencyType": dep_type,
+                                "LinkLag": lag_tenths,
+                            },
+                        )
+                        existing_links_by_pair[(pred_guid, succ_guid)] = {
+                            "Id": new_lk_id,
+                            "StartId": pred_guid,
+                            "EndId": succ_guid,
+                            "DependencyType": dep_type,
+                            "LinkLag": lag_tenths,
+                        }
+                        action_performed = "created"
+
+                id_by_guid_local = {g: tid for tid, g in guid_by_id.items()}
+                tokens: list[str] = []
+                for (s_g, e_g), lk_data in existing_links_by_pair.items():
+                    if e_g != succ_guid:
+                        continue
+                    p_tid = id_by_guid_local.get(s_g, s_g)
+                    dt_str = self._map_csom_dependency_type(lk_data.get("DependencyType"))
+                    lt_raw = lk_data.get("LinkLag") or 0
+                    lt_days = round(float(lt_raw) / (600.0 * 8.0), 2)
+                    if dt_str == "FS" and abs(lt_days) < 1e-6:
+                        tokens.append(str(p_tid))
+                    else:
+                        lag_txt = f"{lt_days:+g}d" if abs(lt_days) >= 1e-6 else ""
+                        tokens.append(f"{p_tid}{dt_str}{lag_txt}")
+
+                items.append(
+                    AppliedTaskLinkItem(
+                        predecesora_id=link.predecesora_id,
+                        predecesora_name=pred_name,
+                        sucesora_id=link.sucesora_id,
+                        sucesora_name=succ_name,
+                        link_type=link.tipo_vinculo,
+                        link_type_es=link.tipo_vinculo_es,
+                        lag_days=link.retardo_dias,
+                        lag_minutes=lag_mins,
+                        action_performed=action_performed,
+                        successor_predecessors=",".join(tokens),
+                    )
+                )
+
+            self._request("POST", "/Draft/publish(true)")
+            return ManageTaskLinksResult(
+                project_name=self.config.project_id,
+                links_processed=len(items),
+                replaced_existing_on_successors=replaced_successors,
+                items=items,
+            )
+        finally:
+            if checked_out:
+                try:
+                    self._request("POST", "/Draft/checkIn(true)")
+                except Exception as checkin_exc:
+                    logger.error(
+                        "Error ejecutando checkIn(true) en Project Online: %s",
+                        checkin_exc,
+                    )
+
+    def assign_equipment_to_tasks(
+        self,
+        *,
+        tarea_id: int | None = None,
+        nombre_tarea: str | None = None,
+        tareas_ids: list[int] | None = None,
+        recurso_id: int | None = None,
+        nombre_recurso: str | None = None,
+        tipo_recurso: Literal["trabajo", "material", "coste"] = "trabajo",
+        unidades: float = 1.0,
+        grupo: str | None = None,
+        etiqueta_material: str | None = None,
+        tarifa_estandar: float | None = None,
+        tarifa_horas_extra: float | None = None,
+        coste_por_uso: float | None = None,
+        unidades_maximas: float | None = None,
+        coste_asignacion: float | None = None,
+        equipos: list[dict[str, Any] | EquipmentSpecInput] | None = None,
+        crear_si_no_existe: bool = True,
+        actualizar_tarifa_si_existe: bool = False,
+        modo_si_ya_asignado: Literal["actualizar", "omitir", "error"] = "actualizar",
+    ) -> AssignEquipmentResult:
+        """Crea recursos/equipos si faltan y los asigna en Project Online vía Draft API."""
+        req = validate_assign_equipment_request(
+            tarea_id=tarea_id,
+            nombre_tarea=nombre_tarea,
+            tareas_ids=tareas_ids,
+            recurso_id=recurso_id,
+            nombre_recurso=nombre_recurso,
+            tipo_recurso=tipo_recurso,
+            unidades=unidades,
+            grupo=grupo,
+            etiqueta_material=etiqueta_material,
+            tarifa_estandar=tarifa_estandar,
+            tarifa_horas_extra=tarifa_horas_extra,
+            coste_por_uso=coste_por_uso,
+            unidades_maximas=unidades_maximas,
+            coste_asignacion=coste_asignacion,
+            equipos=equipos,
+            crear_si_no_existe=crear_si_no_existe,
+            actualizar_tarifa_si_existe=actualizar_tarifa_si_existe,
+            modo_si_ya_asignado=modo_si_ya_asignado,
+        )
+
+        checked_out = False
+        try:
+            self._request("POST", "/checkOut()")
+            checked_out = True
+
+            has_task_targets = bool(req.tareas_ids) or (req.nombre_tarea is not None)
+            target_tasks: list[tuple[int, dict[str, Any]]] = []
+            if has_task_targets:
+                raw_tasks = self._extract_odata_results(self._request("GET", "/Draft/Tasks"))
+                indexed_tasks = [
+                    (int(it.get("TaskIndex") or it.get("InternalId") or idx), it)
+                    for idx, it in enumerate(raw_tasks, start=1)
+                ]
+                seen_target_ids: set[int] = set()
+                for tid in req.tareas_ids:
+                    t_num, row = self._resolve_csom_task_row(indexed_tasks, tarea_id=tid)
+                    if t_num not in seen_target_ids:
+                        seen_target_ids.add(t_num)
+                        target_tasks.append((t_num, row))
+                if req.nombre_tarea is not None and req.tarea_id is None:
+                    t_num, row = self._resolve_csom_task_row(
+                        indexed_tasks, nombre_tarea=req.nombre_tarea
+                    )
+                    if t_num not in seen_target_ids:
+                        seen_target_ids.add(t_num)
+                        target_tasks.append((t_num, row))
+
+                for t_num, row in target_tasks:
+                    if bool(row.get("IsSummary", False)):
+                        raise MSProjectAdapterError(
+                            f"No se pueden asignar equipos directamente a la tarea resumen ID "
+                            f"{t_num} ('{row.get('Name', '')}').",
+                            error_code="cannot_assign_resource_to_summary",
+                        )
+
+            try:
+                raw_resources = self._extract_odata_results(
+                    self._request("GET", "/Draft/ProjectResources")
+                )
+            except ProjectOnlineCSOMError as exc:
+                if exc.details.get("http_status") == 404:
+                    raw_resources = self._extract_odata_results(
+                        self._request("GET", "/Resources")
+                    )
+                else:
+                    raise
+
+            indexed_resources: list[tuple[int, dict[str, Any]]] = [
+                (int(r.get("ResourceIndex") or r.get("InternalId") or idx), r)
+                for idx, r in enumerate(raw_resources, start=1)
+            ]
+
+            raw_assignments: list[dict[str, Any]] = []
+            if target_tasks:
+                try:
+                    raw_assignments = self._extract_odata_results(
+                        self._request("GET", "/Draft/Assignments")
+                    )
+                except ProjectOnlineCSOMError as exc:
+                    if exc.details.get("http_status") == 404:
+                        raw_assignments = self._extract_odata_results(
+                            self._request("GET", "/Assignments")
+                        )
+                    else:
+                        raise
+
+            asg_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+            for asg in raw_assignments:
+                tg = str(asg.get("TaskId") or "")
+                rg = str(asg.get("ResourceId") or "")
+                if tg and rg:
+                    asg_by_pair[(tg, rg)] = dict(asg)
+
+            def _lookup_csom_res(
+                spec: EquipmentSpecInput,
+            ) -> tuple[int, dict[str, Any]] | None:
+                if spec.recurso_id is not None:
+                    for r_num, r_obj in indexed_resources:
+                        if r_num == int(spec.recurso_id):
+                            return r_num, r_obj
+                    raise ResourceNotFoundError(spec.recurso_id)
+                assert spec.nombre_recurso is not None
+                q_norm = _normalize_search_text(spec.nombre_recurso)
+                exact = [
+                    (r_num, r_obj)
+                    for r_num, r_obj in indexed_resources
+                    if _normalize_search_text(str(r_obj.get("Name") or "")) == q_norm
+                ]
+                if exact:
+                    return exact[0]
+                has_catalog_defs = any(
+                    val is not None
+                    for val in (
+                        spec.grupo,
+                        spec.etiqueta_material,
+                        spec.tarifa_estandar,
+                        spec.tarifa_horas_extra,
+                        spec.coste_por_uso,
+                        spec.unidades_maximas,
+                    )
+                )
+                if not req.crear_si_no_existe or not has_catalog_defs:
+                    partial = [
+                        (r_num, r_obj)
+                        for r_num, r_obj in indexed_resources
+                        if q_norm in _normalize_search_text(str(r_obj.get("Name") or ""))
+                    ]
+                    if len(partial) == 1:
+                        return partial[0]
+                    if len(partial) > 1:
+                        raise MSProjectAdapterError(
+                            f"El nombre {spec.nombre_recurso!r} coincide con múltiples recursos.",
+                            error_code="ambiguous_resource_name",
+                        )
+                return None
+
+            planned_res: list[tuple[EquipmentSpecInput, tuple[int, dict[str, Any]] | None]] = []
+            for spec in req.equipos:
+                found = _lookup_csom_res(spec)
+                if found is None and not req.crear_si_no_existe:
+                    raise ResourceNotFoundError(
+                        spec.recurso_id
+                        if spec.recurso_id is not None
+                        else str(spec.nombre_recurso)
+                    )
+                if found is not None and req.modo_si_ya_asignado == "error":
+                    r_num, r_obj = found
+                    r_guid = str(r_obj.get("Id") or "")
+                    for t_num, t_row in target_tasks:
+                        t_guid = str(t_row.get("Id") or "")
+                        if (t_guid, r_guid) in asg_by_pair:
+                            raise MSProjectAdapterError(
+                                f"El recurso ID {r_num} ya está asignado a la tarea ID {t_num}.",
+                                error_code="resource_already_assigned",
+                            )
+                planned_res.append((spec, found))
+
+            resolved_resources: list[tuple[EquipmentSpecInput, int, str, Literal["trabajo", "material", "coste"], EnsureResourceInfo]] = []
+            resources_created_count = 0
+
+            for spec, found in planned_res:
+                created = False
+                catalog_updated = False
+                if found is None:
+                    assert spec.nombre_recurso is not None
+                    res_guid = str(uuid.uuid4())
+                    pj_rtype = {
+                        "trabajo": PJ_RESOURCE_TYPE_WORK,
+                        "material": PJ_RESOURCE_TYPE_MATERIAL,
+                        "coste": PJ_RESOURCE_TYPE_COST,
+                    }[spec.tipo_recurso]
+                    res_payload: dict[str, Any] = {
+                        "Id": res_guid,
+                        "Name": spec.nombre_recurso,
+                        "ResourceType": pj_rtype,
+                    }
+                    if spec.grupo is not None:
+                        res_payload["Group"] = spec.grupo
+                    if spec.tipo_recurso == "material" and spec.etiqueta_material is not None:
+                        res_payload["MaterialLabel"] = spec.etiqueta_material
+                    if spec.tipo_recurso == "trabajo" and spec.unidades_maximas is not None:
+                        res_payload["MaximumCapacity"] = float(spec.unidades_maximas)
+                    if spec.tipo_recurso in ("trabajo", "material") and spec.tarifa_estandar is not None:
+                        res_payload["StandardRate"] = float(spec.tarifa_estandar)
+                    if spec.tipo_recurso == "trabajo" and spec.tarifa_horas_extra is not None:
+                        res_payload["OvertimeRate"] = float(spec.tarifa_horas_extra)
+                    if spec.tipo_recurso in ("trabajo", "material") and spec.coste_por_uso is not None:
+                        res_payload["CostPerUse"] = float(spec.coste_por_uso)
+
+                    created_res = self._extract_odata_entity(
+                        self._request("POST", "/Draft/ProjectResources/add", payload=res_payload)
+                    )
+                    eff_rguid = str(created_res.get("Id") or res_guid)
+                    next_rnum = max((n for n, _ in indexed_resources), default=0) + 1
+                    eff_rnum = int(
+                        created_res.get("ResourceIndex")
+                        or created_res.get("InternalId")
+                        or next_rnum
+                    )
+                    merged_res = {**res_payload, **created_res, "Id": eff_rguid}
+                    indexed_resources.append((eff_rnum, merged_res))
+                    res_type = spec.tipo_recurso
+                    r_obj = merged_res
+                    r_num = eff_rnum
+                    created = True
+                    resources_created_count += 1
+                else:
+                    r_num, r_obj = found
+                    eff_rguid = str(r_obj.get("Id") or "")
+                    res_type = _map_resource_type(r_obj.get("ResourceType"))
+                    if req.actualizar_tarifa_si_existe:
+                        patch_res: dict[str, Any] = {}
+                        if spec.grupo is not None:
+                            patch_res["Group"] = spec.grupo
+                        if res_type == "material" and spec.etiqueta_material is not None:
+                            patch_res["MaterialLabel"] = spec.etiqueta_material
+                        if res_type == "trabajo" and spec.unidades_maximas is not None:
+                            patch_res["MaximumCapacity"] = float(spec.unidades_maximas)
+                        if res_type in ("trabajo", "material") and spec.tarifa_estandar is not None:
+                            patch_res["StandardRate"] = float(spec.tarifa_estandar)
+                        if res_type == "trabajo" and spec.tarifa_horas_extra is not None:
+                            patch_res["OvertimeRate"] = float(spec.tarifa_horas_extra)
+                        if res_type in ("trabajo", "material") and spec.coste_por_uso is not None:
+                            patch_res["CostPerUse"] = float(spec.coste_por_uso)
+                        if patch_res:
+                            self._request(
+                                "PATCH",
+                                f"/Draft/ProjectResources('{eff_rguid}')",
+                                payload=patch_res,
+                            )
+                            r_obj = {**r_obj, **patch_res}
+                            catalog_updated = True
+
+                std_rate_val, _ = (
+                    _parse_rate_value(r_obj.get("StandardRate"))
+                    if res_type in ("trabajo", "material")
+                    else (None, None)
+                )
+                cpu_val, _ = (
+                    _parse_rate_value(r_obj.get("CostPerUse"))
+                    if res_type in ("trabajo", "material")
+                    else (None, None)
+                )
+                max_u_val = (
+                    round(_safe_units(r_obj.get("MaximumCapacity"), 1.0), 4)
+                    if res_type == "trabajo"
+                    else None
+                )
+                info = EnsureResourceInfo(
+                    resource_id=r_num,
+                    unique_id=eff_rguid or r_num,
+                    name=str(r_obj.get("Name") or spec.nombre_recurso or ""),
+                    resource_type=res_type,
+                    created=created,
+                    catalog_updated=catalog_updated,
+                    group=str(r_obj.get("Group") or ""),
+                    material_label=(
+                        str(r_obj.get("MaterialLabel") or "")
+                        if res_type == "material"
+                        else ""
+                    ),
+                    max_units=max_u_val,
+                    standard_rate=std_rate_val,
+                    cost_per_use=cpu_val,
+                )
+                resolved_resources.append((spec, r_num, eff_rguid, res_type, info))
+
+            applied_assignments: list[AppliedEquipmentAssignmentItem] = []
+            assignments_created_count = 0
+            assignments_updated_count = 0
+
+            for t_num, t_row in target_tasks:
+                t_guid = str(t_row.get("Id") or "")
+                t_name = str(t_row.get("Name") or "")
+                for spec, r_num, r_guid, res_type, info in resolved_resources:
+                    existing_asg = asg_by_pair.get((t_guid, r_guid))
+                    action_performed: Literal["assigned", "updated", "skipped"]
+                    eff_units = float(spec.unidades) if res_type in ("trabajo", "material") else 1.0
+                    asg_cost = float(spec.coste_asignacion or 0.0)
+
+                    if existing_asg is not None:
+                        if req.modo_si_ya_asignado == "omitir":
+                            action_performed = "skipped"
+                            eff_units = (
+                                round(_safe_units(existing_asg.get("ResourceCapacity") or existing_asg.get("Units"), 1.0), 4)
+                                if res_type in ("trabajo", "material")
+                                else 1.0
+                            )
+                            asg_cost = round(_safe_float(existing_asg.get("Cost"), 0.0), 2)
+                        else:
+                            patch_asg: dict[str, Any] = {}
+                            if res_type in ("trabajo", "material"):
+                                patch_asg["ResourceCapacity"] = eff_units
+                            if spec.coste_asignacion is not None:
+                                patch_asg["Cost"] = asg_cost
+                            asg_id = str(existing_asg.get("Id") or "")
+                            self._request(
+                                "PATCH", f"/Draft/Assignments('{asg_id}')", payload=patch_asg
+                            )
+                            action_performed = "updated"
+                            assignments_updated_count += 1
+                    else:
+                        asg_guid = str(uuid.uuid4())
+                        asg_payload: dict[str, Any] = {
+                            "Id": asg_guid,
+                            "TaskId": t_guid,
+                            "ResourceId": r_guid,
+                        }
+                        if res_type in ("trabajo", "material"):
+                            asg_payload["ResourceCapacity"] = eff_units
+                        if spec.coste_asignacion is not None:
+                            asg_payload["Cost"] = asg_cost
+                        self._request("POST", "/Draft/Assignments/add", payload=asg_payload)
+                        asg_by_pair[(t_guid, r_guid)] = asg_payload
+                        action_performed = "assigned"
+                        assignments_created_count += 1
+
+                    applied_assignments.append(
+                        AppliedEquipmentAssignmentItem(
+                            task_id=t_num,
+                            task_name=t_name,
+                            resource_id=r_num,
+                            resource_name=info.name,
+                            resource_type=res_type,
+                            units=eff_units,
+                            units_pct=round(eff_units * 100.0, 2),
+                            work_hours=0.0,
+                            assignment_cost=round(asg_cost, 2),
+                            action_performed=action_performed,
+                        )
+                    )
+
+            self._request("POST", "/Draft/publish(true)")
+            return AssignEquipmentResult(
+                project_name=self.config.project_id,
+                resources_created_count=resources_created_count,
+                assignments_created_count=assignments_created_count,
+                assignments_updated_count=assignments_updated_count,
+                resources=[info for _, _, _, _, info in resolved_resources],
+                assignments=applied_assignments,
             )
         finally:
             if checked_out:

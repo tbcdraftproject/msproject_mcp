@@ -125,6 +125,10 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 "crear_tarea_ms_project",
                 "crear_hito_ms_project",
                 "crear_tarea_resumen_ms_project",
+                "actualizar_avance_tareas_ms_project",
+                "modificar_tarea_ms_project",
+                "vincular_tareas_ms_project",
+                "asignar_equipos_ms_project",
                 "generar_informe_estado_proyecto",
                 "analizar_ruta_critica",
                 "generar_informe_evolucion_produccion_mensual",
@@ -201,6 +205,45 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             assert resumen_payload["status"] == "pending_confirmation"
             assert resumen_payload["proposed_action"]["operation"] == "create_summary_task"
             assert resumen_payload["proposed_action"]["is_summary"] is True
+
+            for mut_tool, mut_args, expected_op in [
+                (
+                    "actualizar_avance_tareas_ms_project",
+                    {"tarea_id": 2, "porcentaje_completado": 100.0, "confirmado": False},
+                    "update_task_progress",
+                ),
+                (
+                    "modificar_tarea_ms_project",
+                    {"tarea_id": 3, "duracion_dias": 18.0, "confirmado": False},
+                    "update_task",
+                ),
+                (
+                    "vincular_tareas_ms_project",
+                    {
+                        "predecesora_id": 2,
+                        "sucesora_id": 3,
+                        "tipo_vinculo": "CC",
+                        "retardo_dias": 3.0,
+                        "confirmado": False,
+                    },
+                    "manage_task_links",
+                ),
+                (
+                    "asignar_equipos_ms_project",
+                    {
+                        "tarea_id": 3,
+                        "nombre_recurso": "Retroexcavadora CAT",
+                        "tarifa_estandar": 65.0,
+                        "confirmado": False,
+                    },
+                    "assign_equipment",
+                ),
+            ]:
+                mut_res = await session.call_tool(mut_tool, arguments=mut_args)
+                mut_payload = json.loads(mut_res.content[0].text)
+                assert mut_payload["status"] == "pending_confirmation"
+                assert mut_payload["requires_user_confirmation"] is True
+                assert mut_payload["proposed_action"]["operation"] == expected_op
 
             # Sin COM activo, todas las herramientas MS Project devuelven JSON de error limpio
             for tool_name, tool_args in [

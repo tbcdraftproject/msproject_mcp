@@ -123,6 +123,38 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "predecesora_id": None,
         "confirmado": False,
     },
+    "actualizar_avance_tareas_ms_project": {
+        "tarea_id": 2,
+        "porcentaje_completado": 100.0,
+        "inicio_real": None,
+        "fin_real": None,
+        "confirmado": False,
+    },
+    "modificar_tarea_ms_project": {
+        "tarea_id": 3,
+        "duracion_dias": 18.0,
+        "notas": "Ajuste de rendimiento",
+        "modo_notas": "anadir",
+        "confirmado": False,
+    },
+    "vincular_tareas_ms_project": {
+        "predecesora_id": 2,
+        "sucesora_id": 3,
+        "tipo_vinculo": "CC",
+        "retardo_dias": 3.0,
+        "accion": "vincular",
+        "confirmado": False,
+    },
+    "asignar_equipos_ms_project": {
+        "tarea_id": 3,
+        "nombre_recurso": "Retroexcavadora CAT",
+        "tipo_recurso": "trabajo",
+        "unidades": 1.0,
+        "grupo": "Maquinaria",
+        "tarifa_estandar": 65.0,
+        "crear_si_no_existe": True,
+        "confirmado": False,
+    },
 }
 
 
@@ -699,6 +731,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button class="chip-btn" onclick="useSuggestion('Muéstrame los equipos asociados a las tareas del proyecto y a la ruta crítica, detallando tarifas y costes de cada equipo.')">🚜 Equipos asociados y costes</button>
       <button class="chip-btn" onclick="useSuggestion('Calcula en la hoja PBL la partida C301c1a con rendimiento 15 ud/día y prepara su creación en MS Project.')">🧱 Calcular partida + crear tarea</button>
       <button class="chip-btn" onclick="useSuggestion('Crea una tarea resumen llamada Capítulo Pruebas con una tarea normal Pruebas de carga (3 días), un hito final Hito: Puesta en marcha y vincula ambas.')">🏁 Crear resumen + hito</button>
+      <button class="chip-btn" onclick="useSuggestion('Marca la tarea 2 como completada al 100% y cambia el vínculo entre las tareas 2 y 3 a tipo CC con 3 días de retardo.')">✅ Actualizar avance + vínculo CC</button>
+      <button class="chip-btn" onclick="useSuggestion('Crea el recurso Retroexcavadora CAT a 65 EUR/h en el grupo Maquinaria y asígnalo a la tarea 3 con 1 unidad.')">🛠️ Crear y asignar equipo</button>
     </div>
 
     <div id="chatMessages" class="chat-messages">
@@ -924,7 +958,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           actions.className = "hitl-actions";
           const approveBtn = document.createElement("button");
           approveBtn.className = "approve";
-          approveBtn.textContent = "Confirmar y crear en MS Project";
+          approveBtn.textContent = "Confirmar y aplicar en MS Project";
           const cancelBtn = document.createElement("button");
           cancelBtn.className = "danger";
           cancelBtn.textContent = "Cancelar";
@@ -976,22 +1010,37 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       if (data.status === "ok" && data.decision === "approved") {
         const out = data.output || {};
         if (out.status === "ok") {
-          let label = "Tarea creada en MS Project";
-          if (out.is_milestone || out.task_type === "hito") {
-            label = "Hito creado en MS Project";
-          } else if (out.is_summary || out.task_type === "resumen") {
-            const subCount = Array.isArray(out.created_subtasks) ? out.created_subtasks.length : 0;
-            const grpCount = Array.isArray(out.grouped_existing_task_ids) ? out.grouped_existing_task_ids.length : 0;
-            const parts = [];
-            if (subCount > 0) parts.push(`${subCount} subtarea(s)`);
-            if (grpCount > 0) parts.push(`${grpCount} existente(s) agrupada(s)`);
-            label = parts.length > 0
-              ? `Tarea resumen creada en MS Project (${parts.join(", ")})`
-              : "Tarea resumen creada en MS Project";
+          let summaryText = "";
+          if (Array.isArray(out.updated_tasks)) {
+            summaryText = `Avance actualizado en ${out.updated_count ?? out.updated_tasks.length} tarea(s) de MS Project`;
+          } else if (Array.isArray(out.changes_applied)) {
+            summaryText = `Tarea modificada en MS Project (ID ${out.task_id}): ${out.name || ""} [${out.changes_applied.join(", ")}]`;
+          } else if (typeof out.links_processed === "number") {
+            summaryText = `Vínculos procesados en MS Project: ${out.links_processed} operación(es)`;
+          } else if (Array.isArray(out.assignments) || Array.isArray(out.resources)) {
+            const resNew = out.resources_created_count ?? 0;
+            const asgNew = out.assignments_created_count ?? 0;
+            const asgUpd = out.assignments_updated_count ?? 0;
+            summaryText = `Equipos aplicados en MS Project (${resNew} recurso(s) nuevo(s), ${asgNew} asignación(es) nueva(s), ${asgUpd} actualizada(s))`;
+          } else {
+            let label = "Tarea creada en MS Project";
+            if (out.is_milestone || out.task_type === "hito") {
+              label = "Hito creado en MS Project";
+            } else if (out.is_summary || out.task_type === "resumen") {
+              const subCount = Array.isArray(out.created_subtasks) ? out.created_subtasks.length : 0;
+              const grpCount = Array.isArray(out.grouped_existing_task_ids) ? out.grouped_existing_task_ids.length : 0;
+              const parts = [];
+              if (subCount > 0) parts.push(`${subCount} subtarea(s)`);
+              if (grpCount > 0) parts.push(`${grpCount} existente(s) agrupada(s)`);
+              label = parts.length > 0
+                ? `Tarea resumen creada en MS Project (${parts.join(", ")})`
+                : "Tarea resumen creada en MS Project";
+            }
+            summaryText = `${label} (ID ${out.task_id}): ${out.name || ""}`;
           }
-          cardEl.innerHTML = `<strong style="color:#4ade80;">${escapeHtml(label)} (ID ${escapeHtml(out.task_id)}): ${escapeHtml(out.name)}</strong>`;
+          cardEl.innerHTML = `<strong style="color:#4ade80;">${escapeHtml(summaryText)}</strong>`;
         } else {
-          cardEl.innerHTML = `<strong style="color:#f87171;">Error al crear tarea: ${escapeHtml(out.message || JSON.stringify(out))}</strong>`;
+          cardEl.innerHTML = `<strong style="color:#f87171;">Error al aplicar acción: ${escapeHtml(out.message || JSON.stringify(out))}</strong>`;
         }
       } else {
         cardEl.innerHTML = `<span style="color:#fde68a;">Acción cancelada por el usuario (no se modificó Microsoft Project).</span>`;
