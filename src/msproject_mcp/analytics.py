@@ -11,6 +11,7 @@ from __future__ import annotations
 import calendar
 import csv
 import heapq
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -2203,5 +2204,109 @@ def build_equipment_costs_report(
         equipment_summary=equipment_summary,
         tasks_breakdown=breakdown_rows,
     )
+
+
+# ---------------------------------------------------------------------------
+# Utilidades compartidas de Trazabilidad CBS-WBS en Notas de Tareas
+# ---------------------------------------------------------------------------
+
+CBS_TRACE_MARKER = "[CBS_TRACE:"
+_LEGACY_BC3_CODE_RE = re.compile(r"\bBC3\s+([A-Za-z0-9_.\-#]+)")
+
+
+def build_cbs_trace_tag(
+    *,
+    ee_code: str,
+    cbs_account: str | None,
+    criterion: str,
+    relation: str,
+    bac: float,
+    pem: float,
+    partida_codes: list[str],
+    partidas_total_count: int | None = None,
+    zone: str | None = None,
+    governing_code: str | None = None,
+) -> str:
+    """Construye la etiqueta estructurada ``[CBS_TRACE:{...}]`` para ``Task.Notes``."""
+    unique_codes: list[str] = []
+    seen: set[str] = set()
+    for raw_code in partida_codes:
+        c = str(raw_code or "").strip()
+        if c and c not in seen:
+            seen.add(c)
+            unique_codes.append(c)
+
+    payload: dict[str, Any] = {
+        "ee_code": str(ee_code),
+        "cbs_account": cbs_account,
+        "criterion": str(criterion),
+        "relation": str(relation),
+        "bac": round(float(bac), 2),
+        "pem": round(float(pem), 2),
+        "partidas_count": int(
+            partidas_total_count if partidas_total_count is not None else len(unique_codes)
+        ),
+        "codes": unique_codes[:40],
+    }
+    if zone:
+        payload["zone"] = str(zone)
+    if governing_code:
+        payload["governing_code"] = str(governing_code)
+
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return f"{CBS_TRACE_MARKER}{serialized}]"
+
+
+def append_cbs_trace_to_notes(human_notes: str, **trace_kwargs: Any) -> str:
+    """Combina texto legible humano con la etiqueta ``[CBS_TRACE:{...}]``."""
+    tag = build_cbs_trace_tag(**trace_kwargs)
+    clean_notes = str(human_notes or "").strip()
+    if not clean_notes:
+        return tag
+    return f"{clean_notes}\n{tag}"
+
+
+def parse_cbs_trace_from_notes(notes: str | None) -> dict[str, Any] | None:
+    """Extrae la metadata CBS-WBS desde ``Task.Notes`` (con fallback a formato BC3 heredado)."""
+    text = str(notes or "")
+    if not text.strip():
+        return None
+
+    idx = text.find(CBS_TRACE_MARKER)
+    if idx != -1:
+        json_start = idx + len(CBS_TRACE_MARKER)
+        end_idx = text.find("}]", json_start)
+        if end_idx != -1:
+            candidate = text[json_start : end_idx + 1]
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    raw_codes = parsed.get("codes")
+                    codes = (
+                        [str(c) for c in raw_codes if str(c).strip()]
+                        if isinstance(raw_codes, list)
+                        else []
+                    )
+                    parsed["codes"] = codes
+                    parsed["partidas_count"] = int(
+                        parsed.get("partidas_count") or len(codes)
+                    )
+                    return parsed
+            except (ValueError, TypeError):
+                pass
+
+    legacy_match = _LEGACY_BC3_CODE_RE.search(text)
+    if legacy_match:
+        code = legacy_match.group(1).strip()
+        return {
+            "ee_code": code,
+            "cbs_account": code,
+            "criterion": "legacy_bc3",
+            "relation": "individual",
+            "partidas_count": 1,
+            "codes": [code],
+        }
+    return None
+
 
 

@@ -52,6 +52,7 @@ from msproject_mcp.analytics import (
     iter_month_buckets,
     iter_week_buckets,
     normalize_search_text,
+    parse_cbs_trace_from_notes,
     parse_project_date,
     parse_project_datetime,
     prorate_tasks_to_months,
@@ -109,6 +110,9 @@ class TaskSummary(BaseModel):
     start: str | None = None
     finish: str | None = None
     predecessors: str = ""
+    cbs_account: str | None = None
+    condensed_partidas_count: int = 0
+    condensed_partida_codes: list[str] = Field(default_factory=list)
 
 
 class SubtaskInput(BaseModel):
@@ -367,6 +371,7 @@ class WbsImportNodeInput(BaseModel):
     duration_days: float = 0.0
     cost: float | None = None
     notes: str | None = None
+    predecessor_codes: list[str] = Field(default_factory=list)
 
 
 class ImportedWbsTaskItem(BaseModel):
@@ -418,6 +423,11 @@ class ProjectStatusReport(BaseModel):
     total_cost: float
     critical_path_count: int
     critical_path_tasks: list[TaskSummary] = Field(default_factory=list)
+    cbs_linked_tasks_count: int = 0
+    total_condensed_partidas_count: int = 0
+    unique_cbs_partida_codes_count: int = 0
+    cbs_traced_cost: float = 0.0
+    critical_path_cbs_codes: list[str] = Field(default_factory=list)
 
 
 class ProjectOnlineConfig(BaseModel):
@@ -1807,6 +1817,12 @@ def validate_wbs_tree_import_request(
             if n_data.get("notes") is not None and str(n_data["notes"]).strip()
             else None
         )
+        raw_preds = n_data.get("predecessor_codes") or []
+        clean_preds: list[str] = []
+        for p_tok in raw_preds:
+            p_clean = str(p_tok or "").strip()
+            if p_clean and p_clean not in clean_preds:
+                clean_preds.append(p_clean)
 
         validated.append(
             WbsImportNodeInput(
@@ -1817,6 +1833,7 @@ def validate_wbs_tree_import_request(
                 duration_days=dur_val,
                 cost=cost_val,
                 notes=clean_notes,
+                predecessor_codes=clean_preds,
             )
         )
 
@@ -1831,6 +1848,52 @@ def validate_wbs_tree_import_request(
                     f"El capítulo resumen '{node.name}' debe ir seguido de al menos un hijo.",
                     error_code="empty_wbs_summary_node",
                 )
+
+    op_nodes_by_code = {
+        node.code: node
+        for node in validated
+        if node.task_type == "normal" and node.code is not None
+    }
+    if any(node.predecessor_codes for node in validated):
+        for node in validated:
+            if not node.predecessor_codes:
+                continue
+            if node.task_type != "normal":
+                raise MSProjectAdapterError(
+                    f"Solo los nodos operativos admiten predecessor_codes ({node.name!r}).",
+                    error_code="invalid_wbs_dependency",
+                )
+            for p_code in node.predecessor_codes:
+                if node.code and p_code == node.code:
+                    raise MSProjectAdapterError(
+                        f"El elemento {node.code!r} no puede depender de sí mismo.",
+                        error_code="wbs_dependency_cycle",
+                    )
+                if p_code not in op_nodes_by_code:
+                    raise MSProjectAdapterError(
+                        f"La predecesora interna {p_code!r} referenciada en {node.name!r} no existe como nodo operativo.",
+                        error_code="missing_wbs_predecessor",
+                    )
+
+        visit_state: dict[str, int] = {}
+
+        def _check_cycle(c_code: str) -> None:
+            st = visit_state.get(c_code, 0)
+            if st == 1:
+                raise MSProjectAdapterError(
+                    f"Se detectó un ciclo de dependencias internas en la red de elementos ({c_code}).",
+                    error_code="wbs_dependency_cycle",
+                )
+            if st == 2:
+                return
+            visit_state[c_code] = 1
+            for p_c in op_nodes_by_code[c_code].predecessor_codes:
+                _check_cycle(p_c)
+            visit_state[c_code] = 2
+
+        for c_code in op_nodes_by_code:
+            if visit_state.get(c_code, 0) == 0:
+                _check_cycle(c_code)
 
     return (
         validated,
@@ -1985,6 +2048,10 @@ class DesktopCOMAdapter:
         raw_pct = _safe_float(_safe_getattr(task, "PercentComplete", 0.0), 0.0)
         raw_cost = _safe_float(_safe_getattr(task, "Cost", 0.0), 0.0)
         raw_preds = _safe_getattr(task, "Predecessors", "")
+        raw_notes = _safe_getattr(task, "Notes", "")
+        cbs_trace = parse_cbs_trace_from_notes(
+            str(raw_notes) if raw_notes is not None else ""
+        )
         return TaskSummary(
             id=int(_safe_getattr(task, "ID", 0)),
             unique_id=_safe_getattr(task, "UniqueID", None),
@@ -2001,6 +2068,13 @@ class DesktopCOMAdapter:
             start=_format_project_date(_safe_getattr(task, "Start", None)),
             finish=_format_project_date(_safe_getattr(task, "Finish", None)),
             predecessors=str(raw_preds) if raw_preds is not None else "",
+            cbs_account=cbs_trace.get("cbs_account") if cbs_trace else None,
+            condensed_partidas_count=(
+                int(cbs_trace.get("partidas_count") or 0) if cbs_trace else 0
+            ),
+            condensed_partida_codes=(
+                list(cbs_trace.get("codes") or []) if cbs_trace else []
+            ),
         )
 
     def list_tasks(self, include_summary: bool = False) -> list[TaskSummary]:
@@ -3370,36 +3444,91 @@ class DesktopCOMAdapter:
             op_indices = [
                 i for i, (n, _) in enumerate(created_records) if n.task_type == "normal"
             ]
+            has_custom_internal_preds = any(
+                bool(created_records[i][0].predecessor_codes) for i in op_indices
+            )
+            op_obj_by_code = {
+                created_records[i][0].code: created_records[i][1]
+                for i in op_indices
+                if created_records[i][0].code
+            }
 
             if pred_task is not None:
-                first_target = (
-                    created_records[op_indices[0]][1]
-                    if op_indices
-                    else created_records[0][1]
-                )
-                _add_link(pred_task, first_target, PJ_LINK_FINISH_TO_START, 0)
-                links_created += 1
+                if has_custom_internal_preds:
+                    root_ops = [
+                        i
+                        for i in op_indices
+                        if not created_records[i][0].predecessor_codes
+                    ] or (op_indices[:1] if op_indices else [0])
+                    for r_idx in root_ops:
+                        _add_link(
+                            pred_task,
+                            created_records[r_idx][1],
+                            PJ_LINK_FINISH_TO_START,
+                            0,
+                        )
+                        links_created += 1
+                else:
+                    first_target = (
+                        created_records[op_indices[0]][1]
+                        if op_indices
+                        else created_records[0][1]
+                    )
+                    _add_link(pred_task, first_target, PJ_LINK_FINISH_TO_START, 0)
+                    links_created += 1
 
-            if vincular_secuencialmente and len(op_indices) > 1:
+            if has_custom_internal_preds:
+                for op_i in op_indices:
+                    op_node, succ_obj = created_records[op_i]
+                    for p_code in op_node.predecessor_codes:
+                        pred_obj = op_obj_by_code.get(p_code)
+                        if pred_obj is not None:
+                            _add_link(pred_obj, succ_obj, pj_type, lag_com_arg)
+                            links_created += 1
+            elif vincular_secuencialmente and len(op_indices) > 1:
                 for pos_i in range(len(op_indices) - 1):
                     prev_obj = created_records[op_indices[pos_i]][1]
                     next_obj = created_records[op_indices[pos_i + 1]][1]
                     _add_link(prev_obj, next_obj, pj_type, lag_com_arg)
                     links_created += 1
 
-            # Enlazar hitos con la última tarea operativa precedente
+            # Enlazar hitos con los nodos operativos sumidero (o último anterior)
             for idx, (node, t_obj) in enumerate(created_records):
                 if node.task_type == "hito":
                     prior_ops = [op_i for op_i in op_indices if op_i < idx]
-                    anchor_idx = prior_ops[-1] if prior_ops else (op_indices[-1] if op_indices else None)
-                    if anchor_idx is not None:
-                        _add_link(
-                            created_records[anchor_idx][1],
-                            t_obj,
-                            PJ_LINK_FINISH_TO_START,
-                            0,
+                    if has_custom_internal_preds and prior_ops:
+                        referenced = {
+                            p_c
+                            for op_i in prior_ops
+                            for p_c in created_records[op_i][0].predecessor_codes
+                        }
+                        sink_ops = [
+                            op_i
+                            for op_i in prior_ops
+                            if (created_records[op_i][0].code or "") not in referenced
+                        ] or [prior_ops[-1]]
+                        for s_idx in sink_ops:
+                            _add_link(
+                                created_records[s_idx][1],
+                                t_obj,
+                                PJ_LINK_FINISH_TO_START,
+                                0,
+                            )
+                            links_created += 1
+                    else:
+                        anchor_idx = (
+                            prior_ops[-1]
+                            if prior_ops
+                            else (op_indices[-1] if op_indices else None)
                         )
-                        links_created += 1
+                        if anchor_idx is not None:
+                            _add_link(
+                                created_records[anchor_idx][1],
+                                t_obj,
+                                PJ_LINK_FINISH_TO_START,
+                                0,
+                            )
+                            links_created += 1
 
             created_items: list[ImportedWbsTaskItem] = []
             summary_cnt = 0
@@ -4894,6 +5023,27 @@ def _aggregate_project_report(
         )
 
     critical_tasks = [t for t in leaf_tasks if t.critical]
+    cbs_linked_tasks = [
+        t
+        for t in leaf_tasks
+        if t.cbs_account or t.condensed_partidas_count > 0 or t.condensed_partida_codes
+    ]
+    total_condensed_partidas = sum(t.condensed_partidas_count for t in leaf_tasks)
+    unique_cbs_codes = {
+        c
+        for t in leaf_tasks
+        for c in (t.condensed_partida_codes or [])
+        if str(c).strip()
+    }
+    cbs_traced_cost = round(sum(t.cost for t in cbs_linked_tasks), 2)
+    critical_cbs_codes: list[str] = []
+    seen_crit_cbs: set[str] = set()
+    for t in critical_tasks:
+        acc = (t.cbs_account or "").strip()
+        if acc and acc not in seen_crit_cbs:
+            seen_crit_cbs.add(acc)
+            critical_cbs_codes.append(acc)
+
     return ProjectStatusReport(
         project_name=project_name,
         hours_per_day=hours_per_day,
@@ -4906,6 +5056,11 @@ def _aggregate_project_report(
         total_cost=total_cost,
         critical_path_count=len(critical_tasks),
         critical_path_tasks=critical_tasks,
+        cbs_linked_tasks_count=len(cbs_linked_tasks),
+        total_condensed_partidas_count=total_condensed_partidas,
+        unique_cbs_partida_codes_count=len(unique_cbs_codes),
+        cbs_traced_cost=cbs_traced_cost,
+        critical_path_cbs_codes=critical_cbs_codes,
     )
 
 
@@ -5120,6 +5275,8 @@ class ProjectOnlineCSOMAdapter:
             guid = str(item.get("Id") or "")
             task_num = int(item.get("TaskIndex") or item.get("InternalId") or idx)
             raw_dur = item.get("Duration", "0d")
+            raw_notes = str(item.get("Notes") or "")
+            cbs_trace = parse_cbs_trace_from_notes(raw_notes)
             summaries.append(
                 TaskSummary(
                     id=task_num,
@@ -5135,6 +5292,13 @@ class ProjectOnlineCSOMAdapter:
                     start=_format_project_date(item.get("Start")),
                     finish=_format_project_date(item.get("Finish")),
                     predecessors=",".join(preds_by_end_guid.get(guid, [])),
+                    cbs_account=cbs_trace.get("cbs_account") if cbs_trace else None,
+                    condensed_partidas_count=(
+                        int(cbs_trace.get("partidas_count") or 0) if cbs_trace else 0
+                    ),
+                    condensed_partida_codes=(
+                        list(cbs_trace.get("codes") or []) if cbs_trace else []
+                    ),
                 )
             )
         return summaries
@@ -6495,19 +6659,64 @@ class ProjectOnlineCSOMAdapter:
                         f"{start_label}{t_en}{lag_txt}"
                     )
 
-            if ext_pred_guid is not None and pred_id is not None:
-                first_idx = op_indices[0] if op_indices else 0
-                _add_csom_link(
-                    ext_pred_guid,
-                    pred_id,
-                    created_records[first_idx][1],
-                    PJ_LINK_FINISH_TO_START,
-                    0,
-                    0.0,
-                    "FS",
+            has_custom_internal_preds = any(
+                bool(created_records[i][0].predecessor_codes) for i in op_indices
+            )
+            guid_by_code = {
+                created_records[i][0].code: (
+                    created_records[i][1],
+                    created_records[i][2],
                 )
+                for i in op_indices
+                if created_records[i][0].code
+            }
 
-            if vincular_secuencialmente and len(op_indices) > 1:
+            if ext_pred_guid is not None and pred_id is not None:
+                if has_custom_internal_preds:
+                    root_ops = [
+                        i
+                        for i in op_indices
+                        if not created_records[i][0].predecessor_codes
+                    ] or (op_indices[:1] if op_indices else [0])
+                    for r_idx in root_ops:
+                        _add_csom_link(
+                            ext_pred_guid,
+                            pred_id,
+                            created_records[r_idx][1],
+                            PJ_LINK_FINISH_TO_START,
+                            0,
+                            0.0,
+                            "FS",
+                        )
+                else:
+                    first_idx = op_indices[0] if op_indices else 0
+                    _add_csom_link(
+                        ext_pred_guid,
+                        pred_id,
+                        created_records[first_idx][1],
+                        PJ_LINK_FINISH_TO_START,
+                        0,
+                        0.0,
+                        "FS",
+                    )
+
+            if has_custom_internal_preds:
+                for op_i in op_indices:
+                    op_node, succ_guid, _ = created_records[op_i]
+                    for p_code in op_node.predecessor_codes:
+                        p_target = guid_by_code.get(p_code)
+                        if p_target is not None:
+                            p_guid, p_id = p_target
+                            _add_csom_link(
+                                p_guid,
+                                p_id,
+                                succ_guid,
+                                dep_type_num,
+                                lag_tenths,
+                                lag_days,
+                                norm_en,
+                            )
+            elif vincular_secuencialmente and len(op_indices) > 1:
                 for pos_i in range(len(op_indices) - 1):
                     _, p_guid, p_id = created_records[op_indices[pos_i]]
                     _, n_guid, _ = created_records[op_indices[pos_i + 1]]
@@ -6524,22 +6733,45 @@ class ProjectOnlineCSOMAdapter:
             for idx, (node, t_guid, _) in enumerate(created_records):
                 if node.task_type == "hito":
                     prior_ops = [op_i for op_i in op_indices if op_i < idx]
-                    anchor_idx = (
-                        prior_ops[-1]
-                        if prior_ops
-                        else (op_indices[-1] if op_indices else None)
-                    )
-                    if anchor_idx is not None:
-                        _, p_guid, p_id = created_records[anchor_idx]
-                        _add_csom_link(
-                            p_guid,
-                            p_id,
-                            t_guid,
-                            PJ_LINK_FINISH_TO_START,
-                            0,
-                            0.0,
-                            "FS",
+                    if has_custom_internal_preds and prior_ops:
+                        referenced = {
+                            p_c
+                            for op_i in prior_ops
+                            for p_c in created_records[op_i][0].predecessor_codes
+                        }
+                        sink_ops = [
+                            op_i
+                            for op_i in prior_ops
+                            if (created_records[op_i][0].code or "") not in referenced
+                        ] or [prior_ops[-1]]
+                        for s_idx in sink_ops:
+                            _, p_guid, p_id = created_records[s_idx]
+                            _add_csom_link(
+                                p_guid,
+                                p_id,
+                                t_guid,
+                                PJ_LINK_FINISH_TO_START,
+                                0,
+                                0.0,
+                                "FS",
+                            )
+                    else:
+                        anchor_idx = (
+                            prior_ops[-1]
+                            if prior_ops
+                            else (op_indices[-1] if op_indices else None)
                         )
+                        if anchor_idx is not None:
+                            _, p_guid, p_id = created_records[anchor_idx]
+                            _add_csom_link(
+                                p_guid,
+                                p_id,
+                                t_guid,
+                                PJ_LINK_FINISH_TO_START,
+                                0,
+                                0.0,
+                                "FS",
+                            )
 
             self._request("POST", "/Draft/publish(true)")
 

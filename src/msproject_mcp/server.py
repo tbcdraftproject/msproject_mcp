@@ -19,6 +19,8 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 
 from msproject_mcp import configure_stderr_logging
+from msproject_mcp.bc3_parser import buscar_en_documento_bc3, parse_bc3_file
+from msproject_mcp.cbs_wbs_condenser import condensar_cbs_a_elementos_ejecucion
 from msproject_mcp.excel_engine import ExcelCalculationEngine
 from msproject_mcp.project_adapter import (
     DesktopCOMAdapter,
@@ -34,30 +36,29 @@ from msproject_mcp.project_adapter import (
     validate_wbs_tree_import_request,
 )
 
+MAX_EXPLICIT_1TO1_PARTIDAS = 15
+
 logger = configure_stderr_logging(logger_name="msproject_mcp.server")
 
 mcp = FastMCP(
     "MSProject_Gemini_Bridge",
     instructions=(
-        "Puente MCP entre Microsoft Project y un motor de cálculo presupuestario "
-        "en Excel (formualizer). Permite explorar la estructura BC3 del presupuesto "
-        "(buscar_presupuesto_excel y recurso project://presupuesto/estructura), calcular "
-        "duraciones/costes en Excel (calcular_parametros_tarea_excel), volcar "
-        "capítulos/subcapítulos o selecciones de partidas BC3 directamente a MS Project "
-        "(importar_capitulo_excel_a_ms_project), analizar en profundidad la ruta crítica "
-        "y holguras CPM (analizar_ruta_critica), obtener los equipos asociados y su desglose "
-        "de tarifas/costes (consultar_equipos_y_costes), generar informes de evolución de "
-        "producción mensual (Curva S con exportación a xlsx/csv/markdown), consultar carga "
-        "de trabajo y sobreasignaciones de recursos, crear tareas normales/resumen/hitos "
-        "(crear_tarea_ms_project, crear_tarea_resumen_ms_project, crear_hito_ms_project), "
-        "actualizar avance real de tareas (actualizar_avance_tareas_ms_project), "
-        "modificar atributos de tareas existentes (modificar_tarea_ms_project), "
-        "gestionar dependencias avanzadas FC/CC/FF/CF con retardos/adelantos "
-        "(vincular_tareas_ms_project), y crear o asignar equipos/materiales/costes "
-        "a tareas (asignar_equipos_ms_project). "
-        "Antes de ejecutar cualquiera de las herramientas de creación, importación BC3 o "
-        "modificación con confirmado=True, solicita primero una vista previa con "
-        "confirmado=False y obtén autorización explícita del usuario."
+        "Puente MCP entre Microsoft Project y motores presupuestarios en Excel "
+        "(formualizer) y FIEBDC-3 (.bc3). Regla Operativa 1: prohíbe el mapeo 1:1 "
+        "masivo de partidas a Tasks.Add(); condensa siempre el presupuesto en "
+        "Elementos de Ejecución mediante `condensar_elementos_ejecucion_ms_project` "
+        "(por subcapítulos, lotes de subcontrata, zonificación o sistemas constructivos, "
+        "calculando D(E_k) en paralelo max o serie sum con trazabilidad [CBS_TRACE]) o "
+        "usa `importar_capitulo_excel_a_ms_project` (condensado por defecto; selección "
+        "acotada <= 15 partidas). Permite explorar presupuestos (`buscar_presupuesto_excel`, "
+        "`analizar_archivo_bc3`, `project://presupuesto/estructura` y "
+        "`project://conocimiento/cbs-wbs-evm`), calcular en memoria (`calcular_parametros_tarea_excel`), "
+        "analizar ruta crítica CPM (`analizar_ruta_critica`), consultar equipos y costes "
+        "(`consultar_equipos_y_costes`), generar Curvas S (`generar_informe_evolucion_produccion_mensual`), "
+        "consultar carga de recursos, crear tareas/resumen/hitos, actualizar avance real, "
+        "modificar atributos, gestionar vínculos FC/CC/FF/CF y asignar equipos. "
+        "Antes de ejecutar cualquier mutación con confirmado=True, solicita primero una "
+        "vista previa con confirmado=False y obtén autorización explícita del usuario."
     ),
 )
 
@@ -196,7 +197,7 @@ def importar_capitulo_excel_a_ms_project(
     codigo_capitulo: str | None = None,
     nombre_capitulo: str | None = None,
     codigos_partidas: list[str] | None = None,
-    modo_desglose: Literal["partidas", "solo_capitulos"] = "partidas",
+    modo_desglose: Literal["solo_capitulos", "partidas"] | None = None,
     conservar_subcapitulos: bool = True,
     incluir_hito_fin_capitulo: bool = True,
     vincular_partidas_secuencialmente: bool = True,
@@ -218,20 +219,21 @@ def importar_capitulo_excel_a_ms_project(
     fecha_inicio: str | None = None,
     confirmado: bool = False,
 ) -> dict[str, Any]:
-    """Puente directo Excel BC3 -> Microsoft Project con cálculo en ``formualizer`` y HITL.
+    """Puente Excel BC3 -> MS Project con condensación CBS-WBS por defecto y guarda anti-1:1.
 
-    Calcula en una sola pasada en memoria toda la jerarquía de un capítulo,
-    subcapítulo o selección de partidas (costes PEM/CI, duraciones desde
-    producción diaria o rendimiento unitario y estructura resumen/subcapítulos/hito)
-    y la vuelca en Microsoft Project respetando ``confirmado=False`` antes de mutar.
+    Aplica la **Regla Operativa 1** de ingeniería CBS–WBS: si se omite
+    ``modo_desglose`` y no se indica ``codigos_partidas``, condensa el capítulo en
+    subcapítulos ejecutables (``'solo_capitulos'``). Si se solicita
+    ``modo_desglose='partidas'`` sobre más de ``15`` partidas individuales, bloquea
+    el mapeo 1:1 masivo indicando utilizar ``condensar_elementos_ejecucion_ms_project``.
 
     Args:
         hoja: Nombre o alias de hoja (por defecto ``'PBL '`` / ``'PEM'``).
         codigo_capitulo: Código exacto del capítulo o subcapítulo raíz (ej. ``'01.02'``).
         nombre_capitulo: Nombre o subcadena del capítulo si no se conoce el código.
-        codigos_partidas: Lista opcional de códigos de partida para importación selectiva.
-        modo_desglose: ``'partidas'`` (desglosa capítulos/subcapítulos/partidas) o
-            ``'solo_capitulos'`` (importa solo resúmenes por subcapítulo o tarea agregada).
+        codigos_partidas: Lista acotada de códigos de partida (<= 15) para importación selectiva.
+        modo_desglose: ``'solo_capitulos'`` (por defecto al importar capítulos, condensando
+            partidas por subcapítulo) o ``'partidas'`` (solo selecciones acotadas <= 15).
         conservar_subcapitulos: Si True mantiene la jerarquía intermedia de subcapítulos.
         incluir_hito_fin_capitulo: Si True añade un hito de cierre ``Hito: Fin ...``.
         vincular_partidas_secuencialmente: Si True encadena las tareas operativas en serie
@@ -257,6 +259,21 @@ def importar_capitulo_excel_a_ms_project(
         confirmado: Debe ser ``False`` primero para mostrar la vista previa HITL y
             ``True`` únicamente tras aprobación explícita del usuario.
     """
+    if modo_desglose is None:
+        effective_modo: Literal["solo_capitulos", "partidas"] = (
+            "partidas" if codigos_partidas else "solo_capitulos"
+        )
+    else:
+        raw_mode = str(modo_desglose).strip().lower()
+        if raw_mode not in ("solo_capitulos", "partidas"):
+            return {
+                "status": "error",
+                "hoja": hoja,
+                "error_code": "invalid_task_parameters",
+                "message": f"modo_desglose inválido: {modo_desglose!r}. Usa 'solo_capitulos' o 'partidas'.",
+            }
+        effective_modo = raw_mode  # type: ignore[assignment]
+
     try:
         eng_link_type, spa_link_type = normalize_link_type(tipo_vinculo)
     except MSProjectAdapterError as exc:
@@ -279,7 +296,7 @@ def importar_capitulo_excel_a_ms_project(
             codigo_capitulo=codigo_capitulo,
             nombre_capitulo=nombre_capitulo,
             codigos_partidas=codigos_partidas,
-            modo_desglose=modo_desglose,
+            modo_desglose=effective_modo,
             conservar_subcapitulos=conservar_subcapitulos,
             incluir_hito_fin_capitulo=incluir_hito_fin_capitulo,
             vincular_partidas_secuencialmente=vincular_partidas_secuencialmente,
@@ -314,6 +331,24 @@ def importar_capitulo_excel_a_ms_project(
                 "mensaje", "Error al preparar el plan BC3 desde Excel."
             )
         return error_payload
+
+    total_ops_detected = int(plan.get("total_tareas_operativas") or 0)
+    if effective_modo == "partidas" and total_ops_detected > MAX_EXPLICIT_1TO1_PARTIDAS:
+        return {
+            "status": "error",
+            "hoja": plan.get("hoja"),
+            "capitulo_origen_codigo": plan.get("capitulo_origen_codigo"),
+            "capitulo_origen_nombre": plan.get("capitulo_origen_nombre"),
+            "error_code": "cbs_1to1_mapping_blocked",
+            "total_partidas_detectadas": total_ops_detected,
+            "limite_seleccion_acotada": MAX_EXPLICIT_1TO1_PARTIDAS,
+            "message": (
+                f"Bloqueado por Regla 1 (prohibición de mapeo 1:1 masivo): el alcance "
+                f"tiene {total_ops_detected} partidas (> límite acotado de {MAX_EXPLICIT_1TO1_PARTIDAS}). "
+                f"Usa modo_desglose='solo_capitulos' o condensa en Elementos de Ejecución mediante "
+                f"condensar_elementos_ejecucion_ms_project."
+            ),
+        }
 
     try:
         wbs_nodes = [
@@ -412,7 +447,7 @@ def importar_capitulo_excel_a_ms_project(
             "proposed_action": proposed_action,
             "message": (
                 f"Confirmación requerida antes de modificar Microsoft Project: se volcará "
-                f"'{cap_label}' desde Excel ({plan.get('hoja')}) con "
+                f"'{cap_label}' desde Excel ({plan.get('hoja')}, modo {effective_modo}) con "
                 f"{plan.get('total_resumenes')} resumen(es), "
                 f"{plan.get('total_tareas_operativas')} tarea(s) operativa(s) y "
                 f"{plan.get('total_hitos')} hito(s); coste total con CI "
@@ -459,6 +494,306 @@ def importar_capitulo_excel_a_ms_project(
         return exc.to_error_dict()
     except Exception as exc:
         logger.exception("Error inesperado en importar_capitulo_excel_a_ms_project")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def analizar_archivo_bc3(
+    ruta_bc3: str | None = None,
+    texto: str | None = None,
+    capitulo: str | None = None,
+    naturaleza: Literal["resumen_estructura", "capitulos", "partidas", "todos"] = "resumen_estructura",
+    incluir_mediciones_y_apu: bool = False,
+    limite: int = 50,
+) -> dict[str, Any]:
+    """Lee y sintetiza localmente un archivo FIEBDC-3 (``.bc3``) en RAM sin saturar el LLM.
+
+    Decodifica registros ``~V`` (cabecera), ``~K`` (costes indirectos e IVA), ``~C``
+    (conceptos y tipos de recurso), ``~D`` (descomposición y APU), ``~M`` (mediciones con
+    etiquetas de zona/fase/BIM ``OC 1/2025``), ``~T`` y ``~L`` (pliegos), autodetectando
+    ``UTF-8``, ``CP850`` y ``CP1252`` y calculando importes en ``formualizer``.
+
+    Args:
+        ruta_bc3: Ruta local al fichero ``.bc3`` (opcional si ``MSPROJECT_BC3_PATH`` está definida).
+        texto: Subcadena de búsqueda insensible a tildes sobre código o resumen.
+        capitulo: Código de capítulo o prefijo para filtrar descendientes.
+        naturaleza: ``'resumen_estructura'`` (capítulos hasta nivel 2), ``'capitulos'``,
+            ``'partidas'`` o ``'todos'``.
+        incluir_mediciones_y_apu: Si True adjunta descompuesto APU y líneas ``~M`` en partidas.
+        limite: Número máximo de elementos devueltos en ``items`` (por defecto 50).
+    """
+    try:
+        doc = parse_bc3_file(ruta_bc3)
+        return buscar_en_documento_bc3(
+            doc,
+            texto=texto,
+            capitulo=capitulo,
+            naturaleza=naturaleza,
+            incluir_mediciones_y_apu=incluir_mediciones_y_apu,
+            limite=limite,
+        )
+    except Exception as exc:
+        logger.warning("Error analizando archivo BC3: %s", exc)
+        return {
+            "status": "error",
+            "ruta_bc3": ruta_bc3,
+            "error_code": "bc3_parse_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def condensar_elementos_ejecucion_ms_project(
+    hoja: str | None = None,
+    ruta_bc3: str | None = None,
+    codigo_capitulo: str | None = None,
+    nombre_capitulo: str | None = None,
+    codigos_capitulos: list[str] | None = None,
+    codigos_partidas: list[str] | None = None,
+    criterio_condensacion: Literal[
+        "subcapitulos",
+        "lotes_subcontrata",
+        "zonificacion",
+        "sistemas_constructivos",
+        "personalizado",
+    ] = "subcapitulos",
+    elementos_ejecucion: list[dict[str, Any]] | None = None,
+    zonas: list[dict[str, Any]] | None = None,
+    relacion_interna: Literal["paralelo", "secuencial", "max", "sum"] = "paralelo",
+    conservar_jerarquia_capitulos: bool = True,
+    incluir_hito_fin: bool = True,
+    vincular_elementos_secuencialmente: bool = True,
+    tipo_vinculo: str = "FC",
+    retardo_dias: float = 0.0,
+    produccion_diaria_eur: float = 5000.0,
+    num_equipos: float = 1.0,
+    horas_jornada: float = 8.0,
+    dias_laborables_mes: float = 22.0,
+    duracion_minima_dias: float = 0.5,
+    usar_rendimiento_apu_bc3: bool = True,
+    coef_costes_indirectos: float | None = None,
+    rendimientos_por_partida: dict[str, float] | None = None,
+    equipos_por_partida: dict[str, float] | None = None,
+    cantidades_por_partida: dict[str, float] | None = None,
+    precios_por_partida: dict[str, float] | None = None,
+    nombre_resumen_raiz: str | None = None,
+    permitir_exceso_medicion: bool = False,
+    tarea_resumen_padre_id: int | None = None,
+    predecesora_id: int | None = None,
+    fecha_inicio: str | None = None,
+    confirmado: bool = False,
+) -> dict[str, Any]:
+    """Condensa partidas CBS (Excel o ``.bc3``) en Elementos de Ejecución ($E_k$) y los vuelca en MS Project.
+
+    Transforma cientos de partidas en paquetes de trabajo ejecutables mediante
+    agregación por ``'subcapitulos'``, ``'lotes_subcontrata'``, ``'zonificacion'``,
+    ``'sistemas_constructivos'`` o lista explícita ``elementos_ejecucion``, calcula
+    $D(E_k) = \\max_i Q_i/(R_i N_i)$ (paralelo) o $\\sum_i Q_i/(R_i N_i)$ (serie) y
+    BAC en memoria con ``formualizer``, bloquea mapeos 1:1 masivos e inserta
+    trazabilidad ``[CBS_TRACE:{...}]`` en ``Task.Notes`` previo paso HITL.
+    """
+    try:
+        eng_link_type, spa_link_type = normalize_link_type(tipo_vinculo)
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Validación controlada rechazada en condensar_elementos_ejecucion_ms_project: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_task_parameters",
+            "message": str(exc),
+        }
+
+    try:
+        excel_eng: ExcelCalculationEngine | None = None
+        if not ruta_bc3:
+            excel_eng = get_excel_engine()
+        plan = condensar_cbs_a_elementos_ejecucion(
+            excel_engine=excel_eng,
+            hoja=hoja,
+            ruta_bc3=ruta_bc3,
+            codigo_capitulo=codigo_capitulo,
+            nombre_capitulo=nombre_capitulo,
+            codigos_capitulos=codigos_capitulos,
+            codigos_partidas=codigos_partidas,
+            criterio_condensacion=criterio_condensacion,
+            elementos_ejecucion=elementos_ejecucion,
+            zonas=zonas,
+            relacion_interna=relacion_interna,
+            conservar_jerarquia_capitulos=conservar_jerarquia_capitulos,
+            incluir_hito_fin=incluir_hito_fin,
+            vincular_elementos_secuencialmente=vincular_elementos_secuencialmente,
+            tipo_vinculo=eng_link_type,
+            retardo_dias=retardo_dias,
+            produccion_diaria_eur=produccion_diaria_eur,
+            num_equipos=num_equipos,
+            horas_jornada=horas_jornada,
+            dias_laborables_mes=dias_laborables_mes,
+            duracion_minima_dias=duracion_minima_dias,
+            usar_rendimiento_apu_bc3=usar_rendimiento_apu_bc3,
+            coef_costes_indirectos=coef_costes_indirectos,
+            rendimientos_por_partida=rendimientos_por_partida,
+            equipos_por_partida=equipos_por_partida,
+            cantidades_por_partida=cantidades_por_partida,
+            precios_por_partida=precios_por_partida,
+            nombre_resumen_raiz=nombre_resumen_raiz,
+            permitir_exceso_medicion=permitir_exceso_medicion,
+        )
+    except Exception as exc:
+        logger.exception("Error inesperado en condensar_elementos_ejecucion_ms_project")
+        return {
+            "status": "error",
+            "error_code": "cbs_condensation_error",
+            "message": str(exc),
+        }
+
+    if plan.get("status") != "ok":
+        err_out = dict(plan)
+        err_out.setdefault("error_code", "cbs_condensation_error")
+        if "message" not in err_out:
+            err_out["message"] = err_out.get(
+                "mensaje", "Error en la condensación CBS–WBS."
+            )
+        return err_out
+
+    try:
+        wbs_nodes = [
+            WbsImportNodeInput(
+                code=node.get("code"),
+                name=node["name"],
+                task_type=node["task_type"],
+                relative_level=int(node["relative_level"]),
+                duration_days=float(node.get("duration_days") or 0.0),
+                cost=node.get("cost"),
+                notes=node.get("notes"),
+                predecessor_codes=list(node.get("predecessor_codes") or []),
+            )
+            for node in plan.get("nodos_wbs", [])
+        ]
+        (
+            validated_nodes,
+            _validated_eng_link,
+            validated_spa_link,
+            validated_lag,
+            validated_start_date,
+            validated_parent_id,
+            validated_pred_id,
+        ) = validate_wbs_tree_import_request(
+            nodes=wbs_nodes,
+            tarea_resumen_padre_id=tarea_resumen_padre_id,
+            predecesora_id=predecesora_id,
+            tipo_vinculo=spa_link_type,
+            retardo_dias=retardo_dias,
+            fecha_inicio=fecha_inicio,
+        )
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Validación WBS rechazada en condensar_elementos_ejecucion_ms_project: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_task_parameters",
+            "message": str(exc),
+        }
+
+    if not confirmado:
+        elementos_all = list(plan.get("elementos", []))
+        preview_limit = 50
+        elementos_vista_previa = elementos_all[:preview_limit]
+        vista_previa_truncada = len(elementos_all) > preview_limit
+        proposed_action: dict[str, Any] = {
+            "operation": "condense_cbs_to_wbs_elements",
+            "tool_name": "condensar_elementos_ejecucion_ms_project",
+            "fuente": plan.get("fuente"),
+            "origen_identificador": plan.get("origen_identificador"),
+            "criterio_condensacion": plan.get("criterio_condensacion"),
+            "relacion_interna_defecto": plan.get("relacion_interna_defecto"),
+            "coef_costes_indirectos": plan.get("coef_costes_indirectos"),
+            "total_partidas_alcance_origen": plan.get("total_partidas_alcance_origen"),
+            "total_elementos_ejecucion": plan.get("total_elementos_ejecucion"),
+            "ratio_condensacion": plan.get("ratio_condensacion"),
+            "total_nodos_wbs": plan.get("total_nodos_wbs"),
+            "total_resumenes": plan.get("total_resumenes"),
+            "total_hitos": plan.get("total_hitos"),
+            "coste_alcance_origen_con_ci": plan.get("coste_alcance_origen_con_ci"),
+            "coste_total_pem": plan.get("coste_total_pem"),
+            "bac_total_con_ci": plan.get("bac_total_con_ci"),
+            "cobertura_presupuestaria_pct": plan.get("cobertura_presupuestaria_pct"),
+            "duracion_estimada_red_dias": plan.get("duracion_estimada_red_dias"),
+            "tipo_vinculo": validated_spa_link,
+            "retardo_dias": validated_lag,
+            "tarea_resumen_padre_id": validated_parent_id,
+            "predecesora_id": validated_pred_id,
+            "fecha_inicio": validated_start_date,
+            "elementos_vista_previa": elementos_vista_previa,
+            "vista_previa_truncada": vista_previa_truncada,
+            "errores_formula": plan.get("errores_formula", []),
+        }
+        return {
+            "status": "pending_confirmation",
+            "requires_user_confirmation": True,
+            "proposed_action": proposed_action,
+            "message": (
+                f"Confirmación requerida antes de modificar Microsoft Project: se condensarán "
+                f"{plan.get('total_partidas_alcance_origen')} partida(s) CBS en "
+                f"{plan.get('total_elementos_ejecucion')} Elemento(s) de Ejecución "
+                f"(ratio {plan.get('ratio_condensacion')}x, criterio '{plan.get('criterio_condensacion')}'), "
+                f"BAC total {round(float(plan.get('bac_total_con_ci') or 0.0), 2)} EUR "
+                f"(cobertura {plan.get('cobertura_presupuestaria_pct')}%) y duración estimada "
+                f"{plan.get('duracion_estimada_red_dias')} días."
+            ),
+            "next_step": (
+                "Solicita confirmación al usuario y vuelve a invocar "
+                "condensar_elementos_ejecucion_ms_project con confirmado=True."
+            ),
+        }
+
+    try:
+        adapter = get_project_adapter()
+        result = adapter.import_wbs_tree(
+            nodes=validated_nodes,
+            tarea_resumen_padre_id=validated_parent_id,
+            predecesora_id=validated_pred_id,
+            vincular_secuencialmente=vincular_elementos_secuencialmente,
+            tipo_vinculo=validated_spa_link,
+            retardo_dias=validated_lag,
+            fecha_inicio=validated_start_date,
+        )
+        payload = result.model_dump(mode="json")
+        payload["cbs_condensation_plan"] = {
+            "fuente": plan.get("fuente"),
+            "origen_identificador": plan.get("origen_identificador"),
+            "criterio_condensacion": plan.get("criterio_condensacion"),
+            "relacion_interna_defecto": plan.get("relacion_interna_defecto"),
+            "coef_costes_indirectos": plan.get("coef_costes_indirectos"),
+            "total_partidas_alcance_origen": plan.get("total_partidas_alcance_origen"),
+            "total_elementos_ejecucion": plan.get("total_elementos_ejecucion"),
+            "ratio_condensacion": plan.get("ratio_condensacion"),
+            "coste_alcance_origen_con_ci": plan.get("coste_alcance_origen_con_ci"),
+            "coste_total_pem": plan.get("coste_total_pem"),
+            "bac_total_con_ci": plan.get("bac_total_con_ci"),
+            "cobertura_presupuestaria_pct": plan.get("cobertura_presupuestaria_pct"),
+            "duracion_estimada_red_dias": plan.get("duracion_estimada_red_dias"),
+        }
+        return payload
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Error controlado de MS Project en condensar_elementos_ejecucion_ms_project: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en condensar_elementos_ejecucion_ms_project")
         return {
             "status": "error",
             "error_code": "unexpected_msproject_error",
@@ -1704,6 +2039,64 @@ def obtener_estructura_presupuesto_recurso() -> str:
             },
             ensure_ascii=False,
         )
+
+
+@mcp.resource(
+    "project://conocimiento/cbs-wbs-evm",
+    name="base_conocimiento_cbs_wbs_bc3_evm",
+    description="Base de Conocimiento de Dominio: integración CBS-WBS, Elementos de Ejecución D(E_k), estándar FIEBDC-3 (.bc3), control EVM y las 5 Reglas Operativas del servidor MCP.",
+    mime_type="application/json",
+)
+def obtener_base_conocimiento_cbs_wbs_recurso() -> str:
+    """Recurso MCP estático con la metodología CBS-WBS, FIEBDC-3, EVM y reglas operativas."""
+    knowledge = {
+        "status": "ok",
+        "dominio": "Integración CBS–WBS, Condensación en Elementos de Ejecución y Control EVM",
+        "estandar_intercambio": {
+            "formato": "FIEBDC-3 (.bc3)",
+            "especificaciones": ["FIEBDC-3/2020", "FIEBDC-3/2024"],
+            "registros_fundamentales": {
+                "~V": "Cabecera (versión, emisor, juego de caracteres UTF-8/CP850/CP1252, tipo)",
+                "~K": "Coeficientes globales (CI, GG, BI, baja, IVA y divisa)",
+                "~C": "Conceptos (## raíz, # capítulo, tipo 0 partida, 1 mano de obra, 2 maquinaria, 3 materiales)",
+                "~D": "Descomposición padre-hijo y APU (rendimientos y recurso crítico)",
+                "~M": "Mediciones con líneas, subtotales, zonas/fases/EDT y parámetros BIM (OC 1/2025)",
+                "~T": "Descripciones largas de unidades de obra",
+                "~L": "Secciones de pliego de prescripciones técnicas",
+            },
+        },
+        "criterios_condensacion_cbs_wbs": [
+            {
+                "criterio": "subcapitulos",
+                "descripcion": "Condensa las partidas de cada subcapítulo terminal en un Elemento de Ejecución E_k conservando jerarquía resumen.",
+            },
+            {
+                "criterio": "lotes_subcontrata",
+                "descripcion": "Agrupa por contrato, gremio o lote de compra transversal entre capítulos.",
+            },
+            {
+                "criterio": "zonificacion",
+                "descripcion": "Desdobla y reasigna por sectores físicos, plantas o etiquetas ~M preservando 100% del presupuesto.",
+            },
+            {
+                "criterio": "sistemas_constructivos",
+                "descripcion": "Agrupa según sistemas funcionales normalizados (UNIFORMAT / ISO 12006-2 / MasterFormat / OmniClass).",
+            },
+        ],
+        "ecuaciones_duracion": {
+            "paralelo_max": "D(E_k) = max_i (Q_i / (R_i * N_i))",
+            "secuencial_sum": "D(E_k) = sum_i (Q_i / (R_i * N_i))",
+        },
+        "metricas_evm": ["BAC", "PV (BCWS)", "EV (BCWP)", "AC", "CV = EV - AC", "SV = EV - PV", "CPI = EV / AC", "SPI = EV / PV", "EAC", "ETC", "VAC"],
+        "reglas_operativas_mcp": [
+            f"1. Prohibición de mapeo 1:1 masivo hacia Tasks.Add() (límite máximo en selección acotada: {MAX_EXPLICIT_1TO1_PARTIDAS} partidas; usar condensación por defecto).",
+            "2. Separación estricta entre cálculo determinista (formualizer / Python) y mutación en Microsoft Project.",
+            "3. Preservación de trazabilidad CBS–WBS mediante etiquetas [CBS_TRACE:{...}] en Task.Notes leídas en generar_informe_estado_proyecto.",
+            "4. Sintetización local en Python devolviendo resúmenes estructurados al LLM.",
+            "5. Validación Human-in-the-Loop obligatoria (confirmado=False primero) antes de mutar el cronograma.",
+        ],
+    }
+    return json.dumps(knowledge, ensure_ascii=False)
 
 
 def main(argv: list[str] | None = None) -> None:

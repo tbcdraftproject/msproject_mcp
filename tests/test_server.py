@@ -123,6 +123,8 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             assert tool_names == {
                 "calcular_parametros_tarea_excel",
                 "buscar_presupuesto_excel",
+                "analizar_archivo_bc3",
+                "condensar_elementos_ejecucion_ms_project",
                 "importar_capitulo_excel_a_ms_project",
                 "crear_tarea_ms_project",
                 "crear_hito_ms_project",
@@ -143,6 +145,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             resource_uris = {str(r.uri) for r in resources_res.resources}
             assert {
                 "project://presupuesto/estructura",
+                "project://conocimiento/cbs-wbs-evm",
                 "project://estado/resumen",
                 "project://ruta-critica/analisis",
                 "project://produccion/mensual",
@@ -250,6 +253,17 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                     },
                     "import_excel_bc3_chapter",
                 ),
+                (
+                    "condensar_elementos_ejecucion_ms_project",
+                    {
+                        "hoja": "PBL ",
+                        "codigo_capitulo": "02.02.01",
+                        "criterio_condensacion": "subcapitulos",
+                        "relacion_interna": "paralelo",
+                        "confirmado": False,
+                    },
+                    "condense_cbs_to_wbs_elements",
+                ),
             ]:
                 mut_res = await session.call_tool(mut_tool, arguments=mut_args)
                 mut_payload = json.loads(mut_res.content[0].text)
@@ -257,7 +271,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 assert mut_payload["requires_user_confirmation"] is True
                 assert mut_payload["proposed_action"]["operation"] == expected_op
 
-            # Búsqueda y recurso de presupuesto Excel BC3 por stdio (no depende de COM)
+            # Búsqueda y recursos de presupuesto/conocimiento por stdio (no depende de COM)
             search_call = await session.call_tool(
                 "buscar_presupuesto_excel",
                 arguments={
@@ -276,6 +290,12 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             bc3_payload = json.loads(bc3_res.contents[0].text)
             assert bc3_payload["status"] == "ok"
             assert any(item["codigo"] == "01" for item in bc3_payload["items"])
+
+            know_res = await session.read_resource("project://conocimiento/cbs-wbs-evm")
+            know_payload = json.loads(know_res.contents[0].text)
+            assert know_payload["status"] == "ok"
+            assert "reglas_operativas_mcp" in know_payload
+            assert len(know_payload["reglas_operativas_mcp"]) == 5
 
             # Sin COM activo, todas las herramientas MS Project devuelven JSON de error limpio
             for tool_name, tool_args in [

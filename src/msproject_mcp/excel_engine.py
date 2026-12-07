@@ -20,6 +20,7 @@ import formualizer as fz
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from msproject_mcp import configure_stderr_logging
+from msproject_mcp.analytics import append_cbs_trace_to_notes
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.excel_engine")
 
@@ -1950,6 +1951,28 @@ class ExcelCalculationEngine:
             can_f = float(ev["cantidad"])
             pu_pem_f = round(float(ev["pu_pem"]), 4)
             pu_ci_f = round(float(ev["pu_ci"]), 4)
+            raw_note = f"BC3 {op.codigo} | Fila Excel {op.row} | Coste PEM {c_pem:.2f} €"
+            child_codes = [
+                e.codigo
+                for e in entries
+                if e.naturaleza == "Partida"
+                and e.capitulo_padre is not None
+                and (
+                    e.capitulo_padre == op.codigo
+                    or e.capitulo_padre.startswith(f"{op.codigo}.")
+                )
+            ] or [op.codigo]
+            enriched_note = append_cbs_trace_to_notes(
+                raw_note,
+                ee_code=op.codigo,
+                cbs_account=op.codigo,
+                criterion="subcapitulos" if op.naturaleza == "Capítulo" else "seleccion_acotada",
+                relation="condensado_capitulo" if op.naturaleza == "Capítulo" else "individual",
+                bac=c_ci,
+                pem=c_pem,
+                partida_codes=child_codes,
+                partidas_total_count=len(child_codes),
+            )
             nodos.append(
                 NodoPlanCapituloBC3(
                     orden=1,
@@ -1969,7 +1992,7 @@ class ExcelCalculationEngine:
                     modo_duracion=ev["modo"],
                     num_equipos=ev["equipos"],
                     rendimiento_aplicado=ev["rendimiento"],
-                    notas=f"BC3 {op.codigo} | Fila Excel {op.row} | Coste PEM {c_pem:.2f} €",
+                    notas=enriched_note,
                 )
             )
         else:
@@ -1989,6 +2012,34 @@ class ExcelCalculationEngine:
                     f"PEM {c_pem_v:.2f} €",
                     f"Con CI {c_ci_v:.2f} €",
                 ]
+                if op_e.naturaleza == "Capítulo":
+                    trace_codes = [
+                        e.codigo
+                        for e in entries
+                        if e.naturaleza == "Partida"
+                        and e.capitulo_padre is not None
+                        and (
+                            e.capitulo_padre == op_e.codigo
+                            or e.capitulo_padre.startswith(f"{op_e.codigo}.")
+                        )
+                    ] or [op_e.codigo]
+                    crit_lbl = "subcapitulos"
+                    rel_lbl = "condensado_capitulo"
+                else:
+                    trace_codes = [op_e.codigo]
+                    crit_lbl = "seleccion_acotada"
+                    rel_lbl = "individual"
+                enriched_note = append_cbs_trace_to_notes(
+                    " | ".join(note_parts),
+                    ee_code=op_e.codigo,
+                    cbs_account=op_e.codigo,
+                    criterion=crit_lbl,
+                    relation=rel_lbl,
+                    bac=c_ci_v,
+                    pem=c_pem_v,
+                    partida_codes=trace_codes,
+                    partidas_total_count=len(trace_codes),
+                )
                 return NodoPlanCapituloBC3(
                     orden=0,
                     fila_excel=op_e.row,
@@ -2007,7 +2058,7 @@ class ExcelCalculationEngine:
                     modo_duracion=ev["modo"],
                     num_equipos=ev["equipos"],
                     rendimiento_aplicado=ev["rendimiento"],
-                    notas=" | ".join(note_parts),
+                    notas=enriched_note,
                 )
 
             if is_single_lump_sum_anchor:

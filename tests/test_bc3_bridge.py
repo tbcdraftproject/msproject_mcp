@@ -121,10 +121,25 @@ def test_import_leaf_bc3_chapter_01_02_hitl_and_com_execution(
         DesktopCOMAdapter(com_loader=lambda: FakeCOMApplication(project))
     )
 
-    # 1. HITL con confirmado=False no muta MS Project y expone vista previa
+    # 1. Modo por defecto condensado (solo_capitulos) con confirmado=False no muta MS Project
+    preview_cond = server.importar_capitulo_excel_a_ms_project(
+        hoja="PBL ",
+        codigo_capitulo="01.02",
+        predecesora_id=1,
+        confirmado=False,
+    )
+    assert preview_cond["status"] == "pending_confirmation"
+    assert preview_cond["proposed_action"]["modo_desglose"] == "solo_capitulos"
+    assert preview_cond["proposed_action"]["total_resumenes"] == 1
+    assert preview_cond["proposed_action"]["total_tareas_operativas"] == 1
+    assert preview_cond["proposed_action"]["total_hitos"] == 1
+    assert "[CBS_TRACE:" in preview_cond["proposed_action"]["nodos_vista_previa"][1]["notas"]
+
+    # 2. Selección explícita acotada (modo_desglose='partidas', 4 <= 15) con HITL
     preview = server.importar_capitulo_excel_a_ms_project(
         hoja="PBL ",
         codigo_capitulo="01.02",
+        modo_desglose="partidas",
         predecesora_id=1,
         confirmado=False,
     )
@@ -139,10 +154,11 @@ def test_import_leaf_bc3_chapter_01_02_hitl_and_com_execution(
     assert len(proposed["nodos_vista_previa"]) == 6
     assert len([t for t in project.Tasks if t is not None]) == 1
 
-    # 2. Confirmación ejecuta árbol completo respetando Summary read-only y vínculos
+    # 3. Confirmación ejecuta árbol completo respetando Summary read-only y vínculos
     executed = server.importar_capitulo_excel_a_ms_project(
         hoja="PBL ",
         codigo_capitulo="01.02",
+        modo_desglose="partidas",
         predecesora_id=1,
         confirmado=True,
     )
@@ -171,7 +187,7 @@ def test_import_leaf_bc3_chapter_01_02_hitl_and_com_execution(
     assert com_root.Summary is True
     assert com_root.Cost == pytest.approx(1011736.58)
 
-    # 3. También soporta anidamiento dentro de una tarea resumen padre existente
+    # 4. También soporta anidamiento dentro de una tarea resumen padre existente (condensado por defecto)
     nested = server.importar_capitulo_excel_a_ms_project(
         hoja="PBL ",
         codigo_capitulo="01.02",
@@ -180,6 +196,7 @@ def test_import_leaf_bc3_chapter_01_02_hitl_and_com_execution(
     )
     assert nested["status"] == "ok"
     assert nested["parent_summary_id"] == executed["root_task_id"]
+    assert nested["operational_tasks_created"] == 1
     assert nested["created_tasks"][0]["outline_level"] == 2
     assert nested["created_tasks"][1]["outline_level"] == 3
 
@@ -206,7 +223,19 @@ def test_import_multilevel_bc3_chapter_02_02_01_preserves_subchapters_and_cpm(
         DesktopCOMAdapter(com_loader=lambda: FakeCOMApplication(project))
     )
 
-    # 1. Importación multinivel conservando subcapítulos con CC + 2d y fecha_inicio
+    # 1. Intentar volcado 1:1 de las 26 partidas en 02.02.01 debe bloquearse por Regla 1 (>15)
+    blocked = server.importar_capitulo_excel_a_ms_project(
+        hoja="PBL ",
+        codigo_capitulo="02.02.01",
+        modo_desglose="partidas",
+        confirmado=False,
+    )
+    assert blocked["status"] == "error"
+    assert blocked["error_code"] == "cbs_1to1_mapping_blocked"
+    assert blocked["total_partidas_detectadas"] == 26
+    assert len([t for t in project.Tasks if t is not None]) == 1
+
+    # 2. Por defecto (modo condensado solo_capitulos) crea resumen raíz + 3 EE de subcapítulos + hito
     imported = server.importar_capitulo_excel_a_ms_project(
         hoja="PBL ",
         codigo_capitulo="02.02.01",
@@ -217,36 +246,31 @@ def test_import_multilevel_bc3_chapter_02_02_01_preserves_subchapters_and_cpm(
         confirmado=True,
     )
     assert imported["status"] == "ok"
-    assert imported["summary_tasks_created"] == 4
-    assert imported["operational_tasks_created"] == 26
+    assert imported["summary_tasks_created"] == 1
+    assert imported["operational_tasks_created"] == 3
     assert imported["milestones_created"] == 1
-    assert imported["links_created"] == 26
+    assert imported["links_created"] == 3
 
     created = imported["created_tasks"]
     summaries = [c for c in created if c["task_type"] == "resumen"]
     ops = [c for c in created if c["task_type"] == "normal"]
     miles = [c for c in created if c["task_type"] == "hito"]
-    assert [s["code"] for s in summaries] == [
-        "02.02.01",
-        "02.02.01.01",
-        "02.02.01.02",
-        "02.02.01.03",
-    ]
+    assert [s["code"] for s in summaries] == ["02.02.01"]
+    assert [op["code"] for op in ops] == ["02.02.01.01", "02.02.01.02", "02.02.01.03"]
     assert summaries[0]["outline_level"] == 1
-    assert all(s["outline_level"] == 2 for s in summaries[1:])
-    assert all(op["outline_level"] == 3 for op in ops)
+    assert all(op["outline_level"] == 2 for op in ops)
     assert len(miles) == 1
     assert miles[0]["outline_level"] == 2
     assert "SS+2d" in ops[1]["predecessors"]
 
-    # 2. El analizador CPM debe evaluar sin errores la red importada
+    # 3. El analizador CPM evalúa sin errores la red condensada e incluye códigos CBS en status
     cpm = server.analizar_ruta_critica()
     assert cpm["status"] == "ok"
     assert cpm["has_dependency_cycle"] is False
     assert cpm["critical_tasks_count"] >= 1
     assert cpm["cpm_network_duration_days"] > 0.0
 
-    # 3. Conservar_subcapitulos=False aplana las 26 partidas bajo 1 resumen raíz
+    # 4. Conservar_subcapitulos=False también mantiene el resumen único y 3 elementos condensados
     flat_project = FakeCOMProject(name="PlanoDilar.mpp", enforce_readonly_summary=True)
     server.set_project_adapter(
         DesktopCOMAdapter(com_loader=lambda: FakeCOMApplication(flat_project))
@@ -259,7 +283,7 @@ def test_import_multilevel_bc3_chapter_02_02_01_preserves_subchapters_and_cpm(
     )
     assert flat["status"] == "ok"
     assert flat["summary_tasks_created"] == 1
-    assert flat["operational_tasks_created"] == 26
+    assert flat["operational_tasks_created"] == 3
     assert flat["milestones_created"] == 1
     assert all(
         c["outline_level"] == 2
@@ -363,6 +387,7 @@ def test_import_solo_capitulos_mode_lump_sum_chapter_10_custom_selection_and_div
     div0_rend = server.importar_capitulo_excel_a_ms_project(
         hoja="PBL ",
         codigo_capitulo="01.02",
+        modo_desglose="partidas",
         rendimientos_por_partida={"C320a0e": 0.0},
         confirmado=False,
     )
@@ -375,7 +400,7 @@ def test_import_solo_capitulos_mode_lump_sum_chapter_10_custom_selection_and_div
 async def test_csom_and_gemini_orchestrator_bc3_chapter_import_hitl(
     isolated_bridge: None,
 ) -> None:
-    # Parte A: Volcado directo BC3 01.02 hacia Project Online CSOM
+    # Parte A: Volcado directo BC3 01.02 (selección acotada 4 partidas) hacia Project Online CSOM
     transport = _RecordingCSOMTransport()
     csom_adapter = ProjectOnlineCSOMAdapter(
         config=ProjectOnlineConfig(
@@ -390,6 +415,7 @@ async def test_csom_and_gemini_orchestrator_bc3_chapter_import_hitl(
     csom_res = server.importar_capitulo_excel_a_ms_project(
         hoja="PBL ",
         codigo_capitulo="01.02",
+        modo_desglose="partidas",
         confirmado=True,
     )
     assert csom_res["status"] == "ok"
@@ -414,7 +440,7 @@ async def test_csom_and_gemini_orchestrator_bc3_chapter_import_hitl(
     assert any(u.endswith("/Draft/publish(true)") for _, u, _ in transport.calls)
     assert any(u.endswith("/Draft/checkIn(true)") for _, u, _ in transport.calls)
 
-    # Parte B: Orquestador Gemini con aprobación HITL automática tras confirmado=False
+    # Parte B: Orquestador Gemini con aprobación HITL automática tras confirmado=False (modo por defecto condensado)
     project = FakeCOMProject(name="GeminiBC3.mpp", enforce_readonly_summary=True)
     server.set_project_adapter(
         DesktopCOMAdapter(com_loader=lambda: FakeCOMApplication(project))
@@ -478,7 +504,7 @@ async def test_csom_and_gemini_orchestrator_bc3_chapter_import_hitl(
         call["name"] == "importar_capitulo_excel_a_ms_project"
         and call["args"].get("confirmado") is True
         and call["result"].get("status") == "ok"
-        and call["result"].get("operational_tasks_created") == 4
+        and call["result"].get("operational_tasks_created") == 1
         for call in result.tool_calls_executed
     )
     assert any(
