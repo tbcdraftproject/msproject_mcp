@@ -155,6 +155,25 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "crear_si_no_existe": True,
         "confirmado": False,
     },
+    "buscar_presupuesto_excel": {
+        "hoja": "PBL ",
+        "capitulo": "01",
+        "naturaleza": "todos",
+        "limite": 25,
+    },
+    "importar_capitulo_excel_a_ms_project": {
+        "hoja": "PBL ",
+        "codigo_capitulo": "01.02",
+        "modo_desglose": "partidas",
+        "conservar_subcapitulos": True,
+        "incluir_hito_fin_capitulo": True,
+        "vincular_partidas_secuencialmente": True,
+        "tipo_vinculo": "FC",
+        "retardo_dias": 0.0,
+        "produccion_diaria_eur": 5000.0,
+        "num_equipos": 1.0,
+        "confirmado": False,
+    },
 }
 
 
@@ -733,6 +752,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button class="chip-btn" onclick="useSuggestion('Crea una tarea resumen llamada Capítulo Pruebas con una tarea normal Pruebas de carga (3 días), un hito final Hito: Puesta en marcha y vincula ambas.')">🏁 Crear resumen + hito</button>
       <button class="chip-btn" onclick="useSuggestion('Marca la tarea 2 como completada al 100% y cambia el vínculo entre las tareas 2 y 3 a tipo CC con 3 días de retardo.')">✅ Actualizar avance + vínculo CC</button>
       <button class="chip-btn" onclick="useSuggestion('Crea el recurso Retroexcavadora CAT a 65 EUR/h en el grupo Maquinaria y asígnalo a la tarea 3 con 1 unidad.')">🛠️ Crear y asignar equipo</button>
+      <button class="chip-btn" onclick="useSuggestion('Explora los capítulos del presupuesto Excel BC3 y vuelca el subcapítulo 01.02 Demoliciones de la hoja PBL a Microsoft Project manteniendo su estructura e hito final.')">📥 Volcar capítulo BC3 → Project</button>
     </div>
 
     <div id="chatMessages" class="chat-messages">
@@ -1017,6 +1037,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
             summaryText = `Tarea modificada en MS Project (ID ${out.task_id}): ${out.name || ""} [${out.changes_applied.join(", ")}]`;
           } else if (typeof out.links_processed === "number") {
             summaryText = `Vínculos procesados en MS Project: ${out.links_processed} operación(es)`;
+          } else if (typeof out.operational_tasks_created === "number") {
+            summaryText = `Volcado BC3 completado en MS Project (ID ${out.root_task_id}): ${out.root_name || ""} [${out.summary_tasks_created ?? 0} resumen(es), ${out.operational_tasks_created} operativa(s), ${out.milestones_created ?? 0} hito(s)]`;
           } else if (Array.isArray(out.assignments) || Array.isArray(out.resources)) {
             const resNew = out.resources_created_count ?? 0;
             const asgNew = out.assignments_created_count ?? 0;

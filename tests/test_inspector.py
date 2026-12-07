@@ -42,6 +42,8 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
         tool_names = {t["name"] for t in schema_payload["tools"]}
         assert tool_names == {
             "calcular_parametros_tarea_excel",
+            "buscar_presupuesto_excel",
+            "importar_capitulo_excel_a_ms_project",
             "crear_tarea_ms_project",
             "crear_hito_ms_project",
             "crear_tarea_resumen_ms_project",
@@ -58,6 +60,7 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
         }
         resource_uris = {r["uri"] for r in schema_payload["resources"]}
         assert {
+            "project://presupuesto/estructura",
             "project://estado/resumen",
             "project://ruta-critica/analisis",
             "project://produccion/mensual",

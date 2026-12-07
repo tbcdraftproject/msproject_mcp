@@ -122,6 +122,8 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             tool_names = {t.name for t in tools_res.tools}
             assert tool_names == {
                 "calcular_parametros_tarea_excel",
+                "buscar_presupuesto_excel",
+                "importar_capitulo_excel_a_ms_project",
                 "crear_tarea_ms_project",
                 "crear_hito_ms_project",
                 "crear_tarea_resumen_ms_project",
@@ -140,6 +142,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
             resources_res = await session.list_resources()
             resource_uris = {str(r.uri) for r in resources_res.resources}
             assert {
+                "project://presupuesto/estructura",
                 "project://estado/resumen",
                 "project://ruta-critica/analisis",
                 "project://produccion/mensual",
@@ -238,12 +241,41 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                     },
                     "assign_equipment",
                 ),
+                (
+                    "importar_capitulo_excel_a_ms_project",
+                    {
+                        "hoja": "PBL ",
+                        "codigo_capitulo": "01.02",
+                        "confirmado": False,
+                    },
+                    "import_excel_bc3_chapter",
+                ),
             ]:
                 mut_res = await session.call_tool(mut_tool, arguments=mut_args)
                 mut_payload = json.loads(mut_res.content[0].text)
                 assert mut_payload["status"] == "pending_confirmation"
                 assert mut_payload["requires_user_confirmation"] is True
                 assert mut_payload["proposed_action"]["operation"] == expected_op
+
+            # Búsqueda y recurso de presupuesto Excel BC3 por stdio (no depende de COM)
+            search_call = await session.call_tool(
+                "buscar_presupuesto_excel",
+                arguments={
+                    "hoja": "PBL ",
+                    "capitulo": "01",
+                    "naturaleza": "capitulos",
+                    "limite": 20,
+                },
+            )
+            assert search_call.isError is False
+            search_payload = json.loads(search_call.content[0].text)
+            assert search_payload["status"] == "ok"
+            assert any(item["codigo"] == "01.02" for item in search_payload["items"])
+
+            bc3_res = await session.read_resource("project://presupuesto/estructura")
+            bc3_payload = json.loads(bc3_res.contents[0].text)
+            assert bc3_payload["status"] == "ok"
+            assert any(item["codigo"] == "01" for item in bc3_payload["items"])
 
             # Sin COM activo, todas las herramientas MS Project devuelven JSON de error limpio
             for tool_name, tool_args in [

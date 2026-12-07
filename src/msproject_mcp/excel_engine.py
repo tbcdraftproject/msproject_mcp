@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -100,6 +101,13 @@ def _to_json_scalar(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_to_json_scalar(v) for v in value]
     return str(value)
+
+
+def _normalize_budget_text(text: str) -> str:
+    """Normaliza texto eliminando tildes y colapsando espacios para búsquedas BC3."""
+    decomposed = unicodedata.normalize("NFD", str(text or ""))
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(stripped.lower().split())
 
 
 class ParametrosEntradaExcel(BaseModel):
@@ -231,6 +239,87 @@ class ResultadoCalculoExcel(BaseModel):
     precio_unitario_con_ci: float | None = None
     total_proyecto_pem: float | None = None
     valores_celdas: dict[str, Any] = Field(default_factory=dict)
+    errores_formula: list[ErrorFormulaDetalle] = Field(default_factory=list)
+    mensaje: str | None = None
+
+
+class PartidaCapituloResumenExcel(BaseModel):
+    """Resumen evaluado de un capítulo o partida dentro del presupuesto BC3."""
+
+    fila: int
+    codigo: str
+    naturaleza: Literal["Capítulo", "Partida"]
+    nivel_wbs: int
+    capitulo_padre: str | None = None
+    unidad: str = ""
+    resumen: str
+    cantidad: float = 0.0
+    precio_unitario_pem: float = 0.0
+    coste_pem: float = 0.0
+    precio_unitario_con_ci: float = 0.0
+    coste: float = 0.0
+    num_subcapitulos: int = 0
+    num_partidas: int = 0
+
+
+class ResultadoBusquedaPresupuestoExcel(BaseModel):
+    """Resultado estructurado de búsqueda/exploración en el presupuesto BC3 Excel."""
+
+    status: Literal["ok", "error"] = "ok"
+    hoja: str
+    coef_costes_indirectos: float = 1.0
+    total_proyecto_pem: float | None = None
+    total_coincidencias: int = 0
+    devueltos: int = 0
+    truncado: bool = False
+    items: list[PartidaCapituloResumenExcel] = Field(default_factory=list)
+    mensaje: str | None = None
+
+
+class NodoPlanCapituloBC3(BaseModel):
+    """Nodo normalizado (capítulo resumen, partida operativa o hito) del plan BC3."""
+
+    orden: int
+    fila_excel: int | None = None
+    codigo: str | None = None
+    nombre_tarea: str
+    tipo_tarea: Literal["resumen", "normal", "hito"]
+    nivel_relativo: int
+    capitulo_padre_codigo: str | None = None
+    unidad: str = ""
+    cantidad: float | None = None
+    precio_unitario_pem: float | None = None
+    precio_unitario_con_ci: float | None = None
+    coste_pem: float | None = None
+    coste: float | None = None
+    duracion_dias: float = 0.0
+    modo_duracion: str = "resumen_agregado"
+    num_equipos: float = 1.0
+    rendimiento_aplicado: float | None = None
+    notas: str = ""
+
+
+class PlanImportacionCapituloExcel(BaseModel):
+    """Plan completo evaluado con ``formualizer`` para volcar un capítulo BC3 a MS Project."""
+
+    status: Literal["ok", "error"] = "ok"
+    hoja: str
+    capitulo_origen_codigo: str
+    capitulo_origen_nombre: str
+    modo_desglose: Literal["partidas", "solo_capitulos"] = "partidas"
+    conservar_subcapitulos: bool = True
+    coef_costes_indirectos: float = 1.0
+    produccion_diaria_eur_defecto: float = 5000.0
+    num_equipos_defecto: float = 1.0
+    total_nodos: int = 0
+    total_resumenes: int = 0
+    total_tareas_operativas: int = 0
+    total_hitos: int = 0
+    coste_total_pem: float = 0.0
+    coste_total_con_ci: float = 0.0
+    duracion_estimada_secuencial_dias: float = 0.0
+    duracion_estimada_con_vinculo_dias: float = 0.0
+    nodos: list[NodoPlanCapituloBC3] = Field(default_factory=list)
     errores_formula: list[ErrorFormulaDetalle] = Field(default_factory=list)
     mensaje: str | None = None
 
@@ -1054,4 +1143,1062 @@ class ExcelCalculationEngine:
                 else None
             ),
             valores_celdas=valores_celdas,
+        ).model_dump(mode="json")
+
+    _CHAPTER_CALC_SHEET = "_MCP_Chapter_Calc"
+
+    def _resolve_default_budget_sheet(self, hoja: str | None = None) -> str:
+        if hoja is not None and str(hoja).strip():
+            return self.resolve_sheet_name(hoja)
+        found = self._find_pbl_sheet() or self._find_pem_sheet()
+        if found is None:
+            raise ValueError(
+                f"No hay hojas de presupuesto BC3 (PEM/PBL) en el libro. Hojas: {self.list_sheets()}"
+            )
+        return found
+
+    @staticmethod
+    def _chapter_parent_map(
+        entries: list[_IndexedRow],
+    ) -> tuple[dict[str, str | None], dict[str, int]]:
+        cap_codes = {e.codigo for e in entries if e.naturaleza == "Capítulo"}
+        parent_of: dict[str, str | None] = {}
+        level_of: dict[str, int] = {}
+
+        # Ordenamos por longitud para garantizar que padres estén calculados antes
+        for code in sorted(cap_codes, key=lambda c: (c.count("."), len(c), c)):
+            parent_code: str | None = None
+            candidate = code
+            while "." in candidate:
+                candidate = candidate.rsplit(".", 1)[0]
+                if candidate in cap_codes:
+                    parent_code = candidate
+                    break
+            parent_of[code] = parent_code
+            level_of[code] = (level_of[parent_code] + 1) if parent_code is not None else 1
+
+        return parent_of, level_of
+
+    @staticmethod
+    def _eval_numeric(
+        wb: fz.Workbook,
+        sheet_name: str,
+        row: int,
+        col: int,
+    ) -> float | None:
+        val = _to_json_scalar(wb.evaluate_cell(sheet_name, row, col))
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        return None
+
+    @staticmethod
+    def _match_partida_override(
+        mapping: dict[str, float] | None,
+        entry: _IndexedRow,
+    ) -> float | None:
+        if not mapping:
+            return None
+        lowered = {str(k).strip().lower(): v for k, v in mapping.items()}
+        row_key = f"fila:{entry.row}"
+        if row_key in lowered:
+            return float(lowered[row_key])
+        if entry.capitulo_padre:
+            scoped_key = f"{entry.capitulo_padre.lower()}:{entry.codigo.lower()}"
+            if scoped_key in lowered:
+                return float(lowered[scoped_key])
+        code_key = entry.codigo.lower()
+        if code_key in lowered:
+            return float(lowered[code_key])
+        return None
+
+    def buscar_presupuesto(
+        self,
+        *,
+        hoja: str | None = None,
+        texto: str | None = None,
+        capitulo: str | None = None,
+        naturaleza: Literal["todos", "capitulos", "partidas"] = "todos",
+        nivel_maximo_capitulo: int | None = None,
+        limite: int = 50,
+    ) -> dict[str, Any]:
+        """Explora el árbol de capítulos BC3 o busca partidas por texto/código con costes evaluados."""
+        try:
+            target_sheet = self._resolve_default_budget_sheet(hoja)
+        except ValueError as exc:
+            return ResultadoBusquedaPresupuestoExcel(
+                status="error",
+                hoja=str(hoja or ""),
+                mensaje=str(exc),
+            ).model_dump(mode="json")
+
+        nat_clean = str(naturaleza or "todos").strip().lower()
+        if nat_clean not in ("todos", "capitulos", "partidas"):
+            return ResultadoBusquedaPresupuestoExcel(
+                status="error",
+                hoja=target_sheet,
+                mensaje=(
+                    f"Valor de 'naturaleza' inválido: {naturaleza!r}. "
+                    "Usa 'todos', 'capitulos' o 'partidas'."
+                ),
+            ).model_dump(mode="json")
+
+        entries = self._row_index.get(target_sheet, [])
+        if not entries:
+            return ResultadoBusquedaPresupuestoExcel(
+                status="error",
+                hoja=target_sheet,
+                mensaje=f"La hoja {target_sheet!r} no contiene un índice presupuestario BC3.",
+            ).model_dump(mode="json")
+
+        wb = self._load_workbook()
+        self.recalculate(wb)
+
+        pem_sheet = self._find_pem_sheet()
+        pbl_sheet = self._find_pbl_sheet()
+        target_layout = self._layouts[target_sheet]
+        pem_layout = self._layouts[pem_sheet] if pem_sheet else None
+        pbl_layout = self._layouts[pbl_sheet] if pbl_sheet else None
+
+        if pbl_sheet is not None and pbl_layout is not None:
+            coef_raw = self._eval_numeric(
+                wb, pbl_sheet, pbl_layout.ci_coef_row, pbl_layout.ci_coef_col
+            )
+        else:
+            coef_raw = self._eval_numeric(
+                wb, target_sheet, target_layout.ci_coef_row, target_layout.ci_coef_col
+            )
+        coef_ci = round(coef_raw, 4) if coef_raw is not None and coef_raw > 0 else 1.0
+
+        total_proyecto_pem: float | None = None
+        if pem_sheet is not None and pem_sheet in self._total_raiz_row and pem_layout is not None:
+            raiz_val = self._eval_numeric(
+                wb, pem_sheet, self._total_raiz_row[pem_sheet], pem_layout.imp_col
+            )
+            if raiz_val is not None:
+                total_proyecto_pem = round(raiz_val, 2)
+
+        parent_of_cap, level_of_cap = self._chapter_parent_map(entries)
+        cap_codes_list = [e.codigo for e in entries if e.naturaleza == "Capítulo"]
+        partidas_list = [e for e in entries if e.naturaleza == "Partida"]
+
+        subcap_counts: dict[str, int] = {
+            c: sum(1 for other in cap_codes_list if other.startswith(f"{c}."))
+            for c in cap_codes_list
+        }
+        partida_counts: dict[str, int] = {
+            c: sum(
+                1
+                for p in partidas_list
+                if p.capitulo_padre is not None
+                and (p.capitulo_padre == c or p.capitulo_padre.startswith(f"{c}."))
+            )
+            for c in cap_codes_list
+        }
+
+        cap_filter = capitulo.strip().lower() if isinstance(capitulo, str) and capitulo.strip() else None
+        tokens = _normalize_budget_text(texto).split() if texto and str(texto).strip() else []
+
+        filtered: list[tuple[_IndexedRow, int, str | None]] = []
+        for entry in entries:
+            if entry.naturaleza == "Capítulo":
+                wbs_lvl = level_of_cap.get(entry.codigo, 1)
+                parent_code = parent_of_cap.get(entry.codigo)
+                if cap_filter is not None:
+                    c_low = entry.codigo.lower()
+                    if c_low != cap_filter and not c_low.startswith(f"{cap_filter}."):
+                        continue
+            else:
+                parent_code = entry.capitulo_padre
+                wbs_lvl = (level_of_cap.get(parent_code, 1) + 1) if parent_code else 2
+                if cap_filter is not None:
+                    p_low = (parent_code or "").lower()
+                    if p_low != cap_filter and not p_low.startswith(f"{cap_filter}."):
+                        continue
+
+            if nat_clean == "capitulos" and entry.naturaleza != "Capítulo":
+                continue
+            if nat_clean == "partidas" and entry.naturaleza != "Partida":
+                continue
+            if nivel_maximo_capitulo is not None and wbs_lvl > int(nivel_maximo_capitulo):
+                continue
+
+            if tokens:
+                haystack = _normalize_budget_text(f"{entry.codigo} {entry.resumen}")
+                if not all(tok in haystack for tok in tokens):
+                    continue
+
+            filtered.append((entry, wbs_lvl, parent_code))
+
+        total_matches = len(filtered)
+        eff_limit = max(1, min(500, int(limite)))
+        sliced = filtered[:eff_limit]
+
+        items_out: list[PartidaCapituloResumenExcel] = []
+        for entry, wbs_lvl, parent_code in sliced:
+            pem_entry = self._find_paired_row(entry, pem_sheet)
+            pbl_entry = self._find_paired_row(entry, pbl_sheet)
+
+            can_val = self._eval_numeric(wb, target_sheet, entry.row, target_layout.can_col) or 0.0
+            pu_pem_val = (
+                self._eval_numeric(wb, target_sheet, entry.row, target_layout.pres_col) or 0.0
+            )
+            if pem_entry is not None and pem_sheet is not None and pem_layout is not None:
+                imp_pem_val = (
+                    self._eval_numeric(wb, pem_sheet, pem_entry.row, pem_layout.imp_col) or 0.0
+                )
+            else:
+                imp_pem_val = (
+                    self._eval_numeric(wb, target_sheet, entry.row, target_layout.imp_col) or 0.0
+                )
+
+            if entry.naturaleza == "Capítulo" and imp_pem_val > 0 and pu_pem_val == 0:
+                pu_pem_val = imp_pem_val
+
+            pu_ci_val: float | None = None
+            imp_ci_val: float | None = None
+            if pbl_entry is not None and pbl_sheet is not None and pbl_layout is not None:
+                if pbl_layout.ci_imp_col is not None:
+                    imp_ci_val = self._eval_numeric(
+                        wb, pbl_sheet, pbl_entry.row, pbl_layout.ci_imp_col
+                    )
+                if pbl_layout.ci_precio_col is not None:
+                    pu_ci_val = self._eval_numeric(
+                        wb, pbl_sheet, pbl_entry.row, pbl_layout.ci_precio_col
+                    )
+
+            if imp_ci_val is None:
+                imp_ci_val = round(imp_pem_val * coef_ci, 2)
+            if pu_ci_val is None:
+                pu_ci_val = round(pu_pem_val * coef_ci, 4)
+
+            items_out.append(
+                PartidaCapituloResumenExcel(
+                    fila=entry.row,
+                    codigo=entry.codigo,
+                    naturaleza=entry.naturaleza,  # type: ignore[arg-type]
+                    nivel_wbs=wbs_lvl,
+                    capitulo_padre=parent_code,
+                    unidad=entry.unidad,
+                    resumen=entry.resumen,
+                    cantidad=round(can_val, 4),
+                    precio_unitario_pem=round(pu_pem_val, 4),
+                    coste_pem=round(imp_pem_val, 2),
+                    precio_unitario_con_ci=round(pu_ci_val, 4),
+                    coste=round(imp_ci_val, 2),
+                    num_subcapitulos=(
+                        subcap_counts.get(entry.codigo, 0)
+                        if entry.naturaleza == "Capítulo"
+                        else 0
+                    ),
+                    num_partidas=(
+                        partida_counts.get(entry.codigo, 0)
+                        if entry.naturaleza == "Capítulo"
+                        else 0
+                    ),
+                )
+            )
+
+        return ResultadoBusquedaPresupuestoExcel(
+            status="ok",
+            hoja=target_sheet,
+            coef_costes_indirectos=coef_ci,
+            total_proyecto_pem=total_proyecto_pem,
+            total_coincidencias=total_matches,
+            devueltos=len(items_out),
+            truncado=(total_matches > len(items_out)),
+            items=items_out,
+        ).model_dump(mode="json")
+
+    def preparar_plan_capitulo_bc3(
+        self,
+        *,
+        hoja: str | None = None,
+        codigo_capitulo: str | None = None,
+        nombre_capitulo: str | None = None,
+        codigos_partidas: list[str] | None = None,
+        modo_desglose: Literal["partidas", "solo_capitulos"] = "partidas",
+        conservar_subcapitulos: bool = True,
+        incluir_hito_fin_capitulo: bool = True,
+        vincular_partidas_secuencialmente: bool = True,
+        tipo_vinculo: Literal["FS", "SS", "FF", "SF"] = "FS",
+        retardo_dias: float = 0.0,
+        produccion_diaria_eur: float = 5000.0,
+        num_equipos: float = 1.0,
+        dias_laborables_mes: float = 22.0,
+        duracion_minima_dias: float = 0.5,
+        coef_costes_indirectos: float | None = None,
+        rendimientos_por_partida: dict[str, float] | None = None,
+        duraciones_fijas_por_partida: dict[str, float] | None = None,
+        equipos_por_partida: dict[str, float] | None = None,
+        cantidades_por_partida: dict[str, float] | None = None,
+        precios_por_partida: dict[str, float] | None = None,
+        nombre_resumen_personalizado: str | None = None,
+    ) -> dict[str, Any]:
+        """Evalúa con ``formualizer`` un capítulo o selección BC3 completo y genera el plan WBS."""
+        clean_mode = str(modo_desglose or "partidas").strip().lower()
+        if clean_mode not in ("partidas", "solo_capitulos"):
+            return PlanImportacionCapituloExcel(
+                status="error",
+                hoja=str(hoja or ""),
+                capitulo_origen_codigo=str(codigo_capitulo or ""),
+                capitulo_origen_nombre=str(nombre_capitulo or ""),
+                mensaje=f"modo_desglose inválido: {modo_desglose!r}. Usa 'partidas' o 'solo_capitulos'.",
+            ).model_dump(mode="json")
+
+        if float(produccion_diaria_eur) <= 0.0:
+            return PlanImportacionCapituloExcel(
+                status="error",
+                hoja=str(hoja or ""),
+                capitulo_origen_codigo=str(codigo_capitulo or ""),
+                capitulo_origen_nombre=str(nombre_capitulo or ""),
+                mensaje=f"produccion_diaria_eur debe ser > 0 (recibido: {produccion_diaria_eur}).",
+            ).model_dump(mode="json")
+
+        if float(num_equipos) <= 0.0:
+            return PlanImportacionCapituloExcel(
+                status="error",
+                hoja=str(hoja or ""),
+                capitulo_origen_codigo=str(codigo_capitulo or ""),
+                capitulo_origen_nombre=str(nombre_capitulo or ""),
+                mensaje=f"num_equipos debe ser > 0 (recibido: {num_equipos}).",
+            ).model_dump(mode="json")
+
+        if float(dias_laborables_mes) <= 0.0 or float(duracion_minima_dias) < 0.0:
+            return PlanImportacionCapituloExcel(
+                status="error",
+                hoja=str(hoja or ""),
+                capitulo_origen_codigo=str(codigo_capitulo or ""),
+                capitulo_origen_nombre=str(nombre_capitulo or ""),
+                mensaje="dias_laborables_mes debe ser > 0 y duracion_minima_dias >= 0.",
+            ).model_dump(mode="json")
+
+        clean_cap_code = (
+            codigo_capitulo.strip()
+            if isinstance(codigo_capitulo, str) and codigo_capitulo.strip()
+            else None
+        )
+        clean_cap_name = (
+            nombre_capitulo.strip()
+            if isinstance(nombre_capitulo, str) and nombre_capitulo.strip()
+            else None
+        )
+        clean_selected_codes = [
+            str(c).strip()
+            for c in (codigos_partidas or [])
+            if isinstance(c, str) and str(c).strip()
+        ]
+        if (
+            clean_cap_code is None
+            and clean_cap_name is None
+            and not clean_selected_codes
+        ):
+            return PlanImportacionCapituloExcel(
+                status="error",
+                hoja=str(hoja or ""),
+                capitulo_origen_codigo="",
+                capitulo_origen_nombre="",
+                mensaje=(
+                    "Debes indicar 'codigo_capitulo', 'nombre_capitulo' o una lista "
+                    "'codigos_partidas'."
+                ),
+            ).model_dump(mode="json")
+
+        try:
+            target_sheet = self._resolve_default_budget_sheet(hoja)
+        except ValueError as exc:
+            return PlanImportacionCapituloExcel(
+                status="error",
+                hoja=str(hoja or ""),
+                capitulo_origen_codigo=str(clean_cap_code or ""),
+                capitulo_origen_nombre=str(clean_cap_name or ""),
+                mensaje=str(exc),
+            ).model_dump(mode="json")
+
+        entries = self._row_index.get(target_sheet, [])
+        if not entries:
+            return PlanImportacionCapituloExcel(
+                status="error",
+                hoja=target_sheet,
+                capitulo_origen_codigo=str(clean_cap_code or ""),
+                capitulo_origen_nombre=str(clean_cap_name or ""),
+                mensaje=f"La hoja {target_sheet!r} no contiene estructura BC3.",
+            ).model_dump(mode="json")
+
+        parent_of_cap, level_of_cap = self._chapter_parent_map(entries)
+        chapters = [e for e in entries if e.naturaleza == "Capítulo"]
+        anchor: _IndexedRow | None = None
+
+        if clean_cap_code is not None:
+            exact_cap = [e for e in chapters if e.codigo == clean_cap_code]
+            if not exact_cap:
+                exact_cap = [
+                    e for e in chapters if e.codigo.lower() == clean_cap_code.lower()
+                ]
+            if not exact_cap:
+                return PlanImportacionCapituloExcel(
+                    status="error",
+                    hoja=target_sheet,
+                    capitulo_origen_codigo=clean_cap_code,
+                    capitulo_origen_nombre=str(clean_cap_name or ""),
+                    mensaje=(
+                        f"No se encontró el capítulo {clean_cap_code!r} en {target_sheet!r}."
+                    ),
+                ).model_dump(mode="json")
+            anchor = exact_cap[0]
+        elif clean_cap_name is not None:
+            q_norm = _normalize_budget_text(clean_cap_name)
+            exact_name = [
+                e for e in chapters if _normalize_budget_text(e.resumen) == q_norm
+            ]
+            if len(exact_name) == 1:
+                anchor = exact_name[0]
+            else:
+                q_tokens = q_norm.split()
+                partial = [
+                    e
+                    for e in chapters
+                    if all(
+                        tok in _normalize_budget_text(f"{e.codigo} {e.resumen}")
+                        for tok in q_tokens
+                    )
+                ]
+                if not partial:
+                    return PlanImportacionCapituloExcel(
+                        status="error",
+                        hoja=target_sheet,
+                        capitulo_origen_codigo="",
+                        capitulo_origen_nombre=clean_cap_name,
+                        mensaje=(
+                            f"No se encontró ningún capítulo coincidente con {clean_cap_name!r} "
+                            f"en {target_sheet!r}."
+                        ),
+                    ).model_dump(mode="json")
+                if len(partial) > 1:
+                    opts = "; ".join(f"{e.codigo} ({e.resumen})" for e in partial[:8])
+                    return PlanImportacionCapituloExcel(
+                        status="error",
+                        hoja=target_sheet,
+                        capitulo_origen_codigo="",
+                        capitulo_origen_nombre=clean_cap_name,
+                        mensaje=(
+                            f"Múltiples capítulos coinciden con {clean_cap_name!r}: {opts}. "
+                            "Indica 'codigo_capitulo' para desambiguar."
+                        ),
+                    ).model_dump(mode="json")
+                anchor = partial[0]
+
+        op_entries: list[_IndexedRow] = []
+        subtree_chapters: list[_IndexedRow] = []
+        is_single_lump_sum_anchor = False
+
+        if clean_selected_codes:
+            pool = entries
+            if anchor is not None:
+                anc_low = anchor.codigo.lower()
+                pool = [
+                    e
+                    for e in entries
+                    if e.naturaleza == "Partida"
+                    and e.capitulo_padre is not None
+                    and (
+                        e.capitulo_padre.lower() == anc_low
+                        or e.capitulo_padre.lower().startswith(f"{anc_low}.")
+                    )
+                ]
+            else:
+                pool = [e for e in entries if e.naturaleza == "Partida"]
+
+            seen_rows: set[int] = set()
+            for token in clean_selected_codes:
+                matched_item: _IndexedRow | None = None
+                t_low = token.lower()
+                if t_low.startswith("fila:") and t_low[5:].isdigit():
+                    r_target = int(t_low[5:])
+                    for e in pool:
+                        if e.row == r_target:
+                            matched_item = e
+                            break
+                elif ":" in token:
+                    cap_part, code_part = token.split(":", 1)
+                    cp_low = cap_part.strip().lower()
+                    cd_low = code_part.strip().lower()
+                    for e in pool:
+                        if e.codigo.lower() == cd_low and (e.capitulo_padre or "").lower() == cp_low:
+                            matched_item = e
+                            break
+                else:
+                    for e in pool:
+                        if e.codigo.lower() == t_low:
+                            matched_item = e
+                            break
+                if matched_item is None:
+                    return PlanImportacionCapituloExcel(
+                        status="error",
+                        hoja=target_sheet,
+                        capitulo_origen_codigo=anchor.codigo if anchor else "SELECCION",
+                        capitulo_origen_nombre=anchor.resumen if anchor else "Selección BC3",
+                        mensaje=f"No se encontró la partida {token!r} en {target_sheet!r}.",
+                    ).model_dump(mode="json")
+                if matched_item.row not in seen_rows:
+                    seen_rows.add(matched_item.row)
+                    op_entries.append(matched_item)
+
+            root_code = anchor.codigo if anchor else "SELECCION"
+            root_title = (
+                nombre_resumen_personalizado.strip()
+                if isinstance(nombre_resumen_personalizado, str)
+                and nombre_resumen_personalizado.strip()
+                else (
+                    f"[{anchor.codigo}] {anchor.resumen}"
+                    if anchor is not None
+                    else "Selección de Partidas BC3"
+                )
+            )
+            effective_preserve_subchapters = False
+        else:
+            assert anchor is not None
+            anc_code = anchor.codigo
+            anc_low = anc_code.lower()
+            subtree_entries = [
+                e
+                for e in entries
+                if (
+                    e.naturaleza == "Capítulo"
+                    and (
+                        e.codigo.lower() == anc_low
+                        or e.codigo.lower().startswith(f"{anc_low}.")
+                    )
+                )
+                or (
+                    e.naturaleza == "Partida"
+                    and e.capitulo_padre is not None
+                    and (
+                        e.capitulo_padre.lower() == anc_low
+                        or e.capitulo_padre.lower().startswith(f"{anc_low}.")
+                    )
+                )
+            ]
+            subtree_chapters = [e for e in subtree_entries if e.naturaleza == "Capítulo"]
+            sub_partidas = [e for e in subtree_entries if e.naturaleza == "Partida"]
+
+            if clean_mode == "solo_capitulos":
+                leaf_caps = [
+                    c
+                    for c in subtree_chapters
+                    if not any(
+                        other.codigo.lower().startswith(f"{c.codigo.lower()}.")
+                        for other in subtree_chapters
+                        if other.codigo != c.codigo
+                    )
+                ]
+                if len(leaf_caps) == 1 and leaf_caps[0].codigo == anc_code:
+                    is_single_lump_sum_anchor = True
+                    op_entries = [anchor]
+                else:
+                    op_entries = leaf_caps
+            else:
+                if sub_partidas:
+                    op_entries = sub_partidas
+                else:
+                    # Capítulo a tanto alzado sin partidas hijas (p. ej. '10 ESTUDIO DE SEGURIDAD Y SALUD')
+                    is_single_lump_sum_anchor = True
+                    op_entries = [anchor]
+
+            root_code = anchor.codigo
+            root_title = (
+                nombre_resumen_personalizado.strip()
+                if isinstance(nombre_resumen_personalizado, str)
+                and nombre_resumen_personalizado.strip()
+                else f"[{anchor.codigo}] {anchor.resumen}"
+            )
+            effective_preserve_subchapters = bool(conservar_subcapitulos) and (
+                not is_single_lump_sum_anchor
+            )
+
+        # Evaluación en lote en memoria con formualizer
+        wb = self._load_workbook()
+        target_layout = self._layouts[target_sheet]
+        pem_sheet = self._find_pem_sheet()
+        pbl_sheet = self._find_pbl_sheet()
+        pem_layout = self._layouts[pem_sheet] if pem_sheet else None
+        pbl_layout = self._layouts[pbl_sheet] if pbl_sheet else None
+
+        if coef_costes_indirectos is not None:
+            if pem_sheet is not None and pem_layout is not None:
+                wb.set_value(
+                    pem_sheet,
+                    pem_layout.ci_coef_row,
+                    pem_layout.ci_coef_col,
+                    float(coef_costes_indirectos),
+                )
+            if pbl_sheet is not None and pbl_layout is not None:
+                wb.set_value(
+                    pbl_sheet,
+                    pbl_layout.ci_coef_row,
+                    pbl_layout.ci_coef_col,
+                    float(coef_costes_indirectos),
+                )
+
+        if cantidades_por_partida or precios_por_partida:
+            for op in op_entries:
+                can_ov = self._match_partida_override(cantidades_por_partida, op)
+                pres_ov = self._match_partida_override(precios_por_partida, op)
+                if can_ov is None and pres_ov is None:
+                    continue
+                pem_e = self._find_paired_row(op, pem_sheet)
+                pbl_e = self._find_paired_row(op, pbl_sheet)
+                if can_ov is not None:
+                    wb.set_value(target_sheet, op.row, target_layout.can_col, float(can_ov))
+                    if pem_e is not None and pem_sheet and pem_layout and pem_sheet != target_sheet:
+                        wb.set_value(pem_sheet, pem_e.row, pem_layout.can_col, float(can_ov))
+                    if pbl_e is not None and pbl_sheet and pbl_layout and pbl_sheet != target_sheet:
+                        wb.set_value(pbl_sheet, pbl_e.row, pbl_layout.can_col, float(can_ov))
+                if pres_ov is not None:
+                    wb.set_value(target_sheet, op.row, target_layout.pres_col, float(pres_ov))
+                    if pem_e is not None and pem_sheet and pem_layout and pem_sheet != target_sheet:
+                        wb.set_value(pem_sheet, pem_e.row, pem_layout.pres_col, float(pres_ov))
+                    if pbl_e is not None and pbl_sheet and pbl_layout and pbl_sheet != target_sheet:
+                        wb.set_value(pbl_sheet, pbl_e.row, pbl_layout.pres_col, float(pres_ov))
+
+        calc = self._CHAPTER_CALC_SHEET
+        if calc not in self._get_sheet_names(wb):
+            wb.add_sheet(calc)
+
+        q_target = _quote_sheet_name(target_sheet)
+        if pbl_sheet is not None and pbl_layout is not None:
+            ci_ref = (
+                f"{_quote_sheet_name(pbl_sheet)}!"
+                f"${col_index_to_letter(pbl_layout.ci_coef_col)}${pbl_layout.ci_coef_row}"
+            )
+        else:
+            ci_ref = (
+                f"{q_target}!${col_index_to_letter(target_layout.ci_coef_col)}${target_layout.ci_coef_row}"
+            )
+
+        for col_i, hdr in enumerate(
+            [
+                "Cantidad",
+                "PrecioPEM",
+                "CoefCI",
+                "CostePEM",
+                "PrecioCI",
+                "CosteCI",
+                "Equipos",
+                "DuracionDias",
+                "FactorDuracion",
+            ],
+            start=1,
+        ):
+            wb.set_value(calc, 1, col_i, hdr)
+
+        row_modes: list[tuple[str, float | None, float]] = []
+        min_dur_val = round(float(duracion_minima_dias), 2)
+
+        for idx, op in enumerate(op_entries):
+            r = idx + 2
+            pem_e = self._find_paired_row(op, pem_sheet)
+            pbl_e = self._find_paired_row(op, pbl_sheet)
+            can_ref = f"{q_target}!{col_index_to_letter(target_layout.can_col)}{op.row}"
+            pres_ref = f"{q_target}!{col_index_to_letter(target_layout.pres_col)}{op.row}"
+
+            wb.set_formula(calc, r, 1, f"={can_ref}")
+            wb.set_formula(calc, r, 3, f"={ci_ref}")
+
+            if op.naturaleza == "Capítulo":
+                if pem_e is not None and pem_sheet is not None and pem_layout is not None:
+                    pem_imp_ref = (
+                        f"{_quote_sheet_name(pem_sheet)}!"
+                        f"{col_index_to_letter(pem_layout.imp_col)}{pem_e.row}"
+                    )
+                    wb.set_formula(calc, r, 4, f"=ROUND({pem_imp_ref}, 2)")
+                else:
+                    imp_ref = f"{q_target}!{col_index_to_letter(target_layout.imp_col)}{op.row}"
+                    wb.set_formula(calc, r, 4, f"=ROUND({imp_ref}, 2)")
+                wb.set_formula(calc, r, 2, f"=D{r}")
+                wb.set_formula(calc, r, 5, f"=ROUND(B{r}*C{r}, 4)")
+                wb.set_formula(calc, r, 6, f"=ROUND(D{r}*C{r}, 2)")
+            else:
+                wb.set_formula(calc, r, 2, f"={pres_ref}")
+                if pem_e is not None and pem_sheet is not None and pem_layout is not None:
+                    pem_imp_ref = (
+                        f"{_quote_sheet_name(pem_sheet)}!"
+                        f"{col_index_to_letter(pem_layout.imp_col)}{pem_e.row}"
+                    )
+                    wb.set_formula(calc, r, 4, f"=ROUND({pem_imp_ref}, 2)")
+                else:
+                    wb.set_formula(calc, r, 4, f"=ROUND(A{r}*B{r}, 2)")
+
+                if pbl_e is not None and pbl_sheet is not None and pbl_layout is not None and pbl_layout.ci_precio_col and pbl_layout.ci_imp_col:
+                    q_pbl = _quote_sheet_name(pbl_sheet)
+                    pbl_pu_ci = f"{q_pbl}!{col_index_to_letter(pbl_layout.ci_precio_col)}{pbl_e.row}"
+                    pbl_imp_ci = f"{q_pbl}!{col_index_to_letter(pbl_layout.ci_imp_col)}{pbl_e.row}"
+                    wb.set_formula(
+                        calc,
+                        r,
+                        5,
+                        f"=IF(ISNUMBER({pbl_pu_ci}), {pbl_pu_ci}, ROUND(B{r}*C{r}, 4))",
+                    )
+                    wb.set_formula(
+                        calc,
+                        r,
+                        6,
+                        f"=IF(ISNUMBER({pbl_imp_ci}), ROUND({pbl_imp_ci}, 2), ROUND(D{r}*C{r}, 2))",
+                    )
+                else:
+                    wb.set_formula(calc, r, 5, f"=ROUND(B{r}*C{r}, 4)")
+                    wb.set_formula(calc, r, 6, f"=ROUND(A{r}*E{r}, 2)")
+
+            eq_val = self._match_partida_override(equipos_por_partida, op)
+            eff_eq = float(eq_val) if eq_val is not None else float(num_equipos)
+            if eff_eq <= 0.0:
+                return PlanImportacionCapituloExcel(
+                    status="error",
+                    hoja=target_sheet,
+                    capitulo_origen_codigo=root_code,
+                    capitulo_origen_nombre=root_title,
+                    mensaje=f"num_equipos debe ser > 0 para {op.codigo} (recibido: {eff_eq}).",
+                ).model_dump(mode="json")
+            wb.set_value(calc, r, 7, eff_eq)
+
+            fixed_d = self._match_partida_override(duraciones_fijas_por_partida, op)
+            rend_d = self._match_partida_override(rendimientos_por_partida, op)
+            if fixed_d is not None:
+                if float(fixed_d) < 0.0:
+                    return PlanImportacionCapituloExcel(
+                        status="error",
+                        hoja=target_sheet,
+                        capitulo_origen_codigo=root_code,
+                        capitulo_origen_nombre=root_title,
+                        mensaje=f"Duración fija negativa inválida para {op.codigo}: {fixed_d}.",
+                    ).model_dump(mode="json")
+                wb.set_value(calc, r, 8, float(fixed_d))
+                wb.set_value(calc, r, 9, float(fixed_d))
+                row_modes.append(("duracion_fija", None, eff_eq))
+            elif rend_d is not None:
+                wb.set_value(calc, r, 9, float(rend_d))
+                wb.set_formula(calc, r, 8, f"=ROUNDUP(A{r}/(I{r}*G{r}), 1)")
+                row_modes.append(("rendimiento_fisico", float(rend_d), eff_eq))
+            elif op.naturaleza == "Partida" and op.unidad.strip().lower() == "mes":
+                wb.set_value(calc, r, 9, float(dias_laborables_mes))
+                wb.set_formula(calc, r, 8, f"=ROUND(A{r}*I{r}/G{r}, 2)")
+                row_modes.append(("unidad_temporal_mes", float(dias_laborables_mes), eff_eq))
+            else:
+                wb.set_value(calc, r, 9, float(produccion_diaria_eur))
+                wb.set_formula(
+                    calc,
+                    r,
+                    8,
+                    f"=MAX({min_dur_val}, ROUNDUP(F{r}/(I{r}*G{r}), 1))",
+                )
+                row_modes.append(("produccion_economica", float(produccion_diaria_eur), eff_eq))
+
+        self.recalculate(wb)
+
+        errors: list[ErrorFormulaDetalle] = []
+        coef_eval = self._evaluate_and_check_errors(wb, calc, "C2", errors)
+        evaluated_rows: list[dict[str, Any]] = []
+        for idx, op in enumerate(op_entries):
+            r = idx + 2
+            can_v = self._evaluate_and_check_errors(wb, calc, f"A{r}", errors)
+            pu_pem_v = self._evaluate_and_check_errors(wb, calc, f"B{r}", errors)
+            c_pem_v = self._evaluate_and_check_errors(wb, calc, f"D{r}", errors)
+            pu_ci_v = self._evaluate_and_check_errors(wb, calc, f"E{r}", errors)
+            c_ci_v = self._evaluate_and_check_errors(wb, calc, f"F{r}", errors)
+            dur_v = self._evaluate_and_check_errors(wb, calc, f"H{r}", errors)
+            m_dur, m_rend, m_eq = row_modes[idx]
+            evaluated_rows.append(
+                {
+                    "entry": op,
+                    "cantidad": can_v,
+                    "pu_pem": pu_pem_v,
+                    "coste_pem": c_pem_v,
+                    "pu_ci": pu_ci_v,
+                    "coste_ci": c_ci_v,
+                    "duracion": dur_v,
+                    "modo": m_dur,
+                    "rendimiento": m_rend,
+                    "equipos": m_eq,
+                }
+            )
+
+        if errors:
+            return PlanImportacionCapituloExcel(
+                status="error",
+                hoja=target_sheet,
+                capitulo_origen_codigo=root_code,
+                capitulo_origen_nombre=root_title,
+                modo_desglose=clean_mode,  # type: ignore[arg-type]
+                conservar_subcapitulos=effective_preserve_subchapters,
+                errores_formula=errors,
+                mensaje="Se detectaron errores de fórmula al recalcular el capítulo en Excel.",
+            ).model_dump(mode="json")
+
+        coef_final = round(float(coef_eval), 4) if isinstance(coef_eval, (int, float)) else 1.0
+        eval_by_row: dict[int, dict[str, Any]] = {
+            item["entry"].row: item for item in evaluated_rows
+        }
+
+        # Construcción del árbol WBS en preorden
+        nodos: list[NodoPlanCapituloBC3] = []
+
+        if is_single_lump_sum_anchor and not incluir_hito_fin_capitulo:
+            ev = evaluated_rows[0]
+            op = ev["entry"]
+            c_pem = round(float(ev["coste_pem"]), 2)
+            c_ci = round(float(ev["coste_ci"]), 2)
+            d_val = round(float(ev["duracion"]), 2)
+            can_f = float(ev["cantidad"])
+            pu_pem_f = round(float(ev["pu_pem"]), 4)
+            pu_ci_f = round(float(ev["pu_ci"]), 4)
+            nodos.append(
+                NodoPlanCapituloBC3(
+                    orden=1,
+                    fila_excel=op.row,
+                    codigo=op.codigo,
+                    nombre_tarea=root_title,
+                    tipo_tarea="normal",
+                    nivel_relativo=0,
+                    capitulo_padre_codigo=None,
+                    unidad=op.unidad,
+                    cantidad=can_f,
+                    precio_unitario_pem=pu_pem_f,
+                    precio_unitario_con_ci=pu_ci_f,
+                    coste_pem=c_pem,
+                    coste=c_ci,
+                    duracion_dias=d_val,
+                    modo_duracion=ev["modo"],
+                    num_equipos=ev["equipos"],
+                    rendimiento_aplicado=ev["rendimiento"],
+                    notas=f"BC3 {op.codigo} | Fila Excel {op.row} | Coste PEM {c_pem:.2f} €",
+                )
+            )
+        else:
+            def _make_op_node(ev: dict[str, Any], rel_level: int, task_title: str | None = None) -> NodoPlanCapituloBC3:
+                op_e: _IndexedRow = ev["entry"]
+                c_pem_v = round(float(ev["coste_pem"]), 2)
+                c_ci_v = round(float(ev["coste_ci"]), 2)
+                d_v = round(float(ev["duracion"]), 2)
+                can_v = float(ev["cantidad"])
+                pu_pem_v = round(float(ev["pu_pem"]), 4)
+                pu_ci_v = round(float(ev["pu_ci"]), 4)
+                ud_txt = f" {op_e.unidad}" if op_e.unidad else ""
+                note_parts = [
+                    f"BC3 {op_e.codigo}",
+                    f"Fila {op_e.row}",
+                    f"Medición {can_v:g}{ud_txt}",
+                    f"PEM {c_pem_v:.2f} €",
+                    f"Con CI {c_ci_v:.2f} €",
+                ]
+                return NodoPlanCapituloBC3(
+                    orden=0,
+                    fila_excel=op_e.row,
+                    codigo=op_e.codigo,
+                    nombre_tarea=task_title or f"[{op_e.codigo}] {op_e.resumen}",
+                    tipo_tarea="normal",
+                    nivel_relativo=rel_level,
+                    capitulo_padre_codigo=op_e.capitulo_padre,
+                    unidad=op_e.unidad,
+                    cantidad=can_v,
+                    precio_unitario_pem=pu_pem_v,
+                    precio_unitario_con_ci=pu_ci_v,
+                    coste_pem=c_pem_v,
+                    coste=c_ci_v,
+                    duracion_dias=d_v,
+                    modo_duracion=ev["modo"],
+                    num_equipos=ev["equipos"],
+                    rendimiento_aplicado=ev["rendimiento"],
+                    notas=" | ".join(note_parts),
+                )
+
+            if is_single_lump_sum_anchor:
+                ev = evaluated_rows[0]
+                op = ev["entry"]
+                c_pem = round(float(ev["coste_pem"]), 2)
+                c_ci = round(float(ev["coste_ci"]), 2)
+                nodos.append(
+                    NodoPlanCapituloBC3(
+                        orden=1,
+                        fila_excel=op.row,
+                        codigo=op.codigo,
+                        nombre_tarea=root_title,
+                        tipo_tarea="resumen",
+                        nivel_relativo=0,
+                        capitulo_padre_codigo=parent_of_cap.get(op.codigo),
+                        coste_pem=c_pem,
+                        coste=c_ci,
+                        notas=f"Capítulo BC3 {op.codigo} (fila {op.row})",
+                    )
+                )
+                nodos.append(_make_op_node(ev, 1, f"Ejecución {op.resumen}"))
+            elif effective_preserve_subchapters:
+                anchor_lvl = level_of_cap.get(root_code, 1)
+                op_row_set = set(eval_by_row.keys())
+                # Qué capítulos del subárbol tienen al menos una fila operativa descendiente (o directa)
+                active_cap_codes: set[str] = {root_code}
+                for ev in evaluated_rows:
+                    op_e: _IndexedRow = ev["entry"]
+                    if op_e.naturaleza == "Capítulo":
+                        cur = parent_of_cap.get(op_e.codigo)
+                    else:
+                        cur = op_e.capitulo_padre
+                    while cur is not None:
+                        active_cap_codes.add(cur)
+                        if cur == root_code:
+                            break
+                        cur = parent_of_cap.get(cur)
+
+                cap_totals_pem: dict[str, float] = {c: 0.0 for c in active_cap_codes}
+                cap_totals_ci: dict[str, float] = {c: 0.0 for c in active_cap_codes}
+                for ev in evaluated_rows:
+                    op_e = ev["entry"]
+                    cp = round(float(ev["coste_pem"]), 2)
+                    cc = round(float(ev["coste_ci"]), 2)
+                    cur = op_e.codigo if op_e.naturaleza == "Capítulo" else op_e.capitulo_padre
+                    while cur is not None:
+                        if cur in cap_totals_pem:
+                            cap_totals_pem[cur] += cp
+                            cap_totals_ci[cur] += cc
+                        if cur == root_code:
+                            break
+                        cur = parent_of_cap.get(cur)
+
+                # Emitir subárbol en orden natural del archivo Excel
+                for row_e in entries:
+                    if row_e.naturaleza == "Capítulo":
+                        if (
+                            row_e.row in op_row_set
+                            and clean_mode == "solo_capitulos"
+                            and row_e.codigo != root_code
+                        ):
+                            rel_lvl = max(
+                                1,
+                                level_of_cap.get(row_e.codigo, anchor_lvl + 1) - anchor_lvl,
+                            )
+                            nodos.append(_make_op_node(eval_by_row[row_e.row], rel_lvl))
+                            continue
+                        if row_e.codigo not in active_cap_codes:
+                            continue
+                        rel_lvl = max(0, level_of_cap.get(row_e.codigo, anchor_lvl) - anchor_lvl)
+                        if row_e.codigo == root_code:
+                            rel_lvl = 0
+                        t_title = (
+                            root_title
+                            if row_e.codigo == root_code
+                            else f"[{row_e.codigo}] {row_e.resumen}"
+                        )
+                        nodos.append(
+                            NodoPlanCapituloBC3(
+                                orden=0,
+                                fila_excel=row_e.row,
+                                codigo=row_e.codigo,
+                                nombre_tarea=t_title,
+                                tipo_tarea="resumen",
+                                nivel_relativo=rel_lvl,
+                                capitulo_padre_codigo=parent_of_cap.get(row_e.codigo),
+                                coste_pem=round(cap_totals_pem.get(row_e.codigo, 0.0), 2),
+                                coste=round(cap_totals_ci.get(row_e.codigo, 0.0), 2),
+                                notas=f"Capítulo BC3 {row_e.codigo} (fila {row_e.row})",
+                            )
+                        )
+                    elif row_e.row in op_row_set:
+                        p_cap = row_e.capitulo_padre or root_code
+                        p_lvl = level_of_cap.get(p_cap, anchor_lvl)
+                        rel_lvl = max(1, (p_lvl - anchor_lvl) + 1)
+                        nodos.append(_make_op_node(eval_by_row[row_e.row], rel_lvl))
+            else:
+                # Estructura plana bajo raíz resumen único
+                sum_pem = round(sum(float(ev["coste_pem"]) for ev in evaluated_rows), 2)
+                sum_ci = round(sum(float(ev["coste_ci"]) for ev in evaluated_rows), 2)
+                nodos.append(
+                    NodoPlanCapituloBC3(
+                        orden=0,
+                        fila_excel=anchor.row if anchor is not None else None,
+                        codigo=root_code,
+                        nombre_tarea=root_title,
+                        tipo_tarea="resumen",
+                        nivel_relativo=0,
+                        capitulo_padre_codigo=parent_of_cap.get(root_code) if anchor else None,
+                        coste_pem=sum_pem,
+                        coste=sum_ci,
+                        notas=f"Capítulo BC3 {root_code}",
+                    )
+                )
+                for ev in evaluated_rows:
+                    nodos.append(_make_op_node(ev, 1))
+
+            if incluir_hito_fin_capitulo and nodos and nodos[0].tipo_tarea == "resumen":
+                clean_title = root_title
+                nodos.append(
+                    NodoPlanCapituloBC3(
+                        orden=0,
+                        codigo=f"HITO-{root_code}",
+                        nombre_tarea=f"Hito: Fin {clean_title}",
+                        tipo_tarea="hito",
+                        nivel_relativo=1,
+                        capitulo_padre_codigo=root_code,
+                        duracion_dias=0.0,
+                        modo_duracion="hito",
+                        coste_pem=0.0,
+                        coste=0.0,
+                        notas=f"Hito de cierre del capítulo BC3 {root_code}",
+                    )
+                )
+
+            for idx, node in enumerate(nodos, start=1):
+                node.orden = idx
+
+        op_nodes = [n for n in nodos if n.tipo_tarea == "normal"]
+        sum_nodes = [n for n in nodos if n.tipo_tarea == "resumen"]
+        mile_nodes = [n for n in nodos if n.tipo_tarea == "hito"]
+
+        total_pem = round(sum(float(n.coste_pem or 0.0) for n in op_nodes), 2)
+        total_ci = round(sum(float(n.coste or 0.0) for n in op_nodes), 2)
+        seq_sum_days = round(sum(float(n.duracion_dias) for n in op_nodes), 2)
+
+        if not op_nodes:
+            linked_span = 0.0
+        elif not vincular_partidas_secuencialmente:
+            linked_span = round(max(float(n.duracion_dias) for n in op_nodes), 2)
+        else:
+            prev_es = 0.0
+            prev_ef = float(op_nodes[0].duracion_dias)
+            max_ef = prev_ef
+            lag = float(retardo_dias)
+            ltype = str(tipo_vinculo or "FS").upper()
+            for node in op_nodes[1:]:
+                dur_curr = float(node.duracion_dias)
+                if ltype == "FS":
+                    es_curr = prev_ef + lag
+                elif ltype == "SS":
+                    es_curr = prev_es + lag
+                elif ltype == "FF":
+                    es_curr = prev_ef + lag - dur_curr
+                else:  # SF
+                    es_curr = prev_es + lag - dur_curr
+                es_curr = max(0.0, es_curr)
+                ef_curr = es_curr + dur_curr
+                if ef_curr > max_ef:
+                    max_ef = ef_curr
+                prev_es, prev_ef = es_curr, ef_curr
+            linked_span = round(max_ef, 2)
+
+        return PlanImportacionCapituloExcel(
+            status="ok",
+            hoja=target_sheet,
+            capitulo_origen_codigo=root_code,
+            capitulo_origen_nombre=root_title,
+            modo_desglose=clean_mode,  # type: ignore[arg-type]
+            conservar_subcapitulos=effective_preserve_subchapters,
+            coef_costes_indirectos=coef_final,
+            produccion_diaria_eur_defecto=round(float(produccion_diaria_eur), 2),
+            num_equipos_defecto=round(float(num_equipos), 2),
+            total_nodos=len(nodos),
+            total_resumenes=len(sum_nodes),
+            total_tareas_operativas=len(op_nodes),
+            total_hitos=len(mile_nodes),
+            coste_total_pem=total_pem,
+            coste_total_con_ci=total_ci,
+            duracion_estimada_secuencial_dias=seq_sum_days,
+            duracion_estimada_con_vinculo_dias=linked_span,
+            nodos=nodos,
         ).model_dump(mode="json")

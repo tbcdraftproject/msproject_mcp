@@ -24,11 +24,14 @@ from msproject_mcp.project_adapter import (
     DesktopCOMAdapter,
     MSProjectAdapterError,
     ProjectAdapterProtocol,
+    WbsImportNodeInput,
+    normalize_link_type,
     validate_assign_equipment_request,
     validate_create_task_request,
     validate_manage_task_links_request,
     validate_update_task_progress_request,
     validate_update_task_request,
+    validate_wbs_tree_import_request,
 )
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.server")
@@ -37,21 +40,24 @@ mcp = FastMCP(
     "MSProject_Gemini_Bridge",
     instructions=(
         "Puente MCP entre Microsoft Project y un motor de cálculo presupuestario "
-        "en Excel (formualizer). Permite calcular duraciones/costes en Excel, "
-        "analizar en profundidad la ruta crítica y holguras CPM (analizar_ruta_critica), "
-        "obtener los equipos asociados y su desglose de tarifas/costes "
-        "(consultar_equipos_y_costes), generar informes de evolución de producción "
-        "mensual (Curva S con exportación a xlsx/csv/markdown), consultar carga de "
-        "trabajo y sobreasignaciones de recursos, crear tareas normales/resumen/hitos "
+        "en Excel (formualizer). Permite explorar la estructura BC3 del presupuesto "
+        "(buscar_presupuesto_excel y recurso project://presupuesto/estructura), calcular "
+        "duraciones/costes en Excel (calcular_parametros_tarea_excel), volcar "
+        "capítulos/subcapítulos o selecciones de partidas BC3 directamente a MS Project "
+        "(importar_capitulo_excel_a_ms_project), analizar en profundidad la ruta crítica "
+        "y holguras CPM (analizar_ruta_critica), obtener los equipos asociados y su desglose "
+        "de tarifas/costes (consultar_equipos_y_costes), generar informes de evolución de "
+        "producción mensual (Curva S con exportación a xlsx/csv/markdown), consultar carga "
+        "de trabajo y sobreasignaciones de recursos, crear tareas normales/resumen/hitos "
         "(crear_tarea_ms_project, crear_tarea_resumen_ms_project, crear_hito_ms_project), "
         "actualizar avance real de tareas (actualizar_avance_tareas_ms_project), "
         "modificar atributos de tareas existentes (modificar_tarea_ms_project), "
         "gestionar dependencias avanzadas FC/CC/FF/CF con retardos/adelantos "
         "(vincular_tareas_ms_project), y crear o asignar equipos/materiales/costes "
         "a tareas (asignar_equipos_ms_project). "
-        "Antes de ejecutar cualquiera de las herramientas de creación o modificación "
-        "con confirmado=True, solicita primero una vista previa con confirmado=False "
-        "y obtén autorización explícita del usuario."
+        "Antes de ejecutar cualquiera de las herramientas de creación, importación BC3 o "
+        "modificación con confirmado=True, solicita primero una vista previa con "
+        "confirmado=False y obtén autorización explícita del usuario."
     ),
 )
 
@@ -136,6 +142,326 @@ def calcular_parametros_tarea_excel(
             "status": "error",
             "hoja": hoja,
             "error_code": "excel_engine_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def buscar_presupuesto_excel(
+    hoja: str | None = None,
+    texto: str | None = None,
+    capitulo: str | None = None,
+    naturaleza: Literal["todos", "capitulos", "partidas"] = "todos",
+    nivel_maximo_capitulo: int | None = None,
+    limite: int = 50,
+) -> dict[str, Any]:
+    """Explora y busca capítulos, subcapítulos o partidas en el presupuesto Excel BC3.
+
+    Evalúa fórmulas con ``formualizer`` y devuelve el listado filtrado junto con el
+    coeficiente de costes indirectos, importes PEM y totales con CI.
+
+    Args:
+        hoja: Nombre exacto o alias de hoja (ej. ``'PBL '``, ``'PBL'``, ``'PEM'``).
+            Si se omite usa ``PBL `` cuando existe o la primera hoja BC3 detectada.
+        texto: Subcadena de búsqueda insensible a acentos sobre código o resumen.
+        capitulo: Código de capítulo o prefijo jerárquico para acotar resultados
+            (ej. ``'01'``, ``'02.02'``).
+        naturaleza: ``'todos'``, ``'capitulos'`` o ``'partidas'``.
+        nivel_maximo_capitulo: Profundidad WBS máxima cuando se consultan capítulos.
+        limite: Número máximo de elementos devueltos en ``items`` (por defecto 50).
+    """
+    try:
+        engine = get_excel_engine()
+        return engine.buscar_presupuesto(
+            hoja=hoja,
+            texto=texto,
+            capitulo=capitulo,
+            naturaleza=naturaleza,
+            nivel_maximo_capitulo=nivel_maximo_capitulo,
+            limite=limite,
+        )
+    except Exception as exc:
+        logger.exception("Error inesperado en buscar_presupuesto_excel")
+        return {
+            "status": "error",
+            "hoja": hoja,
+            "error_code": "excel_engine_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+def importar_capitulo_excel_a_ms_project(
+    hoja: str | None = None,
+    codigo_capitulo: str | None = None,
+    nombre_capitulo: str | None = None,
+    codigos_partidas: list[str] | None = None,
+    modo_desglose: Literal["partidas", "solo_capitulos"] = "partidas",
+    conservar_subcapitulos: bool = True,
+    incluir_hito_fin_capitulo: bool = True,
+    vincular_partidas_secuencialmente: bool = True,
+    tipo_vinculo: str = "FC",
+    retardo_dias: float = 0.0,
+    produccion_diaria_eur: float = 5000.0,
+    num_equipos: float = 1.0,
+    dias_laborables_mes: float = 22.0,
+    duracion_minima_dias: float = 0.5,
+    coef_costes_indirectos: float | None = None,
+    rendimientos_por_partida: dict[str, float] | None = None,
+    duraciones_fijas_por_partida: dict[str, float] | None = None,
+    equipos_por_partida: dict[str, float] | None = None,
+    cantidades_por_partida: dict[str, float] | None = None,
+    precios_por_partida: dict[str, float] | None = None,
+    nombre_resumen_personalizado: str | None = None,
+    tarea_resumen_padre_id: int | None = None,
+    predecesora_id: int | None = None,
+    fecha_inicio: str | None = None,
+    confirmado: bool = False,
+) -> dict[str, Any]:
+    """Puente directo Excel BC3 -> Microsoft Project con cálculo en ``formualizer`` y HITL.
+
+    Calcula en una sola pasada en memoria toda la jerarquía de un capítulo,
+    subcapítulo o selección de partidas (costes PEM/CI, duraciones desde
+    producción diaria o rendimiento unitario y estructura resumen/subcapítulos/hito)
+    y la vuelca en Microsoft Project respetando ``confirmado=False`` antes de mutar.
+
+    Args:
+        hoja: Nombre o alias de hoja (por defecto ``'PBL '`` / ``'PEM'``).
+        codigo_capitulo: Código exacto del capítulo o subcapítulo raíz (ej. ``'01.02'``).
+        nombre_capitulo: Nombre o subcadena del capítulo si no se conoce el código.
+        codigos_partidas: Lista opcional de códigos de partida para importación selectiva.
+        modo_desglose: ``'partidas'`` (desglosa capítulos/subcapítulos/partidas) o
+            ``'solo_capitulos'`` (importa solo resúmenes por subcapítulo o tarea agregada).
+        conservar_subcapitulos: Si True mantiene la jerarquía intermedia de subcapítulos.
+        incluir_hito_fin_capitulo: Si True añade un hito de cierre ``Hito: Fin ...``.
+        vincular_partidas_secuencialmente: Si True encadena las tareas operativas en serie
+            (y el hito final a la última operativa).
+        tipo_vinculo: Tipo de dependencia entre tareas (``'FC'``, ``'CC'``, ``'FF'``, ``'CF'``
+            o equivalentes ``'FS'``, ``'SS'``, ``'SF'``).
+        retardo_dias: Retardo (>0) o adelanto (<0) en días laborables entre predecesoras.
+        produccion_diaria_eur: Ratio económico por defecto (EUR/día por equipo) para capítulos
+            y partidas sin rendimiento específico.
+        num_equipos: Número de equipos por defecto (>= 1 salvo override por partida).
+        dias_laborables_mes: Días laborables por mes para partidas medidas en ``mes``.
+        duracion_minima_dias: Duración mínima en días para tareas operativas no nulas.
+        coef_costes_indirectos: Sobrescribe opcionalmente el coeficiente CI de la hoja.
+        rendimientos_por_partida: Mapa ``codigo_partida -> rendimiento_diario`` (cantidad/día).
+        duraciones_fijas_por_partida: Mapa ``codigo_partida -> duracion_dias`` fija.
+        equipos_por_partida: Mapa ``codigo_partida -> num_equipos`` específico.
+        cantidades_por_partida: Mapa ``codigo_partida -> cantidad`` sobrescrita en memoria.
+        precios_por_partida: Mapa ``codigo_partida -> precio_unitario`` sobrescrito en memoria.
+        nombre_resumen_personalizado: Título alternativo para la tarea resumen raíz.
+        tarea_resumen_padre_id: ID de tarea resumen existente en MS Project donde anidar el árbol.
+        predecesora_id: ID de tarea predecesora existente en MS Project para la primera operativa.
+        fecha_inicio: Fecha de inicio opcional (``YYYY-MM-DD``) aplicable a las operativas iniciales.
+        confirmado: Debe ser ``False`` primero para mostrar la vista previa HITL y
+            ``True`` únicamente tras aprobación explícita del usuario.
+    """
+    try:
+        eng_link_type, spa_link_type = normalize_link_type(tipo_vinculo)
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Validación controlada rechazada en importar_capitulo_excel_a_ms_project: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_task_parameters",
+            "message": str(exc),
+        }
+
+    try:
+        engine = get_excel_engine()
+        plan = engine.preparar_plan_capitulo_bc3(
+            hoja=hoja,
+            codigo_capitulo=codigo_capitulo,
+            nombre_capitulo=nombre_capitulo,
+            codigos_partidas=codigos_partidas,
+            modo_desglose=modo_desglose,
+            conservar_subcapitulos=conservar_subcapitulos,
+            incluir_hito_fin_capitulo=incluir_hito_fin_capitulo,
+            vincular_partidas_secuencialmente=vincular_partidas_secuencialmente,
+            tipo_vinculo=eng_link_type,
+            retardo_dias=retardo_dias,
+            produccion_diaria_eur=produccion_diaria_eur,
+            num_equipos=num_equipos,
+            dias_laborables_mes=dias_laborables_mes,
+            duracion_minima_dias=duracion_minima_dias,
+            coef_costes_indirectos=coef_costes_indirectos,
+            rendimientos_por_partida=rendimientos_por_partida,
+            duraciones_fijas_por_partida=duraciones_fijas_por_partida,
+            equipos_por_partida=equipos_por_partida,
+            cantidades_por_partida=cantidades_por_partida,
+            precios_por_partida=precios_por_partida,
+            nombre_resumen_personalizado=nombre_resumen_personalizado,
+        )
+    except Exception as exc:
+        logger.exception("Error inesperado calculando plan BC3 en importar_capitulo_excel_a_ms_project")
+        return {
+            "status": "error",
+            "hoja": hoja,
+            "error_code": "excel_bc3_error",
+            "message": str(exc),
+        }
+
+    if plan.get("status") != "ok":
+        error_payload = dict(plan)
+        error_payload.setdefault("error_code", "excel_bc3_error")
+        if "message" not in error_payload:
+            error_payload["message"] = error_payload.get(
+                "mensaje", "Error al preparar el plan BC3 desde Excel."
+            )
+        return error_payload
+
+    try:
+        wbs_nodes = [
+            WbsImportNodeInput(
+                code=node.get("codigo"),
+                name=node["nombre_tarea"],
+                task_type=node["tipo_tarea"],
+                relative_level=int(node["nivel_relativo"]),
+                duration_days=node.get("duracion_dias"),
+                cost=node.get("coste"),
+                notes=node.get("notas"),
+            )
+            for node in plan.get("nodos", [])
+        ]
+        (
+            validated_nodes,
+            validated_eng_link,
+            validated_spa_link,
+            validated_lag,
+            validated_start_date,
+            validated_parent_id,
+            validated_pred_id,
+        ) = validate_wbs_tree_import_request(
+            nodes=wbs_nodes,
+            tarea_resumen_padre_id=tarea_resumen_padre_id,
+            predecesora_id=predecesora_id,
+            tipo_vinculo=spa_link_type,
+            retardo_dias=retardo_dias,
+            fecha_inicio=fecha_inicio,
+        )
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Validación WBS rechazada en importar_capitulo_excel_a_ms_project: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_task_parameters",
+            "message": str(exc),
+        }
+
+    if not confirmado:
+        nodos_plan = list(plan.get("nodos", []))
+        preview_limit = 80
+        nodos_vista_previa = nodos_plan[:preview_limit]
+        vista_previa_truncada = len(nodos_plan) > preview_limit
+        cap_label = (
+            f"{plan.get('capitulo_origen_codigo')} {plan.get('capitulo_origen_nombre')}"
+            if plan.get("capitulo_origen_codigo")
+            else str(plan.get("capitulo_origen_nombre") or "Selección BC3")
+        ).strip()
+        extra_parts: list[str] = []
+        if validated_parent_id is not None:
+            extra_parts.append(f"dentro de la tarea resumen ID {validated_parent_id}")
+        if validated_pred_id is not None:
+            extra_parts.append(f"tras predecesora ID {validated_pred_id}")
+        if validated_start_date is not None:
+            extra_parts.append(f"inicio {validated_start_date}")
+        extra_txt = f" ({', '.join(extra_parts)})" if extra_parts else ""
+
+        proposed_action: dict[str, Any] = {
+            "operation": "import_excel_bc3_chapter",
+            "tool_name": "importar_capitulo_excel_a_ms_project",
+            "hoja": plan.get("hoja"),
+            "capitulo_origen_codigo": plan.get("capitulo_origen_codigo"),
+            "capitulo_origen_nombre": plan.get("capitulo_origen_nombre"),
+            "modo_desglose": plan.get("modo_desglose"),
+            "conservar_subcapitulos": plan.get("conservar_subcapitulos"),
+            "incluir_hito_fin_capitulo": incluir_hito_fin_capitulo,
+            "vincular_partidas_secuencialmente": vincular_partidas_secuencialmente,
+            "tipo_vinculo": validated_spa_link,
+            "retardo_dias": validated_lag,
+            "tarea_resumen_padre_id": validated_parent_id,
+            "predecesora_id": validated_pred_id,
+            "fecha_inicio": validated_start_date,
+            "coef_costes_indirectos": plan.get("coef_costes_indirectos"),
+            "produccion_diaria_eur_defecto": plan.get("produccion_diaria_eur_defecto"),
+            "num_equipos_defecto": plan.get("num_equipos_defecto"),
+            "total_nodos": plan.get("total_nodos"),
+            "total_resumenes": plan.get("total_resumenes"),
+            "total_tareas_operativas": plan.get("total_tareas_operativas"),
+            "total_hitos": plan.get("total_hitos"),
+            "coste_total_pem": plan.get("coste_total_pem"),
+            "coste_total_con_ci": plan.get("coste_total_con_ci"),
+            "duracion_estimada_secuencial_dias": plan.get("duracion_estimada_secuencial_dias"),
+            "duracion_estimada_con_vinculo_dias": plan.get("duracion_estimada_con_vinculo_dias"),
+            "nodos_vista_previa": nodos_vista_previa,
+            "vista_previa_truncada": vista_previa_truncada,
+            "errores_formula": plan.get("errores_formula", []),
+        }
+        return {
+            "status": "pending_confirmation",
+            "requires_user_confirmation": True,
+            "proposed_action": proposed_action,
+            "message": (
+                f"Confirmación requerida antes de modificar Microsoft Project: se volcará "
+                f"'{cap_label}' desde Excel ({plan.get('hoja')}) con "
+                f"{plan.get('total_resumenes')} resumen(es), "
+                f"{plan.get('total_tareas_operativas')} tarea(s) operativa(s) y "
+                f"{plan.get('total_hitos')} hito(s); coste total con CI "
+                f"{round(float(plan.get('coste_total_con_ci') or 0.0), 2)} EUR y duración "
+                f"estimada {plan.get('duracion_estimada_con_vinculo_dias')} días{extra_txt}."
+            ),
+            "next_step": (
+                "Solicita confirmación al usuario y vuelve a invocar "
+                "importar_capitulo_excel_a_ms_project con confirmado=True."
+            ),
+        }
+
+    try:
+        adapter = get_project_adapter()
+        result = adapter.import_wbs_tree(
+            nodes=validated_nodes,
+            tarea_resumen_padre_id=validated_parent_id,
+            predecesora_id=validated_pred_id,
+            vincular_secuencialmente=vincular_partidas_secuencialmente,
+            tipo_vinculo=validated_spa_link,
+            retardo_dias=validated_lag,
+            fecha_inicio=validated_start_date,
+        )
+        payload = result.model_dump(mode="json")
+        payload["excel_plan"] = {
+            "hoja": plan.get("hoja"),
+            "capitulo_origen_codigo": plan.get("capitulo_origen_codigo"),
+            "capitulo_origen_nombre": plan.get("capitulo_origen_nombre"),
+            "modo_desglose": plan.get("modo_desglose"),
+            "conservar_subcapitulos": plan.get("conservar_subcapitulos"),
+            "coef_costes_indirectos": plan.get("coef_costes_indirectos"),
+            "coste_total_pem": plan.get("coste_total_pem"),
+            "coste_total_con_ci": plan.get("coste_total_con_ci"),
+            "duracion_estimada_secuencial_dias": plan.get("duracion_estimada_secuencial_dias"),
+            "duracion_estimada_con_vinculo_dias": plan.get("duracion_estimada_con_vinculo_dias"),
+            "errores_formula": plan.get("errores_formula", []),
+        }
+        return payload
+    except MSProjectAdapterError as exc:
+        logger.warning(
+            "Error controlado de MS Project en importar_capitulo_excel_a_ms_project: %s",
+            exc.message,
+        )
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en importar_capitulo_excel_a_ms_project")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
             "message": str(exc),
         }
 
@@ -1346,6 +1672,34 @@ def obtener_equipos_y_costes_recurso() -> str:
             {
                 "status": "error",
                 "error_code": "unexpected_msproject_error",
+                "message": str(exc),
+            },
+            ensure_ascii=False,
+        )
+
+
+@mcp.resource(
+    "project://presupuesto/estructura",
+    name="estructura_presupuesto_excel_bc3",
+    description="Estructura jerárquica de capítulos y subcapítulos del presupuesto Excel BC3 activo con importes PEM y con Costes Indirectos.",
+    mime_type="application/json",
+)
+def obtener_estructura_presupuesto_recurso() -> str:
+    """Recurso MCP estático de solo lectura con el índice de capítulos BC3 del libro Excel."""
+    try:
+        engine = get_excel_engine()
+        data = engine.buscar_presupuesto(
+            naturaleza="capitulos",
+            nivel_maximo_capitulo=3,
+            limite=200,
+        )
+        return json.dumps(data, ensure_ascii=False)
+    except Exception as exc:
+        logger.exception("Error inesperado en project://presupuesto/estructura")
+        return json.dumps(
+            {
+                "status": "error",
+                "error_code": "excel_engine_error",
                 "message": str(exc),
             },
             ensure_ascii=False,

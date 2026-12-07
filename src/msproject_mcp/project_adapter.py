@@ -357,6 +357,51 @@ class AssignEquipmentResult(BaseModel):
     assignments: list[AppliedEquipmentAssignmentItem] = Field(default_factory=list)
 
 
+class WbsImportNodeInput(BaseModel):
+    """Nodo normalizado para volcado jerárquico WBS en MS Project."""
+
+    code: str | None = None
+    name: str
+    task_type: Literal["resumen", "normal", "hito"] = "normal"
+    relative_level: int = 0
+    duration_days: float = 0.0
+    cost: float | None = None
+    notes: str | None = None
+
+
+class ImportedWbsTaskItem(BaseModel):
+    """Detalle de cada tarea creada tras importar una estructura WBS."""
+
+    task_id: int | str
+    unique_id: int | str | None = None
+    code: str | None = None
+    name: str
+    task_type: Literal["resumen", "normal", "hito"]
+    outline_level: int
+    duration_days: float = 0.0
+    cost: float | None = None
+    predecessors: str = ""
+
+
+class ImportedWbsTreeResult(BaseModel):
+    """Resultado estructurado de ``import_wbs_tree``."""
+
+    status: Literal["ok"] = "ok"
+    project_name: str
+    root_task_id: int | str
+    root_unique_id: int | str | None = None
+    root_name: str
+    parent_summary_id: int | None = None
+    summary_tasks_created: int = 0
+    operational_tasks_created: int = 0
+    milestones_created: int = 0
+    links_created: int = 0
+    total_cost: float = 0.0
+    root_duration_days: float = 0.0
+    closing_milestone_task_id: int | str | None = None
+    created_tasks: list[ImportedWbsTaskItem] = Field(default_factory=list)
+
+
 
 class ProjectStatusReport(BaseModel):
     """Informe ejecutivo agregado del estado del proyecto activo."""
@@ -647,6 +692,19 @@ class ProjectAdapterProtocol(Protocol):
         modo_si_ya_asignado: Literal["actualizar", "omitir", "error"] = "actualizar",
     ) -> AssignEquipmentResult:
         """Crea recursos si faltan (Trabajo/Material/Coste) y los asigna a tareas."""
+
+    def import_wbs_tree(
+        self,
+        *,
+        nodes: list[dict[str, Any] | WbsImportNodeInput],
+        tarea_resumen_padre_id: int | None = None,
+        predecesora_id: int | None = None,
+        vincular_secuencialmente: bool = True,
+        tipo_vinculo: str = "FC",
+        retardo_dias: float = 0.0,
+        fecha_inicio: str | None = None,
+    ) -> ImportedWbsTreeResult:
+        """Inserta una jerarquía WBS completa (resúmenes multinivel, partidas e hitos)."""
 
 
 def _format_project_date(value: Any) -> str | None:
@@ -1635,6 +1693,153 @@ def validate_assign_equipment_request(
         crear_si_no_existe=bool(crear_si_no_existe),
         actualizar_tarifa_si_existe=bool(actualizar_tarifa_si_existe),
         modo_si_ya_asignado=clean_dup_mode,  # type: ignore[arg-type]
+    )
+
+
+def validate_wbs_tree_import_request(
+    *,
+    nodes: list[dict[str, Any] | WbsImportNodeInput],
+    tarea_resumen_padre_id: int | None = None,
+    predecesora_id: int | None = None,
+    tipo_vinculo: str = "FC",
+    retardo_dias: float = 0.0,
+    fecha_inicio: str | None = None,
+) -> tuple[
+    list[WbsImportNodeInput],
+    Literal["FS", "SS", "FF", "SF"],
+    Literal["FC", "CC", "FF", "CF"],
+    float,
+    str | None,
+    int | None,
+    int | None,
+]:
+    """Valida en Python puro una jerarquía WBS antes de crear nodos en MS Project."""
+    if not nodes:
+        raise MSProjectAdapterError(
+            "La estructura WBS a importar no contiene nodos.",
+            error_code="empty_wbs_nodes",
+        )
+
+    if tarea_resumen_padre_id is not None and int(tarea_resumen_padre_id) < 1:
+        raise MSProjectAdapterError(
+            f"El ID de tarea resumen padre debe ser >= 1 (recibido: {tarea_resumen_padre_id}).",
+            error_code="invalid_task_id",
+        )
+    if predecesora_id is not None and int(predecesora_id) < 1:
+        raise MSProjectAdapterError(
+            f"El ID de tarea predecesora debe ser >= 1 (recibido: {predecesora_id}).",
+            error_code="invalid_task_id",
+        )
+
+    norm_en, norm_es = normalize_link_type(tipo_vinculo)
+    lag_days = round(float(retardo_dias if retardo_dias is not None else 0.0), 2)
+    start_iso = _validate_iso_date_field(fecha_inicio, "fecha_inicio")
+
+    validated: list[WbsImportNodeInput] = []
+    prev_level = 0
+    for idx, raw_node in enumerate(nodes):
+        if isinstance(raw_node, WbsImportNodeInput):
+            n_data = raw_node.model_dump()
+        elif isinstance(raw_node, dict):
+            n_data = dict(raw_node)
+        else:
+            raise MSProjectAdapterError(
+                f"Nodo WBS #{idx + 1} inválido.",
+                error_code="invalid_wbs_node",
+            )
+
+        clean_name = str(n_data.get("name") or "").strip()
+        if not clean_name:
+            raise MSProjectAdapterError(
+                f"El nombre del nodo WBS #{idx + 1} no puede estar vacío.",
+                error_code="invalid_task_name",
+            )
+
+        t_type = str(n_data.get("task_type") or "normal").strip().lower()
+        if t_type not in ("resumen", "normal", "hito"):
+            raise MSProjectAdapterError(
+                f"Tipo de nodo WBS inválido en #{idx + 1}: {t_type!r}.",
+                error_code="invalid_task_type",
+            )
+
+        rel_lvl = int(n_data.get("relative_level", 0))
+        if rel_lvl < 0:
+            raise MSProjectAdapterError(
+                f"El nivel relativo del nodo #{idx + 1} debe ser >= 0.",
+                error_code="invalid_wbs_level",
+            )
+        if idx == 0 and rel_lvl != 0:
+            raise MSProjectAdapterError(
+                "El nodo raíz de la jerarquía WBS debe tener relative_level=0.",
+                error_code="invalid_wbs_root_level",
+            )
+        if idx > 0 and rel_lvl > prev_level + 1:
+            raise MSProjectAdapterError(
+                f"Salto jerárquico inválido en nodo #{idx + 1}: {prev_level} -> {rel_lvl}.",
+                error_code="invalid_wbs_level_jump",
+            )
+        prev_level = rel_lvl
+
+        dur_val = round(float(n_data.get("duration_days", 0.0) or 0.0), 2)
+        if dur_val < 0.0:
+            raise MSProjectAdapterError(
+                f"La duración en días del nodo #{idx + 1} debe ser >= 0.",
+                error_code="invalid_duration",
+            )
+        if t_type == "hito":
+            dur_val = 0.0
+
+        raw_cost = n_data.get("cost")
+        cost_val = round(float(raw_cost), 2) if raw_cost is not None else None
+        if cost_val is not None and cost_val < 0.0:
+            raise MSProjectAdapterError(
+                f"El coste del nodo #{idx + 1} debe ser >= 0.",
+                error_code="invalid_cost",
+            )
+
+        clean_code = (
+            str(n_data["code"]).strip()
+            if n_data.get("code") is not None and str(n_data["code"]).strip()
+            else None
+        )
+        clean_notes = (
+            str(n_data["notes"]).strip()
+            if n_data.get("notes") is not None and str(n_data["notes"]).strip()
+            else None
+        )
+
+        validated.append(
+            WbsImportNodeInput(
+                code=clean_code,
+                name=clean_name,
+                task_type=t_type,  # type: ignore[arg-type]
+                relative_level=rel_lvl,
+                duration_days=dur_val,
+                cost=cost_val,
+                notes=clean_notes,
+            )
+        )
+
+    for idx, node in enumerate(validated):
+        if node.task_type == "resumen":
+            has_child = (
+                idx + 1 < len(validated)
+                and validated[idx + 1].relative_level == node.relative_level + 1
+            )
+            if not has_child:
+                raise MSProjectAdapterError(
+                    f"El capítulo resumen '{node.name}' debe ir seguido de al menos un hijo.",
+                    error_code="empty_wbs_summary_node",
+                )
+
+    return (
+        validated,
+        norm_en,
+        norm_es,
+        lag_days,
+        start_iso,
+        int(tarea_resumen_padre_id) if tarea_resumen_padre_id is not None else None,
+        int(predecesora_id) if predecesora_id is not None else None,
     )
 
 
@@ -3048,6 +3253,246 @@ class DesktopCOMAdapter:
             if _is_com_exception(exc, com_error_cls):
                 raise MSProjectCOMError(
                     f"Error COM al crear/asignar equipos: {exc}",
+                    hresult=_extract_hresult(exc),
+                ) from exc
+            raise
+
+    def import_wbs_tree(
+        self,
+        *,
+        nodes: list[dict[str, Any] | WbsImportNodeInput],
+        tarea_resumen_padre_id: int | None = None,
+        predecesora_id: int | None = None,
+        vincular_secuencialmente: bool = True,
+        tipo_vinculo: str = "FC",
+        retardo_dias: float = 0.0,
+        fecha_inicio: str | None = None,
+    ) -> ImportedWbsTreeResult:
+        """Inserta una estructura WBS completa (resúmenes multinivel, partidas e hitos) vía COM."""
+        (
+            validated_nodes,
+            norm_en,
+            _norm_es,
+            lag_days,
+            start_iso,
+            parent_id,
+            pred_id,
+        ) = validate_wbs_tree_import_request(
+            nodes=nodes,
+            tarea_resumen_padre_id=tarea_resumen_padre_id,
+            predecesora_id=predecesora_id,
+            tipo_vinculo=tipo_vinculo,
+            retardo_dias=retardo_dias,
+            fecha_inicio=fecha_inicio,
+        )
+
+        project, com_error_cls = self._get_active_project()
+        hours_per_day = self._get_hours_per_day(project)
+        minutes_per_day = hours_per_day * 60.0
+        project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
+
+        pj_type_map: dict[str, int] = {
+            "FF": PJ_LINK_FINISH_TO_FINISH,
+            "FS": PJ_LINK_FINISH_TO_START,
+            "SF": PJ_LINK_START_TO_FINISH,
+            "SS": PJ_LINK_START_TO_START,
+        }
+        pj_type = pj_type_map[norm_en]
+        lag_mins = round(float(lag_days) * minutes_per_day, 2)
+        lag_com_arg: int | float = (
+            int(lag_mins) if abs(lag_mins - round(lag_mins)) < 1e-6 else lag_mins
+        )
+
+        try:
+            tasks_collection = _safe_getattr(project, "Tasks", None)
+            if tasks_collection is None:
+                raise MSProjectCOMError("La colección ActiveProject.Tasks no está disponible.")
+
+            # Prevalidación de referencias antes de crear nodos en COM
+            pred_task = (
+                self._find_task_by_id(project, pred_id)
+                if pred_id is not None
+                else None
+            )
+            parent_task = (
+                self._find_task_by_id(project, parent_id)
+                if parent_id is not None
+                else None
+            )
+
+            if parent_task is not None:
+                parent_lvl, next_insert_pos = self._find_subtree_end_collection_pos(
+                    project, parent_task
+                )
+                base_level = parent_lvl + 1
+            else:
+                next_insert_pos = None
+                base_level = 1
+
+            created_records: list[tuple[WbsImportNodeInput, Any]] = []
+            assigned_start = False
+
+            for node in validated_nodes:
+                t_obj = self._add_com_task(tasks_collection, node.name, next_insert_pos)
+                if next_insert_pos is not None:
+                    next_insert_pos += 1
+                target_lvl = base_level + node.relative_level
+                t_obj.OutlineLevel = target_lvl
+
+                if node.task_type in ("normal", "hito"):
+                    eff_dur_days = 0.0 if node.task_type == "hito" else node.duration_days
+                    t_obj.Duration = round(eff_dur_days * minutes_per_day, 2)
+                    if node.task_type == "hito":
+                        t_obj.Milestone = True
+                    if node.cost is not None:
+                        t_obj.Cost = float(node.cost)
+                    if start_iso is not None and not assigned_start:
+                        t_obj.Start = start_iso
+                        assigned_start = True
+
+                if node.notes:
+                    t_obj.Notes = node.notes
+
+                created_records.append((node, t_obj))
+
+            def _add_link(pred_o: Any, succ_o: Any, dep_pj_type: int, dep_lag: int | float) -> None:
+                deps_col = _safe_getattr(succ_o, "TaskDependencies", None)
+                if deps_col is not None:
+                    deps_col.Add(pred_o, dep_pj_type, dep_lag)
+                elif dep_pj_type == PJ_LINK_FINISH_TO_START and abs(float(dep_lag)) < 1e-6:
+                    succ_o.LinkPredecessors(pred_o)
+                else:
+                    raise MSProjectCOMError(
+                        "La colección TaskDependencies no está disponible para aplicar tipo/retardo."
+                    )
+
+            links_created = 0
+            op_indices = [
+                i for i, (n, _) in enumerate(created_records) if n.task_type == "normal"
+            ]
+
+            if pred_task is not None:
+                first_target = (
+                    created_records[op_indices[0]][1]
+                    if op_indices
+                    else created_records[0][1]
+                )
+                _add_link(pred_task, first_target, PJ_LINK_FINISH_TO_START, 0)
+                links_created += 1
+
+            if vincular_secuencialmente and len(op_indices) > 1:
+                for pos_i in range(len(op_indices) - 1):
+                    prev_obj = created_records[op_indices[pos_i]][1]
+                    next_obj = created_records[op_indices[pos_i + 1]][1]
+                    _add_link(prev_obj, next_obj, pj_type, lag_com_arg)
+                    links_created += 1
+
+            # Enlazar hitos con la última tarea operativa precedente
+            for idx, (node, t_obj) in enumerate(created_records):
+                if node.task_type == "hito":
+                    prior_ops = [op_i for op_i in op_indices if op_i < idx]
+                    anchor_idx = prior_ops[-1] if prior_ops else (op_indices[-1] if op_indices else None)
+                    if anchor_idx is not None:
+                        _add_link(
+                            created_records[anchor_idx][1],
+                            t_obj,
+                            PJ_LINK_FINISH_TO_START,
+                            0,
+                        )
+                        links_created += 1
+
+            created_items: list[ImportedWbsTaskItem] = []
+            summary_cnt = 0
+            op_cnt = 0
+            mile_cnt = 0
+            closing_milestone_id: int | str | None = None
+
+            for node, t_obj in created_records:
+                tid = int(_safe_getattr(t_obj, "ID", 0))
+                tuid = _safe_getattr(t_obj, "UniqueID", None)
+                is_sum = bool(_safe_getattr(t_obj, "Summary", node.task_type == "resumen"))
+                is_mile = bool(_safe_getattr(t_obj, "Milestone", node.task_type == "hito"))
+                eff_type: Literal["resumen", "normal", "hito"] = (
+                    "hito"
+                    if is_mile
+                    else ("resumen" if is_sum else node.task_type)
+                )
+                if eff_type == "resumen":
+                    summary_cnt += 1
+                elif eff_type == "hito":
+                    mile_cnt += 1
+                    closing_milestone_id = tid
+                else:
+                    op_cnt += 1
+
+                raw_d = _safe_float(_safe_getattr(t_obj, "Duration", 0.0), 0.0)
+                dur_days_out = (
+                    round(raw_d / minutes_per_day, 2)
+                    if eff_type == "resumen" and raw_d > 0 and minutes_per_day > 0
+                    else (0.0 if eff_type == "hito" else node.duration_days)
+                )
+                raw_c = _safe_float(_safe_getattr(t_obj, "Cost", 0.0), 0.0)
+                cost_out = (
+                    round(raw_c, 2)
+                    if raw_c > 0 or node.cost is not None
+                    else node.cost
+                )
+                created_items.append(
+                    ImportedWbsTaskItem(
+                        task_id=tid,
+                        unique_id=tuid,
+                        code=node.code,
+                        name=str(_safe_getattr(t_obj, "Name", node.name)),
+                        task_type=eff_type,
+                        outline_level=max(
+                            1,
+                            int(
+                                _safe_float(
+                                    _safe_getattr(
+                                        t_obj, "OutlineLevel", base_level + node.relative_level
+                                    ),
+                                    float(base_level + node.relative_level),
+                                )
+                            ),
+                        ),
+                        duration_days=dur_days_out,
+                        cost=cost_out,
+                        predecessors=str(_safe_getattr(t_obj, "Predecessors", "") or ""),
+                    )
+                )
+
+            root_item = created_items[0]
+            op_cost_sum = round(
+                sum(float(it.cost or 0.0) for it in created_items if it.task_type == "normal"),
+                2,
+            )
+            total_cost_out = (
+                round(float(root_item.cost), 2)
+                if root_item.cost is not None and float(root_item.cost) > 0
+                else op_cost_sum
+            )
+
+            return ImportedWbsTreeResult(
+                project_name=project_name,
+                root_task_id=root_item.task_id,
+                root_unique_id=root_item.unique_id,
+                root_name=root_item.name,
+                parent_summary_id=parent_id,
+                summary_tasks_created=summary_cnt,
+                operational_tasks_created=op_cnt,
+                milestones_created=mile_cnt,
+                links_created=links_created,
+                total_cost=total_cost_out,
+                root_duration_days=root_item.duration_days,
+                closing_milestone_task_id=closing_milestone_id,
+                created_tasks=created_items,
+            )
+        except MSProjectAdapterError:
+            raise
+        except Exception as exc:
+            if _is_com_exception(exc, com_error_cls):
+                raise MSProjectCOMError(
+                    f"Error COM al importar estructura WBS: {exc}",
                     hresult=_extract_hresult(exc),
                 ) from exc
             raise
@@ -5897,6 +6342,255 @@ class ProjectOnlineCSOMAdapter:
                 assignments_updated_count=assignments_updated_count,
                 resources=[info for _, _, _, _, info in resolved_resources],
                 assignments=applied_assignments,
+            )
+        finally:
+            if checked_out:
+                try:
+                    self._request("POST", "/Draft/checkIn(true)")
+                except Exception as checkin_exc:
+                    logger.error(
+                        "Error ejecutando checkIn(true) en Project Online: %s",
+                        checkin_exc,
+                    )
+
+    def import_wbs_tree(
+        self,
+        *,
+        nodes: list[dict[str, Any] | WbsImportNodeInput],
+        tarea_resumen_padre_id: int | None = None,
+        predecesora_id: int | None = None,
+        vincular_secuencialmente: bool = True,
+        tipo_vinculo: str = "FC",
+        retardo_dias: float = 0.0,
+        fecha_inicio: str | None = None,
+    ) -> ImportedWbsTreeResult:
+        """Inserta una estructura WBS multinivel completa en Project Online vía Draft API."""
+        (
+            validated_nodes,
+            norm_en,
+            _norm_es,
+            lag_days,
+            start_iso,
+            parent_id,
+            pred_id,
+        ) = validate_wbs_tree_import_request(
+            nodes=nodes,
+            tarea_resumen_padre_id=tarea_resumen_padre_id,
+            predecesora_id=predecesora_id,
+            tipo_vinculo=tipo_vinculo,
+            retardo_dias=retardo_dias,
+            fecha_inicio=fecha_inicio,
+        )
+
+        dep_type_map: dict[str, int] = {
+            "FF": PJ_LINK_FINISH_TO_FINISH,
+            "FS": PJ_LINK_FINISH_TO_START,
+            "SF": PJ_LINK_START_TO_FINISH,
+            "SS": PJ_LINK_START_TO_START,
+        }
+        dep_type_num = dep_type_map[norm_en]
+        lag_tenths = int(round(float(lag_days) * 8.0 * 600.0))
+
+        checked_out = False
+        try:
+            self._request("POST", "/checkOut()")
+            checked_out = True
+
+            guid_by_task_num: dict[int, str] = {}
+            level_by_task_num: dict[int, int] = {}
+            if parent_id is not None or pred_id is not None:
+                draft_tasks = self._extract_odata_results(
+                    self._request("GET", "/Draft/Tasks")
+                )
+                for idx, item in enumerate(draft_tasks, start=1):
+                    t_num = int(item.get("TaskIndex") or item.get("InternalId") or idx)
+                    t_guid = str(item.get("Id") or "")
+                    if t_guid:
+                        guid_by_task_num[t_num] = t_guid
+                    level_by_task_num[t_num] = max(1, int(item.get("OutlineLevel") or 1))
+
+            ext_pred_guid: str | None = None
+            if pred_id is not None:
+                ext_pred_guid = guid_by_task_num.get(pred_id)
+                if not ext_pred_guid:
+                    raise TaskNotFoundError(pred_id)
+
+            parent_guid_by_rel_level: dict[int, str] = {}
+            base_level = 1
+            if parent_id is not None:
+                ext_parent_guid = guid_by_task_num.get(parent_id)
+                if not ext_parent_guid:
+                    raise TaskNotFoundError(parent_id)
+                parent_guid_by_rel_level[-1] = ext_parent_guid
+                base_level = level_by_task_num.get(parent_id, 1) + 1
+
+            created_records: list[tuple[WbsImportNodeInput, str, int | str]] = []
+            assigned_start = False
+
+            for node in validated_nodes:
+                node_guid = str(uuid.uuid4())
+                parent_guid = parent_guid_by_rel_level.get(node.relative_level - 1)
+                payload: dict[str, Any] = {
+                    "Id": node_guid,
+                    "Name": node.name,
+                }
+                if parent_guid is not None:
+                    payload["ParentId"] = parent_guid
+                if node.notes:
+                    payload["Notes"] = node.notes
+                if node.task_type == "hito":
+                    payload["IsMilestone"] = True
+                    payload["Duration"] = "0d"
+                elif node.task_type == "normal":
+                    payload["Duration"] = f"{node.duration_days:g}d"
+                    if node.cost is not None:
+                        payload["Cost"] = float(node.cost)
+                if node.task_type in ("normal", "hito") and start_iso is not None and not assigned_start:
+                    payload["Start"] = start_iso
+                    assigned_start = True
+
+                created_resp = self._extract_odata_entity(
+                    self._request("POST", "/Draft/Tasks/add", payload=payload)
+                )
+                eff_guid = str(created_resp.get("Id") or node_guid)
+                eff_id: int | str = (
+                    created_resp.get("TaskIndex")
+                    or created_resp.get("InternalId")
+                    or eff_guid
+                )
+                parent_guid_by_rel_level[node.relative_level] = eff_guid
+                created_records.append((node, eff_guid, eff_id))
+
+            links_created = 0
+            op_indices = [
+                i for i, (n, _, _) in enumerate(created_records) if n.task_type == "normal"
+            ]
+            preds_str_by_guid: dict[str, list[str]] = {}
+
+            def _add_csom_link(
+                start_guid: str,
+                start_label: int | str,
+                end_guid: str,
+                d_type: int,
+                l_tenths: int,
+                l_days: float,
+                t_en: str,
+            ) -> None:
+                nonlocal links_created
+                link_payload: dict[str, Any] = {
+                    "Id": str(uuid.uuid4()),
+                    "StartId": start_guid,
+                    "EndId": end_guid,
+                    "DependencyType": d_type,
+                }
+                if l_tenths != 0:
+                    link_payload["LinkLag"] = l_tenths
+                self._request("POST", "/Draft/TaskLinks/add", payload=link_payload)
+                links_created += 1
+                if d_type == PJ_LINK_FINISH_TO_START and abs(l_days) < 1e-6:
+                    preds_str_by_guid.setdefault(end_guid, []).append(str(start_label))
+                else:
+                    lag_txt = f"{l_days:+g}d" if abs(l_days) >= 1e-6 else ""
+                    preds_str_by_guid.setdefault(end_guid, []).append(
+                        f"{start_label}{t_en}{lag_txt}"
+                    )
+
+            if ext_pred_guid is not None and pred_id is not None:
+                first_idx = op_indices[0] if op_indices else 0
+                _add_csom_link(
+                    ext_pred_guid,
+                    pred_id,
+                    created_records[first_idx][1],
+                    PJ_LINK_FINISH_TO_START,
+                    0,
+                    0.0,
+                    "FS",
+                )
+
+            if vincular_secuencialmente and len(op_indices) > 1:
+                for pos_i in range(len(op_indices) - 1):
+                    _, p_guid, p_id = created_records[op_indices[pos_i]]
+                    _, n_guid, _ = created_records[op_indices[pos_i + 1]]
+                    _add_csom_link(
+                        p_guid,
+                        p_id,
+                        n_guid,
+                        dep_type_num,
+                        lag_tenths,
+                        lag_days,
+                        norm_en,
+                    )
+
+            for idx, (node, t_guid, _) in enumerate(created_records):
+                if node.task_type == "hito":
+                    prior_ops = [op_i for op_i in op_indices if op_i < idx]
+                    anchor_idx = (
+                        prior_ops[-1]
+                        if prior_ops
+                        else (op_indices[-1] if op_indices else None)
+                    )
+                    if anchor_idx is not None:
+                        _, p_guid, p_id = created_records[anchor_idx]
+                        _add_csom_link(
+                            p_guid,
+                            p_id,
+                            t_guid,
+                            PJ_LINK_FINISH_TO_START,
+                            0,
+                            0.0,
+                            "FS",
+                        )
+
+            self._request("POST", "/Draft/publish(true)")
+
+            created_items: list[ImportedWbsTaskItem] = []
+            summary_cnt = 0
+            op_cnt = 0
+            mile_cnt = 0
+            closing_milestone_id: int | str | None = None
+            op_cost_sum = 0.0
+            op_dur_sum = 0.0
+
+            for node, eff_guid, eff_id in created_records:
+                if node.task_type == "resumen":
+                    summary_cnt += 1
+                elif node.task_type == "hito":
+                    mile_cnt += 1
+                    closing_milestone_id = eff_id
+                else:
+                    op_cnt += 1
+                    op_cost_sum += float(node.cost or 0.0)
+                    op_dur_sum += float(node.duration_days or 0.0)
+
+                created_items.append(
+                    ImportedWbsTaskItem(
+                        task_id=eff_id,
+                        unique_id=eff_guid,
+                        code=node.code,
+                        name=node.name,
+                        task_type=node.task_type,
+                        outline_level=base_level + node.relative_level,
+                        duration_days=0.0 if node.task_type == "hito" else node.duration_days,
+                        cost=node.cost,
+                        predecessors=",".join(preds_str_by_guid.get(eff_guid, [])),
+                    )
+                )
+
+            root_item = created_items[0]
+            return ImportedWbsTreeResult(
+                project_name=self.config.project_id,
+                root_task_id=root_item.task_id,
+                root_unique_id=root_item.unique_id,
+                root_name=root_item.name,
+                parent_summary_id=parent_id,
+                summary_tasks_created=summary_cnt,
+                operational_tasks_created=op_cnt,
+                milestones_created=mile_cnt,
+                links_created=links_created,
+                total_cost=round(op_cost_sum, 2),
+                root_duration_days=round(op_dur_sum, 2),
+                closing_milestone_task_id=closing_milestone_id,
+                created_tasks=created_items,
             )
         finally:
             if checked_out:
