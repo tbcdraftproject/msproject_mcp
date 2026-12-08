@@ -64,6 +64,37 @@ FALLBACK_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-lite",
 )
 
+# Nº de fallos 503 consecutivos tolerados antes de cambiar al siguiente modelo.
+OVERLOAD_FAIL_FAST_ATTEMPTS = 2
+
+
+class ModelOverloadedError(Exception):
+    """El modelo respondió 503/UNAVAILABLE repetidamente; conviene cambiar de modelo."""
+
+    def __init__(self, original: BaseException) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
+def resolve_thinking_config(model: str | None) -> types.ThinkingConfig | None:
+    """``thinking_level`` (por defecto LOW) solo para modelos ``gemini-3*``.
+
+    Se controla con ``GEMINI_THINKING_LEVEL`` = low|medium|high|minimal|off.
+    Los modelos 2.5 usan ``thinking_budget`` y rechazarían ``thinking_level`` (400).
+    """
+    if not model or not model.startswith("gemini-3"):
+        return None
+    raw = os.environ.get("GEMINI_THINKING_LEVEL", "low").strip().lower()
+    if raw in ("off", "none", ""):
+        return None
+    level = getattr(types.ThinkingLevel, raw.upper(), None)
+    if level is None:
+        level = types.ThinkingLevel.LOW
+    # gemini-3.8-flash no admite MINIMAL (error de validación).
+    if level == types.ThinkingLevel.MINIMAL and "3.8" in model:
+        level = types.ThinkingLevel.LOW
+    return types.ThinkingConfig(thinking_level=level)
+
 DEFAULT_SYSTEM_INSTRUCTION = (
     "Eres un asistente de Dirección de Proyectos de Ingeniería Civil conectado a "
     "Microsoft Project, a un libro presupuestario Excel (formualizer) y a presupuestos "
@@ -302,6 +333,16 @@ class GeminiQuotaController:
             for token in ("429", "RESOURCE_EXHAUSTED", "RATE_LIMIT", "503", "UNAVAILABLE")
         )
 
+    @staticmethod
+    def is_overload_error(exc: BaseException) -> bool:
+        """Sobrecarga del modelo (503/UNAVAILABLE), distinta de la cuota 429."""
+        target = extract_primary_exception(exc)
+        code = getattr(target, "code", None) or getattr(target, "status_code", None)
+        if isinstance(code, int):
+            return code == 503
+        text = str(target).upper()
+        return "503" in text or "UNAVAILABLE" in text
+
     def compute_backoff(self, attempt: int) -> float:
         """Calcula retardo exponencial acotado con jitter positivo."""
         raw_delay = min(
@@ -316,9 +357,16 @@ class GeminiQuotaController:
         operation: Callable[[], Awaitable[Any]],
         estimated_tokens: int = 1024,
         on_wait: ProgressCallback | None = None,
+        overload_fail_fast: int | None = None,
     ) -> Any:
-        """Ejecuta una llamada a Gemini respetando RPM/TPM y reintentos exponenciales."""
+        """Ejecuta una llamada a Gemini respetando RPM/TPM y reintentos exponenciales.
+
+        Si ``overload_fail_fast`` es un entero N, tras N fallos consecutivos por
+        sobrecarga (503/UNAVAILABLE) se lanza ``ModelOverloadedError`` para que el
+        llamador cambie de modelo en vez de seguir reintentando el mismo.
+        """
         last_exc: Exception | None = None
+        overload_streak = 0
         for attempt in range(self.config.max_retries + 1):
             entry = await self.acquire(
                 estimated_tokens=estimated_tokens,
@@ -335,6 +383,12 @@ class GeminiQuotaController:
                 last_exc = exc
                 if attempt >= self.config.max_retries or not self.is_retryable_error(exc):
                     raise
+                if overload_fail_fast is not None and self.is_overload_error(exc):
+                    overload_streak += 1
+                    if overload_streak >= overload_fail_fast:
+                        raise ModelOverloadedError(exc) from exc
+                else:
+                    overload_streak = 0
                 delay = self.compute_backoff(attempt)
                 logger.warning(
                     "Error transitorio en Gemini (intento %d/%d): %s. Reintentando en %.2fs.",
@@ -537,11 +591,15 @@ class ContextCacheManager:
         system_instruction: str,
         tools: list[types.Tool],
         temperature: float | None = None,
+        model: str | None = None,
     ) -> types.GenerateContentConfig:
         """Construye ``GenerateContentConfig`` usando ``cached_content`` si está disponible."""
         kwargs: dict[str, Any] = {}
         if temperature is not None:
             kwargs["temperature"] = temperature
+        thinking = resolve_thinking_config(model)
+        if thinking is not None:
+            kwargs["thinking_config"] = thinking
         if self.cached_content_name:
             return types.GenerateContentConfig(
                 cached_content=self.cached_content_name,
@@ -835,6 +893,7 @@ class MSProjectGeminiOrchestrator:
         gen_config = self.cache_manager.build_generate_config(
             system_instruction=self.system_instruction,
             tools=gemini_tools,
+            model=active_model,
         )
 
         logger.info(
@@ -1008,17 +1067,28 @@ class MSProjectGeminiOrchestrator:
                         _invoke_model,
                         estimated_tokens=estimated_tokens,
                         on_wait=_emit,
+                        overload_fail_fast=(
+                            OVERLOAD_FAIL_FAST_ATTEMPTS
+                            if self.allow_model_fallback and fallback_queue
+                            else None
+                        ),
                     )
                     break
                 except Exception as exc:
+                    overloaded = isinstance(exc, ModelOverloadedError)
                     if (
                         self.allow_model_fallback
                         and fallback_queue
-                        and _is_model_not_found(exc)
+                        and (overloaded or _is_model_not_found(exc))
                     ):
                         next_model = fallback_queue.pop(0)
+                        reason = (
+                            "está sobrecargado (503)"
+                            if overloaded
+                            else "no está disponible (404)"
+                        )
                         fb_msg = (
-                            f"El modelo Gemini {active_model!r} no está disponible (404); "
+                            f"El modelo Gemini {active_model!r} {reason}; "
                             f"cambiando automáticamente a {next_model!r}."
                         )
                         logger.warning(fb_msg)
@@ -1038,6 +1108,7 @@ class MSProjectGeminiOrchestrator:
                         gen_config = self.cache_manager.build_generate_config(
                             system_instruction=self.system_instruction,
                             tools=gemini_tools,
+                            model=next_model,
                         )
                         continue
                     raise

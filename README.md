@@ -222,3 +222,8 @@ En la pestaña **Tools**:
    - Prueba `consultar_detalle_asignaciones_recurso` pasando `recurso_id` o `nombre_recurso` (por ejemplo `"Jefe de Obra"`).
    - Prueba `crear_tarea_ms_project` primero con `confirmado: false` para verificar `pending_confirmation`, y repite con `confirmado: true` para escribir en el `.mpp` activo.
 5. En la pestaña **Resources**, inspecciona `project://estado/resumen`, `project://produccion/mensual` y `project://recursos/carga`.
+
+### Latencia y saturación de Gemini
+
+- Tras 2 errores 503 consecutivos el orquestador cambia automáticamente al siguiente modelo de `FALLBACK_GEMINI_MODELS` (evento `model_fallback`).
+- Para modelos `gemini-3*` se envía `thinking_level=LOW` por defecto. Variable `GEMINI_THINKING_LEVEL` = `low|medium|high|minimal|off` (`off` no envía nada). Los `gemini-2.5-*` nunca lo reciben.
