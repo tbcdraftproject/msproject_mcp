@@ -1332,6 +1332,9 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
             statusTextEl.textContent = ev.message || "Esperando respuesta de Gemini...";
             pushFeedItem("⏳", ev.message || "Esperando respuesta...", "wait");
             break;
+          case "llm_usage":
+            pushFeedItem("📊", ev.message || "Tokens", "llm");
+            break;
           case "quota_wait":
             statusTextEl.textContent = ev.message || "Esperando cuota Gemini...";
             pushFeedItem("🚦", ev.message || "Límite de cuota Gemini", "warn");

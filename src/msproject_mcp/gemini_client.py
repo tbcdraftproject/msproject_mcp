@@ -579,7 +579,7 @@ class ContextCacheManager:
                     model,
                 )
             else:
-                logger.debug(
+                logger.warning(
                     "Context Caching no disponible para %s (usando modo inline): %s",
                     model,
                     exc,
@@ -1105,6 +1105,13 @@ class MSProjectGeminiOrchestrator:
                         self.model = next_model
                         cached_name = None
                         self.cache_manager.cached_content_name = None
+                        cached_name = await self.cache_manager.prepare_cache(
+                            client=self._client,
+                            model=next_model,
+                            system_instruction=self.system_instruction,
+                            tools=gemini_tools,
+                            static_contents=static_cache_context,
+                        )
                         gen_config = self.cache_manager.build_generate_config(
                             system_instruction=self.system_instruction,
                             tools=gemini_tools,
@@ -1116,6 +1123,27 @@ class MSProjectGeminiOrchestrator:
                     heartbeat_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await heartbeat_task
+
+            usage = getattr(response, "usage_metadata", None)
+            prompt_tokens = getattr(usage, "prompt_token_count", None)
+            cached_tokens = getattr(usage, "cached_content_token_count", None) or 0
+            if isinstance(prompt_tokens, int):
+                usage_msg = (
+                    f"Tokens turno {turns}: prompt={prompt_tokens} "
+                    f"(cacheados={cached_tokens}), salida="
+                    f"{getattr(usage, 'candidates_token_count', None)}"
+                )
+                logger.info("📊 [Gemini] %s", usage_msg)
+                await _emit(
+                    {
+                        "type": "llm_usage",
+                        "turn": turns,
+                        "model": active_model,
+                        "prompt_tokens": prompt_tokens,
+                        "cached_tokens": cached_tokens,
+                        "message": usage_msg,
+                    }
+                )
 
             model_content = _extract_response_content(response)
             if model_content is not None:
