@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import random
@@ -23,9 +24,10 @@ import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -37,7 +39,11 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.memory import create_client_server_memory_streams
 from pydantic import BaseModel, Field
 
-from msproject_mcp import configure_stderr_logging
+from msproject_mcp import (
+    configure_stderr_logging,
+    summarize_tool_args,
+    summarize_tool_result,
+)
 
 try:
     from dotenv import load_dotenv as _load_dotenv
@@ -212,7 +218,11 @@ class GeminiQuotaController:
     def _current_tpm(self) -> int:
         return sum(item.tokens for item in self._entries)
 
-    async def acquire(self, estimated_tokens: int = 1024) -> _UsageEntry:
+    async def acquire(
+        self,
+        estimated_tokens: int = 1024,
+        on_wait: ProgressCallback | None = None,
+    ) -> _UsageEntry:
         """Espera si se alcanzan los límites de RPM o TPM y registra la petición."""
         est_tokens = max(1, int(estimated_tokens))
         while True:
@@ -260,6 +270,23 @@ class GeminiQuotaController:
                 self.config.tpm_limit,
                 wait_seconds,
             )
+            if on_wait is not None:
+                await _notify_progress(
+                    on_wait,
+                    {
+                        "type": "quota_wait",
+                        "reason": "rate_limit",
+                        "wait_seconds": round(wait_seconds, 2),
+                        "rpm": len(self._entries),
+                        "rpm_limit": self.config.rpm_limit,
+                        "tpm": self._current_tpm(),
+                        "tpm_limit": self.config.tpm_limit,
+                        "message": (
+                            f"Cuota Gemini alcanzada (RPM {len(self._entries)}/{self.config.rpm_limit}). "
+                            f"Esperando {wait_seconds:.1f}s..."
+                        ),
+                    },
+                )
             await self._sleep_fn(wait_seconds)
 
     @staticmethod
@@ -288,11 +315,15 @@ class GeminiQuotaController:
         self,
         operation: Callable[[], Awaitable[Any]],
         estimated_tokens: int = 1024,
+        on_wait: ProgressCallback | None = None,
     ) -> Any:
         """Ejecuta una llamada a Gemini respetando RPM/TPM y reintentos exponenciales."""
         last_exc: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
-            entry = await self.acquire(estimated_tokens=estimated_tokens)
+            entry = await self.acquire(
+                estimated_tokens=estimated_tokens,
+                on_wait=on_wait,
+            )
             try:
                 result = await operation()
                 usage = getattr(result, "usage_metadata", None)
@@ -312,6 +343,22 @@ class GeminiQuotaController:
                     exc,
                     delay,
                 )
+                if on_wait is not None:
+                    await _notify_progress(
+                        on_wait,
+                        {
+                            "type": "quota_wait",
+                            "reason": "transient_error",
+                            "attempt": attempt + 1,
+                            "max_retries": self.config.max_retries,
+                            "wait_seconds": round(delay, 2),
+                            "error": str(exc),
+                            "message": (
+                                f"Error transitorio en Gemini (intento {attempt + 1}/{self.config.max_retries}). "
+                                f"Reintentando en {delay:.1f}s..."
+                            ),
+                        },
+                    )
                 await self._sleep_fn(delay)
 
         if last_exc is not None:
@@ -510,6 +557,24 @@ class ContextCacheManager:
 ConfirmationHandler = Callable[[dict[str, Any]], bool | Awaitable[bool]]
 
 
+ProgressCallback = Callable[[dict[str, Any]], Any]
+
+
+async def _notify_progress(
+    callback: ProgressCallback | None,
+    event: dict[str, Any],
+) -> None:
+    """Envía un evento de progreso a un callback síncrono o asíncrono sin propagar errores."""
+    if callback is None:
+        return
+    try:
+        outcome = callback(event)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except Exception as exc:
+        logger.debug("Error ignorado en progress_callback: %s", exc)
+
+
 @dataclass
 class OrchestrationResult:
     """Resultado completo de una interacción con Gemini + herramientas MCP."""
@@ -521,6 +586,8 @@ class OrchestrationResult:
     updated_history: list[Any] = field(default_factory=list)
     pending_confirmations: list[dict[str, Any]] = field(default_factory=list)
     model_used: str = ""
+    activity_log: list[dict[str, Any]] = field(default_factory=list)
+    thoughts_text: str = ""
 
 
 _ENV_LOCK = threading.RLock()
@@ -649,6 +716,8 @@ class MSProjectGeminiOrchestrator:
         server_env: dict[str, str] | None = None,
         in_process: bool = False,
         allow_model_fallback: bool = True,
+        heartbeat_interval_seconds: float = 2.0,
+        stream_llm: bool = True,
     ) -> None:
         self.model = model
         self.system_instruction = system_instruction
@@ -659,6 +728,8 @@ class MSProjectGeminiOrchestrator:
         self.server_env = server_env
         self.in_process = in_process
         self.allow_model_fallback = allow_model_fallback
+        self.heartbeat_interval_seconds = float(heartbeat_interval_seconds)
+        self.stream_llm = bool(stream_llm)
 
         if genai_client is not None:
             self._client = genai_client
@@ -677,6 +748,8 @@ class MSProjectGeminiOrchestrator:
         confirmation_handler: ConfirmationHandler | None = None,
         static_cache_context: list[Any] | None = None,
         history: Sequence[Any] | None = None,
+        progress_callback: ProgressCallback | None = None,
+        stream_llm: bool | None = None,
     ) -> OrchestrationResult:
         """Abre una sesión MCP (en memoria o ``stdio``) contra ``msproject_mcp.server`` y ejecuta la consulta."""
         if self.in_process:
@@ -688,6 +761,8 @@ class MSProjectGeminiOrchestrator:
                     confirmation_handler=confirmation_handler,
                     static_cache_context=static_cache_context,
                     history=history,
+                    progress_callback=progress_callback,
+                    stream_llm=stream_llm,
                 )
 
         env = dict(os.environ)
@@ -711,6 +786,8 @@ class MSProjectGeminiOrchestrator:
                         confirmation_handler=confirmation_handler,
                         static_cache_context=static_cache_context,
                         history=history,
+                        progress_callback=progress_callback,
+                        stream_llm=stream_llm,
                     )
         except BaseException as exc:
             if hasattr(exc, "exceptions"):
@@ -727,8 +804,20 @@ class MSProjectGeminiOrchestrator:
         confirmation_handler: ConfirmationHandler | None = None,
         static_cache_context: list[Any] | None = None,
         history: Sequence[Any] | None = None,
+        progress_callback: ProgressCallback | None = None,
+        stream_llm: bool | None = None,
     ) -> OrchestrationResult:
         """Ejecuta el bucle de razonamiento y tool-calling sobre una ``ClientSession`` activa."""
+        run_t0 = time.perf_counter()
+        activity_log: list[dict[str, Any]] = []
+        all_thoughts: list[str] = []
+
+        async def _emit(event: dict[str, Any]) -> None:
+            payload = {**event, "ts_ms": round((time.perf_counter() - run_t0) * 1000.0, 1)}
+            if payload.get("type") not in ("llm_text_delta", "llm_thought_delta"):
+                activity_log.append(payload)
+            await _notify_progress(progress_callback, payload)
+
         tools_result = await session.list_tools()
         mcp_tools = getattr(tools_result, "tools", tools_result)
         gemini_tools = mcp_tools_to_gemini_tools(mcp_tools)
@@ -748,6 +837,22 @@ class MSProjectGeminiOrchestrator:
             tools=gemini_tools,
         )
 
+        logger.info(
+            "🔌 [Orchestrator] Sesión MCP lista (%d herramientas · modelo %s · cache=%s)",
+            len(gemini_tools),
+            active_model,
+            "sí" if cached_name else "no",
+        )
+        await _emit(
+            {
+                "type": "session_ready",
+                "model": active_model,
+                "tools_count": len(gemini_tools),
+                "cached": cached_name is not None,
+                "message": f"Sesión MCP lista ({len(gemini_tools)} herramientas · modelo {active_model})",
+            }
+        )
+
         contents: list[Any] = list(history) if history else []
         contents.append(
             types.Content(
@@ -758,27 +863,151 @@ class MSProjectGeminiOrchestrator:
         executed_calls: list[dict[str, Any]] = []
         pending_confirmations: list[dict[str, Any]] = []
         turns = 0
+        use_streaming = (
+            self.stream_llm if stream_llm is None else bool(stream_llm)
+        ) and callable(getattr(self._client.models, "generate_content_stream", None))
+        _stream_sentinel = object()
 
         for _ in range(max_turns):
             turns += 1
+            turn_t0 = time.perf_counter()
             estimated_tokens = estimate_prompt_tokens(
                 contents,
                 system_instruction=None if cached_name else self.system_instruction,
             )
+            turn_msg = f"Turno {turns}/{max_turns}: consultando a {active_model} (~{estimated_tokens} tokens)..."
+            logger.info("🧠 [Gemini %d/%d] %s", turns, max_turns, turn_msg)
+            await _emit(
+                {
+                    "type": "llm_turn_start",
+                    "turn": turns,
+                    "max_turns": max_turns,
+                    "model": active_model,
+                    "estimated_tokens": estimated_tokens,
+                    "streaming": use_streaming,
+                    "message": turn_msg,
+                }
+            )
 
             while True:
+                attempt_thoughts: list[str] = []
+                attempt_streamed = [False]
+
                 async def _invoke_model() -> Any:
-                    return await asyncio.to_thread(
-                        self._client.models.generate_content,
+                    attempt_thoughts.clear()
+                    if not use_streaming:
+                        attempt_streamed[0] = False
+                        return await asyncio.to_thread(
+                            self._client.models.generate_content,
+                            model=active_model,
+                            contents=contents,
+                            config=gen_config,
+                        )
+
+                    attempt_streamed[0] = True
+                    stream_iter = await asyncio.to_thread(
+                        self._client.models.generate_content_stream,
                         model=active_model,
                         contents=contents,
                         config=gen_config,
                     )
+                    raw_parts_acc: list[Any] = []
+                    text_deltas: list[str] = []
+                    fc_acc: list[Any] = []
 
+                    while True:
+                        chunk = await asyncio.to_thread(next, stream_iter, _stream_sentinel)
+                        if chunk is _stream_sentinel:
+                            break
+                        cands = getattr(chunk, "candidates", None) or []
+                        cand_content = getattr(cands[0], "content", None) if cands else None
+                        raw_parts = list(getattr(cand_content, "parts", None) or [])
+                        if raw_parts:
+                            for part in raw_parts:
+                                raw_parts_acc.append(part)
+                                is_thought = bool(getattr(part, "thought", False))
+                                pt_text = getattr(part, "text", None)
+                                if pt_text:
+                                    if is_thought:
+                                        attempt_thoughts.append(pt_text)
+                                        await _emit(
+                                            {
+                                                "type": "llm_thought_delta",
+                                                "turn": turns,
+                                                "delta": pt_text,
+                                            }
+                                        )
+                                    else:
+                                        text_deltas.append(pt_text)
+                                        await _emit(
+                                            {
+                                                "type": "llm_text_delta",
+                                                "turn": turns,
+                                                "delta": pt_text,
+                                            }
+                                        )
+                                fc = getattr(part, "function_call", None)
+                                if fc is not None:
+                                    fc_acc.append(fc)
+                        else:
+                            chunk_text = getattr(chunk, "text", None)
+                            if chunk_text:
+                                text_deltas.append(chunk_text)
+                                raw_parts_acc.append(types.Part.from_text(text=chunk_text))
+                                await _emit(
+                                    {
+                                        "type": "llm_text_delta",
+                                        "turn": turns,
+                                        "delta": chunk_text,
+                                    }
+                                )
+                            for fc in getattr(chunk, "function_calls", None) or []:
+                                fc_acc.append(fc)
+
+                    if raw_parts_acc:
+                        if all(isinstance(p, types.Part) for p in raw_parts_acc):
+                            assembled_content: Any = types.Content(
+                                role="model", parts=raw_parts_acc
+                            )
+                        else:
+                            assembled_content = SimpleNamespace(
+                                role="model", parts=raw_parts_acc
+                            )
+                        assembled_cands = [SimpleNamespace(content=assembled_content)]
+                    else:
+                        assembled_cands = []
+
+                    return SimpleNamespace(
+                        candidates=assembled_cands,
+                        function_calls=fc_acc,
+                        text="".join(text_deltas),
+                    )
+
+                async def _heartbeat_loop() -> None:
+                    interval = self.heartbeat_interval_seconds
+                    if interval <= 0:
+                        return
+                    while True:
+                        await asyncio.sleep(interval)
+                        elapsed_s = round(time.perf_counter() - turn_t0, 1)
+                        hb_msg = f"Esperando respuesta de {active_model} ({elapsed_s:.1f}s)..."
+                        logger.info("⏳ [Gemini Turn %d] %s", turns, hb_msg)
+                        await _emit(
+                            {
+                                "type": "llm_heartbeat",
+                                "turn": turns,
+                                "model": active_model,
+                                "wait_seconds": elapsed_s,
+                                "message": hb_msg,
+                            }
+                        )
+
+                heartbeat_task = asyncio.create_task(_heartbeat_loop())
                 try:
                     response = await self.quota_controller.execute_with_retry(
                         _invoke_model,
                         estimated_tokens=estimated_tokens,
+                        on_wait=_emit,
                     )
                     break
                 except Exception as exc:
@@ -788,10 +1017,19 @@ class MSProjectGeminiOrchestrator:
                         and _is_model_not_found(exc)
                     ):
                         next_model = fallback_queue.pop(0)
-                        logger.warning(
-                            "El modelo Gemini %r no está disponible (404); cambiando automáticamente a %r.",
-                            active_model,
-                            next_model,
+                        fb_msg = (
+                            f"El modelo Gemini {active_model!r} no está disponible (404); "
+                            f"cambiando automáticamente a {next_model!r}."
+                        )
+                        logger.warning(fb_msg)
+                        await _emit(
+                            {
+                                "type": "model_fallback",
+                                "turn": turns,
+                                "from_model": active_model,
+                                "to_model": next_model,
+                                "message": fb_msg,
+                            }
                         )
                         active_model = next_model
                         self.model = next_model
@@ -803,14 +1041,62 @@ class MSProjectGeminiOrchestrator:
                         )
                         continue
                     raise
+                finally:
+                    heartbeat_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await heartbeat_task
 
             model_content = _extract_response_content(response)
             if model_content is not None:
                 contents.append(model_content)
 
             function_calls = _extract_function_calls(response)
+            if attempt_streamed[0]:
+                all_thoughts.extend(attempt_thoughts)
+            else:
+                if model_content is not None:
+                    for part in getattr(model_content, "parts", None) or []:
+                        if bool(getattr(part, "thought", False)):
+                            pt_text = getattr(part, "text", None)
+                            if pt_text:
+                                all_thoughts.append(pt_text)
+                                await _emit(
+                                    {
+                                        "type": "llm_thought_delta",
+                                        "turn": turns,
+                                        "delta": pt_text,
+                                    }
+                                )
+                if not function_calls:
+                    non_stream_text = getattr(response, "text", None) or ""
+                    if non_stream_text:
+                        await _emit(
+                            {
+                                "type": "llm_text_delta",
+                                "turn": turns,
+                                "delta": non_stream_text,
+                            }
+                        )
+
             if not function_calls:
                 text = getattr(response, "text", None) or ""
+                total_ms = round((time.perf_counter() - run_t0) * 1000.0, 1)
+                done_msg = (
+                    f"Respuesta completada en {turns} turno(s) "
+                    f"({len(executed_calls)} tool(s), {total_ms / 1000.0:.1f}s)"
+                )
+                logger.info("✔ [Orchestrator] %s", done_msg)
+                await _emit(
+                    {
+                        "type": "llm_turn_complete",
+                        "turns": turns,
+                        "model": active_model,
+                        "tool_calls_count": len(executed_calls),
+                        "pending_confirmations_count": len(pending_confirmations),
+                        "elapsed_ms": total_ms,
+                        "message": done_msg,
+                    }
+                )
                 return OrchestrationResult(
                     response_text=text,
                     tool_calls_executed=executed_calls,
@@ -819,14 +1105,43 @@ class MSProjectGeminiOrchestrator:
                     updated_history=contents,
                     pending_confirmations=pending_confirmations,
                     model_used=active_model,
+                    activity_log=activity_log,
+                    thoughts_text="".join(all_thoughts),
                 )
 
             response_parts: list[types.Part] = []
             for fc in function_calls:
                 tool_name = str(getattr(fc, "name", ""))
                 tool_args = dict(getattr(fc, "args", None) or {})
+                args_summary = summarize_tool_args(tool_args)
+                logger.info("🔧 [Tool ->] %s(%s)", tool_name, args_summary)
+                await _emit(
+                    {
+                        "type": "tool_call_start",
+                        "turn": turns,
+                        "tool": tool_name,
+                        "args_summary": args_summary,
+                        "message": f"Ejecutando herramienta MCP {tool_name}({args_summary})...",
+                    }
+                )
+
+                tool_t0 = time.perf_counter()
                 raw_result = await session.call_tool(tool_name, arguments=tool_args)
                 parsed_result = _parse_mcp_call_tool_result(raw_result)
+                tool_ms = round((time.perf_counter() - tool_t0) * 1000.0, 1)
+                res_summary = summarize_tool_result(tool_name, parsed_result)
+                logger.info("✅ [Tool <-] %s (%.1f ms) -> %s", tool_name, tool_ms, res_summary)
+                await _emit(
+                    {
+                        "type": "tool_call_end",
+                        "turn": turns,
+                        "tool": tool_name,
+                        "elapsed_ms": tool_ms,
+                        "result_summary": res_summary,
+                        "message": f"{tool_name} completada en {tool_ms:.0f} ms -> {res_summary}",
+                    }
+                )
+
                 executed_calls.append(
                     {
                         "name": tool_name,
@@ -851,10 +1166,33 @@ class MSProjectGeminiOrchestrator:
                         )
                         if approved:
                             confirmed_args = {**tool_args, "confirmado": True}
+                            c_args_summary = summarize_tool_args(confirmed_args)
+                            await _emit(
+                                {
+                                    "type": "tool_call_start",
+                                    "turn": turns,
+                                    "tool": tool_name,
+                                    "args_summary": c_args_summary,
+                                    "message": f"Aplicando {tool_name} confirmado en MS Project...",
+                                }
+                            )
+                            c_t0 = time.perf_counter()
                             confirmed_raw = await session.call_tool(
                                 tool_name, arguments=confirmed_args
                             )
                             parsed_result = _parse_mcp_call_tool_result(confirmed_raw)
+                            c_ms = round((time.perf_counter() - c_t0) * 1000.0, 1)
+                            c_res_summary = summarize_tool_result(tool_name, parsed_result)
+                            await _emit(
+                                {
+                                    "type": "tool_call_end",
+                                    "turn": turns,
+                                    "tool": tool_name,
+                                    "elapsed_ms": c_ms,
+                                    "result_summary": c_res_summary,
+                                    "message": f"{tool_name} aplicado en {c_ms:.0f} ms -> {c_res_summary}",
+                                }
+                            )
                             executed_calls.append(
                                 {
                                     "name": tool_name,
@@ -869,6 +1207,15 @@ class MSProjectGeminiOrchestrator:
                                 "proposed_action": parsed_result.get("proposed_action"),
                             }
                     else:
+                        logger.info("⏸️ [HITL] %s en espera de confirmación humana.", tool_name)
+                        await _emit(
+                            {
+                                "type": "hitl_pending",
+                                "turn": turns,
+                                "tool": tool_name,
+                                "message": f"Pendiente confirmación humana (HITL) para {tool_name}",
+                            }
+                        )
                         pending_confirmations.append(
                             {
                                 "tool": tool_name,
@@ -891,16 +1238,29 @@ class MSProjectGeminiOrchestrator:
 
             contents.append(types.Content(role="user", parts=response_parts))
 
+        total_ms = round((time.perf_counter() - run_t0) * 1000.0, 1)
+        limit_msg = "Se alcanzó el límite máximo de turnos de llamadas a herramientas MCP."
+        await _emit(
+            {
+                "type": "llm_turn_complete",
+                "turns": turns,
+                "model": active_model,
+                "tool_calls_count": len(executed_calls),
+                "pending_confirmations_count": len(pending_confirmations),
+                "elapsed_ms": total_ms,
+                "message": limit_msg,
+            }
+        )
         return OrchestrationResult(
-            response_text=(
-                "Se alcanzó el límite máximo de turnos de llamadas a herramientas MCP."
-            ),
+            response_text=limit_msg,
             tool_calls_executed=executed_calls,
             cached_content_name=cached_name,
             turns=turns,
             updated_history=contents,
             pending_confirmations=pending_confirmations,
             model_used=active_model,
+            activity_log=activity_log,
+            thoughts_text="".join(all_thoughts),
         )
 
 
@@ -930,6 +1290,12 @@ def cli_main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Inicia una sesión conversacional continua en la terminal.",
     )
+    parser.add_argument(
+        "--quiet",
+        "-q",
+        action="store_true",
+        help="Oculta el trazado verbalizado en vivo en stderr.",
+    )
     args = parser.parse_args(argv)
 
     def _terminal_confirm(proposed: dict[str, Any]) -> bool:
@@ -941,6 +1307,35 @@ def cli_main(argv: list[str] | None = None) -> int:
         answer = input().strip().lower()
         return answer in ("s", "si", "sí", "y", "yes")
 
+    def _cli_progress(event: dict[str, Any]) -> None:
+        ev_type = event.get("type")
+        if ev_type == "session_ready":
+            sys.stderr.write(f"[MCP] {event.get('message', '')}\n")
+        elif ev_type == "llm_turn_start":
+            sys.stderr.write(f"[Gemini] {event.get('message', '')}\n")
+        elif ev_type == "llm_heartbeat":
+            sys.stderr.write(f"[Esperando] {event.get('message', '')}\n")
+        elif ev_type == "quota_wait":
+            sys.stderr.write(f"[Cuota] {event.get('message', '')}\n")
+        elif ev_type == "model_fallback":
+            sys.stderr.write(f"[Fallback] {event.get('message', '')}\n")
+        elif ev_type == "llm_thought_delta":
+            delta = str(event.get("delta") or "").strip()
+            if delta:
+                sys.stderr.write(f"[Pensando] {delta[:180]}\n")
+        elif ev_type == "tool_call_start":
+            sys.stderr.write(f"[Tool ->] {event.get('tool')}({event.get('args_summary', '')})\n")
+        elif ev_type == "tool_call_end":
+            sys.stderr.write(
+                f"[Tool <-] {event.get('tool')} ({event.get('elapsed_ms', 0)} ms) -> {event.get('result_summary', '')}\n"
+            )
+        elif ev_type == "hitl_pending":
+            sys.stderr.write(f"[HITL] {event.get('message', '')}\n")
+        elif ev_type == "llm_turn_complete":
+            sys.stderr.write(f"[Listo] {event.get('message', '')}\n")
+        sys.stderr.flush()
+
+    progress_cb = None if args.quiet else _cli_progress
     orchestrator = MSProjectGeminiOrchestrator(model=args.model)
 
     if args.chat or args.prompt is None:
@@ -966,6 +1361,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                         prompt=user_msg,
                         history=history,
                         confirmation_handler=_terminal_confirm,
+                        progress_callback=progress_cb,
                     )
                 )
             except Exception as exc:
@@ -982,6 +1378,7 @@ def cli_main(argv: list[str] | None = None) -> int:
             orchestrator.run_prompt(
                 prompt=args.prompt,
                 confirmation_handler=_terminal_confirm if args.auto_confirm else None,
+                progress_callback=progress_cb,
             )
         )
     except Exception as exc:

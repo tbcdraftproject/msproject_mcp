@@ -11,14 +11,21 @@ los registros se envían a ``sys.stderr``.
 from __future__ import annotations
 
 import argparse
+import functools
+import inspect
 import json
 import os
 import sys
-from typing import Any, Literal
+import time
+from typing import Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
 
-from msproject_mcp import configure_stderr_logging
+from msproject_mcp import (
+    configure_stderr_logging,
+    summarize_tool_args,
+    summarize_tool_result,
+)
 from msproject_mcp.bc3_parser import buscar_en_documento_bc3, parse_bc3_file
 from msproject_mcp.cbs_wbs_condenser import condensar_cbs_a_elementos_ejecucion
 from msproject_mcp.excel_engine import ExcelCalculationEngine
@@ -67,6 +74,79 @@ _excel_engine_injected: bool = False
 _project_adapter: ProjectAdapterProtocol | None = None
 
 
+def _trace_mcp_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Envuelve una herramienta MCP para registrar inicio, fin y duración en stderr.
+
+    Nunca escribe en stdout para preservar el transporte MCP ``stdio``.
+    """
+    sig = inspect.signature(fn)
+
+    def _build_args_summary(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
+        try:
+            bound = sig.bind_partial(*args, **kwargs)
+            return summarize_tool_args(dict(bound.arguments))
+        except Exception:
+            return summarize_tool_args(kwargs)
+
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def _async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            started = time.perf_counter()
+            args_summary = _build_args_summary(args, kwargs)
+            logger.info("▶ [MCP Tool] %s(%s)", fn.__name__, args_summary)
+            try:
+                result = await fn(*args, **kwargs)
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                logger.error(
+                    "✖ [MCP Tool] %s falló tras %.1f ms: %s",
+                    fn.__name__,
+                    elapsed_ms,
+                    exc,
+                )
+                raise
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            summary = summarize_tool_result(fn.__name__, result)
+            logger.info(
+                "✔ [MCP Tool] %s completada en %.1f ms -> %s",
+                fn.__name__,
+                elapsed_ms,
+                summary,
+            )
+            return result
+
+        return _async_wrapper
+
+    @functools.wraps(fn)
+    def _sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+        started = time.perf_counter()
+        args_summary = _build_args_summary(args, kwargs)
+        logger.info("▶ [MCP Tool] %s(%s)", fn.__name__, args_summary)
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            logger.error(
+                "✖ [MCP Tool] %s falló tras %.1f ms: %s",
+                fn.__name__,
+                elapsed_ms,
+                exc,
+            )
+            raise
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        summary = summarize_tool_result(fn.__name__, result)
+        logger.info(
+            "✔ [MCP Tool] %s completada en %.1f ms -> %s",
+            fn.__name__,
+            elapsed_ms,
+            summary,
+        )
+        return result
+
+    return _sync_wrapper
+
+
 def set_excel_engine(engine: ExcelCalculationEngine | None) -> None:
     """Inyecta o reinicia la instancia de ``ExcelCalculationEngine`` usada por el servidor."""
     global _excel_engine, _excel_engine_injected
@@ -100,6 +180,7 @@ def get_project_adapter() -> ProjectAdapterProtocol:
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def calcular_parametros_tarea_excel(
     hoja: str,
     parametros_entrada: dict[str, Any],
@@ -148,6 +229,7 @@ def calcular_parametros_tarea_excel(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def buscar_presupuesto_excel(
     hoja: str | None = None,
     texto: str | None = None,
@@ -192,6 +274,7 @@ def buscar_presupuesto_excel(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def importar_capitulo_excel_a_ms_project(
     hoja: str | None = None,
     codigo_capitulo: str | None = None,
@@ -502,6 +585,7 @@ def importar_capitulo_excel_a_ms_project(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def analizar_archivo_bc3(
     ruta_bc3: str | None = None,
     texto: str | None = None,
@@ -547,6 +631,7 @@ def analizar_archivo_bc3(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def condensar_elementos_ejecucion_ms_project(
     hoja: str | None = None,
     ruta_bc3: str | None = None,
@@ -959,6 +1044,7 @@ def _handle_create_task_tool(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def crear_tarea_ms_project(
     nombre: str,
     duracion_dias: float | None = None,
@@ -1024,6 +1110,7 @@ def crear_tarea_ms_project(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def crear_hito_ms_project(
     nombre: str,
     fecha: str | None = None,
@@ -1067,6 +1154,7 @@ def crear_hito_ms_project(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def crear_tarea_resumen_ms_project(
     nombre: str,
     subtareas: list[dict[str, Any]] | None = None,
@@ -1123,6 +1211,7 @@ def crear_tarea_resumen_ms_project(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def actualizar_avance_tareas_ms_project(
     tarea_id: int | None = None,
     nombre_tarea: str | None = None,
@@ -1227,6 +1316,7 @@ def actualizar_avance_tareas_ms_project(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def modificar_tarea_ms_project(
     tarea_id: int | None = None,
     nombre_tarea: str | None = None,
@@ -1343,6 +1433,7 @@ def modificar_tarea_ms_project(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def vincular_tareas_ms_project(
     predecesora_id: int | None = None,
     sucesora_id: int | None = None,
@@ -1437,6 +1528,7 @@ def vincular_tareas_ms_project(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def asignar_equipos_ms_project(
     tarea_id: int | None = None,
     nombre_tarea: str | None = None,
@@ -1598,6 +1690,7 @@ def _build_project_status_json() -> str:
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def generar_informe_estado_proyecto() -> str:
     """Inspecciona el proyecto activo de MS Project y devuelve métricas ejecutivas en JSON.
 
@@ -1613,6 +1706,7 @@ def generar_informe_estado_proyecto() -> str:
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def analizar_ruta_critica(
     umbral_holgura_dias: float = 5.0,
     capitulo_id: int | None = None,
@@ -1663,6 +1757,7 @@ def analizar_ruta_critica(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def generar_informe_evolucion_produccion_mensual(
     fecha_inicio: str | None = None,
     fecha_fin: str | None = None,
@@ -1722,6 +1817,7 @@ def generar_informe_evolucion_produccion_mensual(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def consultar_carga_trabajo_recursos(
     tipo_recurso: Literal["trabajo", "material", "coste", "todos"] = "trabajo",
     solo_sobreasignados: bool = False,
@@ -1779,6 +1875,7 @@ def consultar_carga_trabajo_recursos(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def consultar_detalle_asignaciones_recurso(
     recurso_id: int | None = None,
     nombre_recurso: str | None = None,
@@ -1835,6 +1932,7 @@ def consultar_detalle_asignaciones_recurso(
 
 
 @mcp.tool()
+@_trace_mcp_tool
 def consultar_equipos_y_costes(
     tarea_id: int | None = None,
     nombre_tarea: str | None = None,

@@ -13,6 +13,8 @@ ofreciendo:
 from __future__ import annotations
 
 import argparse
+import asyncio
+import inspect
 import json
 import os
 import shutil
@@ -22,7 +24,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +33,7 @@ from google.genai import types
 from mcp import ClientSession
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from msproject_mcp import configure_stderr_logging
@@ -565,6 +567,104 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 0.86em;
     }
+    .verbose-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 0.82rem;
+      cursor: pointer;
+      user-select: none;
+    }
+    .verbose-toggle:has(input:checked) {
+      border-color: var(--accent);
+      background: #0c4a6e;
+    }
+    .verbose-toggle input { cursor: pointer; margin: 0; }
+    .live-status-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      margin-bottom: 8px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid var(--border);
+      font-size: 0.83rem;
+    }
+    .live-status-row.compact-done {
+      opacity: 0.75;
+      padding: 4px 8px;
+      font-size: 0.78rem;
+    }
+    .live-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--accent);
+    }
+    .live-dot.pulsing { animation: livePulse 1.1s ease-in-out infinite; }
+    .live-dot.done { background: #4ade80; }
+    .live-dot.err { background: #f87171; }
+    @keyframes livePulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(1.25); }
+    }
+    .live-status-text { flex: 1; color: var(--text); }
+    .live-timer {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .live-feed, .live-thoughts {
+      margin: 6px 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.45);
+      padding: 6px 10px;
+      font-size: 0.8rem;
+    }
+    .live-feed summary, .live-thoughts summary {
+      cursor: pointer;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .live-feed-list {
+      margin-top: 6px;
+      max-height: 170px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.76rem;
+    }
+    .live-feed-item {
+      display: flex;
+      gap: 6px;
+      align-items: baseline;
+      line-height: 1.35;
+    }
+    .live-ts { color: var(--muted); min-width: 44px; flex-shrink: 0; }
+    .live-ic { flex-shrink: 0; }
+    .live-tx { word-break: break-word; }
+    .live-feed-item.live-warn .live-tx { color: #fde68a; }
+    .live-feed-item.live-ok .live-tx { color: #86efac; }
+    .live-feed-item.live-tool .live-tx { color: #7dd3fc; }
+    .live-thoughts-body {
+      margin: 6px 0 0;
+      max-height: 160px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: #cbd5e1;
+      font-size: 0.78rem;
+    }
     .hitl-card {
       margin-top: 12px;
       background: #422006;
@@ -742,6 +842,10 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
       </select>
       <span id="keyStatusBadge" class="badge warn">Clave Gemini: verificando...</span>
+      <label class="verbose-toggle" title="Muestra en tiempo real lo que Gemini está pensando, esperando y ejecutando en MCP">
+        <input type="checkbox" id="verboseToggle" checked />
+        <span>🔊 Verborrear LLM</span>
+      </label>
       <button class="secondary" onclick="toggleConfigBanner()">🔑 Clave API</button>
       <button class="secondary" onclick="resetChat()">Nueva conversación</button>
       <span id="serverBadge" class="badge">MCP: conectando...</span>
@@ -1035,17 +1139,44 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     }
 
     async function submitHitlDecision(decision, item, cardEl) {
-      const res = await fetch("/api/chat/confirm", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: sessionId,
-          decision: decision,
-          tool: item.tool || "crear_tarea_ms_project",
-          arguments: item.confirmed_arguments || {},
-        }),
-      });
-      const data = await res.json();
+      Array.from(cardEl.querySelectorAll("button")).forEach(b => { b.disabled = true; });
+      const startedAt = performance.now();
+      const actionLabel = decision === "approve"
+        ? `Aplicando ${item.tool || "acción"} en Microsoft Project...`
+        : "Cancelando operación pendiente...";
+      const progressRow = document.createElement("div");
+      progressRow.className = "live-status-row";
+      progressRow.style.marginTop = "8px";
+      progressRow.innerHTML = `<span class="live-dot pulsing"></span><span class="live-status-text">${escapeHtml(actionLabel)}</span><span class="live-timer">0.0s</span>`;
+      cardEl.appendChild(progressRow);
+      const timerSpan = progressRow.querySelector(".live-timer");
+      const hitlTimerId = setInterval(() => {
+        if (timerSpan) {
+          timerSpan.textContent = `${((performance.now() - startedAt) / 1000.0).toFixed(1)}s`;
+        }
+      }, 200);
+
+      let data;
+      try {
+        const res = await fetch("/api/chat/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: sessionId,
+            decision: decision,
+            tool: item.tool || "crear_tarea_ms_project",
+            arguments: item.confirmed_arguments || {},
+          }),
+        });
+        data = await res.json();
+      } catch (err) {
+        clearInterval(hitlTimerId);
+        cardEl.innerHTML = `<strong style="color:#f87171;">Error de conexión al confirmar: ${escapeHtml(String(err))}</strong>`;
+        return;
+      } finally {
+        clearInterval(hitlTimerId);
+      }
+
       if (data.status === "ok" && data.decision === "approved") {
         const out = data.output || {};
         if (out.status === "ok") {
@@ -1101,47 +1232,250 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     async function sendChatMessage() {
       const input = document.getElementById("chatInput");
       const btn = document.getElementById("sendBtn");
+      const verboseToggle = document.getElementById("verboseToggle");
+      const verboseOn = verboseToggle ? Boolean(verboseToggle.checked) : true;
       const message = input.value.trim();
       if (!message) return;
 
       input.value = "";
       appendMessage("user", message, "Tú");
       btn.disabled = true;
-      const thinkingEl = appendMessage("assistant", "Consultando a Gemini y Microsoft Project...", "Procesando");
+
+      const model = document.getElementById("modelSelect").value;
+      const container = document.getElementById("chatMessages");
+      const assistantEl = document.createElement("div");
+      assistantEl.className = "msg assistant";
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "msg-meta";
+      metaEl.textContent = `Gemini (${model}) · procesando`;
+      assistantEl.appendChild(metaEl);
+
+      const statusRow = document.createElement("div");
+      statusRow.className = "live-status-row";
+      const dotEl = document.createElement("span");
+      dotEl.className = "live-dot pulsing";
+      const statusTextEl = document.createElement("span");
+      statusTextEl.className = "live-status-text";
+      statusTextEl.textContent = verboseOn
+        ? `Conectando con Gemini (${model}) y Microsoft Project...`
+        : "Consultando a Gemini y Microsoft Project...";
+      const timerEl = document.createElement("span");
+      timerEl.className = "live-timer";
+      timerEl.textContent = "0.0s";
+      statusRow.appendChild(dotEl);
+      statusRow.appendChild(statusTextEl);
+      statusRow.appendChild(timerEl);
+      assistantEl.appendChild(statusRow);
+
+      const feedDetails = document.createElement("details");
+      feedDetails.className = "live-feed" + (verboseOn ? "" : " hidden");
+      feedDetails.open = true;
+      const feedSummary = document.createElement("summary");
+      feedSummary.textContent = "Actividad en vivo (LLM + MCP)";
+      const feedList = document.createElement("div");
+      feedList.className = "live-feed-list";
+      feedDetails.appendChild(feedSummary);
+      feedDetails.appendChild(feedList);
+      assistantEl.appendChild(feedDetails);
+
+      const thoughtsDetails = document.createElement("details");
+      thoughtsDetails.className = "live-thoughts hidden";
+      thoughtsDetails.open = true;
+      const thoughtsSummary = document.createElement("summary");
+      thoughtsSummary.textContent = "Razonamiento interno de Gemini";
+      const thoughtsPre = document.createElement("pre");
+      thoughtsPre.className = "live-thoughts-body";
+      thoughtsDetails.appendChild(thoughtsSummary);
+      thoughtsDetails.appendChild(thoughtsPre);
+      assistantEl.appendChild(thoughtsDetails);
+
+      const bodyEl = document.createElement("div");
+      bodyEl.className = "msg-body";
+      assistantEl.appendChild(bodyEl);
+      container.appendChild(assistantEl);
+      container.scrollTop = container.scrollHeight;
+
+      const startedAt = performance.now();
+      const timerId = setInterval(() => {
+        const secs = ((performance.now() - startedAt) / 1000.0).toFixed(1);
+        timerEl.textContent = `${secs}s`;
+      }, 200);
+
+      function pushFeedItem(icon, text, kind = "info") {
+        if (!verboseOn) return;
+        const item = document.createElement("div");
+        item.className = `live-feed-item live-${kind}`;
+        const elapsedSec = ((performance.now() - startedAt) / 1000.0).toFixed(1);
+        item.innerHTML = `<span class="live-ts">+${elapsedSec}s</span><span class="live-ic">${icon}</span><span class="live-tx">${escapeHtml(text)}</span>`;
+        feedList.appendChild(item);
+        feedList.scrollTop = feedList.scrollHeight;
+        container.scrollTop = container.scrollHeight;
+      }
+
+      let streamedText = "";
+      let finalPayload = null;
+
+      function handleStreamEvent(ev) {
+        if (!ev || typeof ev !== "object") return;
+        switch (ev.type) {
+          case "chat_started":
+          case "session_ready":
+            statusTextEl.textContent = ev.message || "Sesión MCP lista";
+            pushFeedItem("🔌", ev.message || "Sesión MCP lista", "mcp");
+            break;
+          case "llm_turn_start":
+            statusTextEl.textContent = ev.message || `Pensando (turno ${ev.turn || 1})...`;
+            pushFeedItem("🧠", ev.message || `Turno ${ev.turn || 1}`, "llm");
+            break;
+          case "llm_heartbeat":
+            statusTextEl.textContent = ev.message || "Esperando respuesta de Gemini...";
+            pushFeedItem("⏳", ev.message || "Esperando respuesta...", "wait");
+            break;
+          case "quota_wait":
+            statusTextEl.textContent = ev.message || "Esperando cuota Gemini...";
+            pushFeedItem("🚦", ev.message || "Límite de cuota Gemini", "warn");
+            break;
+          case "model_fallback":
+            statusTextEl.textContent = ev.message || `Cambiando modelo a ${ev.to_model || ""}`;
+            pushFeedItem("🔁", ev.message || `Fallback a ${ev.to_model || ""}`, "warn");
+            break;
+          case "llm_thought_delta":
+            if (ev.delta) {
+              if (verboseOn) {
+                thoughtsDetails.classList.remove("hidden");
+              }
+              thoughtsPre.textContent += ev.delta;
+              statusTextEl.textContent = "Gemini razonando...";
+            }
+            break;
+          case "llm_text_delta":
+            if (ev.delta) {
+              streamedText += ev.delta;
+              bodyEl.innerHTML = renderMarkdown(streamedText);
+              statusTextEl.textContent = "Escribiendo respuesta...";
+              container.scrollTop = container.scrollHeight;
+            }
+            break;
+          case "tool_call_start":
+            statusTextEl.textContent = `Ejecutando ${ev.tool || "herramienta"}...`;
+            pushFeedItem("🔧", `${ev.tool || "tool"}(${ev.args_summary || ""})`, "tool");
+            break;
+          case "tool_call_end": {
+            const msTxt = ev.elapsed_ms != null ? `${Math.round(ev.elapsed_ms)} ms` : "";
+            pushFeedItem(
+              "✅",
+              `${ev.tool || "tool"} (${msTxt}) → ${ev.result_summary || "ok"}`,
+              "ok"
+            );
+            break;
+          }
+          case "hitl_pending":
+            statusTextEl.textContent = ev.message || "Pendiente confirmación humana (HITL)";
+            pushFeedItem("⏸️", ev.message || `Confirmación requerida: ${ev.tool || ""}`, "warn");
+            break;
+          case "llm_turn_complete":
+            pushFeedItem("🏁", ev.message || "Completado", "ok");
+            break;
+          case "final":
+            finalPayload = ev;
+            break;
+          case "error": {
+            const err = new Error(ev.message || "Error consultando a Gemini.");
+            if (ev.error_code) err.error_code = ev.error_code;
+            throw err;
+          }
+          default:
+            break;
+        }
+      }
 
       try {
-        const model = document.getElementById("modelSelect").value;
-        const res = await fetch("/api/chat", {
+        const res = await fetch("/api/chat/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message, session_id: sessionId, model }),
+          body: JSON.stringify({
+            message,
+            session_id: sessionId,
+            model,
+            verbose: verboseOn,
+          }),
         });
-        const data = await res.json();
-        thinkingEl.remove();
 
-        if (data.status !== "ok") {
-          if (data.error_code === "missing_api_key") {
+        const ct = res.headers.get("content-type") || "";
+        if (!res.ok || ct.includes("application/json")) {
+          const errData = await res.json();
+          if (errData.error_code === "missing_api_key") {
             toggleConfigBanner(true);
           }
-          appendMessage("error", data.message || "Error consultando a Gemini.", "Error");
-        } else {
-          const usedModel = data.model_used || model;
-          const sel = document.getElementById("modelSelect");
-          if (usedModel && Array.from(sel.options).some(o => o.value === usedModel)) {
-            sel.value = usedModel;
-          }
-          const extra = buildToolTraceAndHitl(data.tool_calls, data.pending_confirmations);
-          appendMessage(
-            "assistant",
-            data.reply || "(Sin respuesta textual)",
-            `Gemini (${usedModel}) · ${data.elapsed_ms ?? 0} ms`,
-            extra
-          );
+          const err = new Error(errData.message || "Error consultando a Gemini.");
+          err.error_code = errData.error_code;
+          throw err;
         }
+
+        if (!res.body) {
+          throw new Error("El navegador no recibió cuerpo de streaming.");
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nlIdx;
+          while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+            const line = buffer.slice(0, nlIdx).trim();
+            buffer = buffer.slice(nlIdx + 1);
+            if (line) {
+              handleStreamEvent(JSON.parse(line));
+            }
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          handleStreamEvent(JSON.parse(buffer.trim()));
+        }
+
+        const data = finalPayload || {
+          status: "ok",
+          reply: streamedText,
+          model_used: model,
+          tool_calls: [],
+          pending_confirmations: [],
+          turns: 1,
+          elapsed_ms: Math.round(performance.now() - startedAt),
+        };
+        const usedModel = data.model_used || model;
+        const sel = document.getElementById("modelSelect");
+        if (usedModel && Array.from(sel.options).some(o => o.value === usedModel)) {
+          sel.value = usedModel;
+        }
+        dotEl.classList.remove("pulsing");
+        dotEl.classList.add("done");
+        const finalSecs = ((data.elapsed_ms ?? (performance.now() - startedAt)) / 1000.0).toFixed(1);
+        timerEl.textContent = `${finalSecs}s`;
+        const toolCount = Array.isArray(data.tool_calls) ? data.tool_calls.length : 0;
+        statusTextEl.textContent = `Completado · ${data.turns ?? 1} turno(s) · ${toolCount} herramienta(s)`;
+        metaEl.textContent = `Gemini (${usedModel}) · ${data.elapsed_ms ?? 0} ms`;
+        if (!verboseOn) {
+          statusRow.classList.add("compact-done");
+        }
+        thoughtsDetails.open = false;
+        bodyEl.innerHTML = renderMarkdown(data.reply || streamedText || "(Sin respuesta textual)");
+        const extra = buildToolTraceAndHitl(data.tool_calls, data.pending_confirmations);
+        assistantEl.appendChild(extra);
+        container.scrollTop = container.scrollHeight;
       } catch (err) {
-        thinkingEl.remove();
-        appendMessage("error", String(err), "Error de conexión");
+        dotEl.classList.remove("pulsing");
+        dotEl.classList.add("err");
+        statusTextEl.textContent = "Error durante la ejecución";
+        assistantEl.className = "msg error";
+        metaEl.textContent = "Error";
+        bodyEl.innerHTML = renderMarkdown(String(err && err.message ? err.message : err));
       } finally {
+        clearInterval(timerId);
         btn.disabled = false;
         input.focus();
       }
@@ -1429,6 +1763,132 @@ def create_inspector_app(
                 status_code=500,
             )
 
+    async def api_chat_stream(request: Request) -> StreamingResponse | JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"status": "error", "message": "Cuerpo JSON inválido."},
+                status_code=400,
+            )
+
+        if not isinstance(body, dict) or not isinstance(body.get("message"), str) or not body["message"].strip():
+            return JSONResponse(
+                {"status": "error", "message": "El campo 'message' no puede estar vacío."},
+                status_code=400,
+            )
+
+        message = body["message"].strip()
+        session_id = str(body.get("session_id") or "default").strip() or "default"
+        model = str(body.get("model") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+        api_key = _current_api_key()
+        if orchestrator_factory is None and not api_key:
+            return JSONResponse(
+                {
+                    "status": "error",
+                    "error_code": "missing_api_key",
+                    "message": "Falta configurar GEMINI_API_KEY. Pégala en el panel superior y guárdala en .env.",
+                },
+                status_code=400,
+            )
+
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def _push_event(event: dict[str, Any]) -> None:
+            await queue.put(event)
+
+        async def _run_orchestration() -> None:
+            t0 = time.perf_counter()
+            try:
+                await queue.put(
+                    {
+                        "type": "chat_started",
+                        "session_id": session_id,
+                        "model": model,
+                        "message": f"Conectando con servidor MCP y preparando {model}...",
+                    }
+                )
+                orchestrator = (
+                    orchestrator_factory(model)
+                    if orchestrator_factory is not None
+                    else MSProjectGeminiOrchestrator(
+                        api_key=api_key,
+                        model=model,
+                        quota_controller=quota_controller,
+                        cache_manager=cache_manager,
+                        server_env=server_env,
+                        in_process=True,
+                    )
+                )
+                history = chat_sessions.get(session_id, [])
+                run_kwargs: dict[str, Any] = {"prompt": message, "history": history}
+                try:
+                    sig = inspect.signature(orchestrator.run_prompt)
+                    params = sig.parameters
+                    accepts_kwargs = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in params.values()
+                    )
+                    if accepts_kwargs or "progress_callback" in params:
+                        run_kwargs["progress_callback"] = _push_event
+                except (TypeError, ValueError):
+                    pass
+
+                result = await orchestrator.run_prompt(**run_kwargs)
+                chat_sessions[session_id] = list(result.updated_history)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                await queue.put(
+                    {
+                        "type": "final",
+                        "status": "ok",
+                        "session_id": session_id,
+                        "reply": result.response_text,
+                        "model_used": getattr(result, "model_used", "")
+                        or getattr(orchestrator, "model", model),
+                        "tool_calls": getattr(result, "tool_calls_executed", []),
+                        "pending_confirmations": getattr(
+                            result, "pending_confirmations", []
+                        ),
+                        "turns": getattr(result, "turns", 0),
+                        "activity_log": getattr(result, "activity_log", []),
+                        "thoughts_text": getattr(result, "thoughts_text", ""),
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
+            except Exception as exc:
+                logger.exception("Error ejecutando turno de chat en streaming con Gemini")
+                await queue.put(
+                    {
+                        "type": "error",
+                        "status": "error",
+                        "message": format_exception_message(exc),
+                    }
+                )
+            finally:
+                await queue.put(None)
+
+        async def _ndjson_generator() -> AsyncIterator[bytes]:
+            worker = asyncio.create_task(_run_orchestration())
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    line = json.dumps(item, ensure_ascii=False, default=str) + "\n"
+                    yield line.encode("utf-8")
+            finally:
+                if not worker.done():
+                    worker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker
+
+        return StreamingResponse(
+            _ndjson_generator(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     async def api_chat_confirm(request: Request) -> JSONResponse:
         try:
             body = await request.json()
@@ -1664,6 +2124,7 @@ def create_inspector_app(
         Route("/api/config", endpoint=api_config, methods=["GET"]),
         Route("/api/config/api-key", endpoint=api_save_api_key, methods=["POST"]),
         Route("/api/chat", endpoint=api_chat, methods=["POST"]),
+        Route("/api/chat/stream", endpoint=api_chat_stream, methods=["POST"]),
         Route("/api/chat/confirm", endpoint=api_chat_confirm, methods=["POST"]),
         Route("/api/chat/reset", endpoint=api_chat_reset, methods=["POST"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),

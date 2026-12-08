@@ -174,6 +174,13 @@ No requiere `uv` ni Node.js 22+; funciona directamente desde el entorno virtual 
 
 *(O en Linux/macOS / `uv`: `uv run msproject-chat`)*. Se abrirá automáticamente `http://127.0.0.1:8765` en ventana independiente con el **Chat en Lenguaje Natural** y el **Inspector Técnico MCP**.
 
+- **Verborrea en vivo del LLM y herramientas MCP**: activa por defecto mediante el interruptor **`🔊 Verborrear LLM`** en la cabecera del chat (muestra estado pulsante, cronómetro en directo, heartbeat cuando Gemini está pensando/esperando cuota, pensamientos intermedios, texto incremental en streaming y llamadas/resultados MCP en tiempo real).
+- **CLI en consola**: ejecuta `.\.venv\Scripts\python.exe -m msproject_mcp.gemini_client --chat` para ver los hitos en `stderr` en tiempo real (o pasa `--quiet` / `-q` para ocultarlos).
+- **Logs del servidor MCP desde Claude Desktop en PowerShell**: todas las herramientas `@mcp.tool()` trazan inicio (`▶ [MCP Tool]`), argumentos compactos, duración y resumen exclusivamente en `stderr`:
+  ```powershell
+  Get-Content "$env:APPDATA\Claude\logs\mcp-server-msproject-bridge.log" -Wait -Tail 30
+  ```
+
 #### Opción B: MCP Inspector oficial de npm
 
 - Si usas `uv` y Node.js >= 22:
