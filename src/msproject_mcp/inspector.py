@@ -60,8 +60,8 @@ if _load_dotenv is not None:
 logger = configure_stderr_logging(logger_name="msproject_mcp.inspector")
 
 SUPPORTED_GEMINI_MODELS: list[str] = [
-    "gemini-3.8-flash",
     "gemini-3.6-flash",
+    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
 ]
@@ -836,8 +836,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="header-right">
       <select id="modelSelect" title="Modelo Gemini">
-        <option value="gemini-3.8-flash">gemini-3.8-flash</option>
         <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+        <option value="gemini-3.8-flash">gemini-3.8-flash</option>
         <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
         <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
       </select>

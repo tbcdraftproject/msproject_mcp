@@ -56,7 +56,7 @@ if _load_dotenv is not None:
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.gemini_client")
 
-DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
 FALLBACK_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",

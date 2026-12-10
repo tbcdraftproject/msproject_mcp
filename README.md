@@ -96,7 +96,8 @@ python -m venv .venv
 
 | Variable | Obligatoria | Valor por defecto | Uso |
 | :--- | :---: | :--- | :--- |
-| `GEMINI_API_KEY` | Sí (para `gemini_client.py`) | — | Clave de API de Google Gemini (`gemini-3.8-flash`). |
+| `GEMINI_API_KEY` | Sí (para `gemini_client.py`) | — | Clave de API de Google Gemini. |
+| `GEMINI_MODEL` | No | `gemini-3.6-flash` | Modelo por defecto (3.8 suele estar saturado con 503; 3.8 sigue disponible en el selector y como respaldo). |
 | `MSPROJECT_EXCEL_PATH` | No | `data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm` | Ruta alternativa a otro libro `.xlsx` / `.xlsm`. |
 | `MSPROJECT_BC3_PATH` | No | — | Ruta opcional por defecto a un presupuesto nativo FIEBDC-3 (`.bc3`). |
 | `MSPROJECT_MCP_TRANSPORT` | No | `stdio` | Transporte MCP (`stdio`, `streamable-http` o `sse`). |
