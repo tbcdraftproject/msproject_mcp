@@ -230,3 +230,9 @@ En la pestaña **Tools**:
 - Para modelos `gemini-3*` se envía `thinking_level=LOW` por defecto. Variable `GEMINI_THINKING_LEVEL` = `low|medium|high|minimal|off` (`off` no envía nada). Los `gemini-2.5-*` nunca lo reciben.
 - Para reducir tokens sin alterar el contrato del servidor MCP, `GEMINI_COMPACT_TOOLS` (por defecto `1`) elimina metadatos redundantes del esquema JSON para Gemini preservando las reglas de dominio, y `GEMINI_HISTORY_TOOL_MAX_CHARS` (por defecto `2500`) / `GEMINI_MAX_HISTORY_MESSAGES` (por defecto `24`) compactan salidas de herramientas de turnos anteriores en el historial.
 
+### Diagramas de Gantt completos de 200+ líneas (Bloque P0)
+
+- **Condensación multinivel `subcapitulos_y_lotes`:** en `condensar_elementos_ejecucion_ms_project`, combina subcapítulos reales de cualquier profundidad WBS con subdivisión por lotes de oficio (`LOTE-DEM`, `LOTE-TIE`, `LOTE-DRE`, `LOTE-EST`, `LOTE-MET`, `LOTE-FIR`, `LOTE-INS`, `LOTE-URB`, `LOTE-SEG`), calibra la densidad con `objetivo_lineas` (p. ej. `240`) e inserta hitos de fase por capítulo (`incluir_hitos_por_capitulo`).
+- **Red constructiva DAG (`modo_red="constructiva"`):** sustituye el encadenamiento lineal por precedencias tecnológicas (`DEM → TIE → DRE → EST → MET → FIR → INS → URB`), frentes en oleadas paralelas (`CC+decalaje_frentes_dias` con relevo `FC` entre cuadrillas) y soporte de aristas tipadas (`CODIGO:FC`, `CODIGO:CC+3d`, `CODIGO:FF-1.5d`).
+- **Volcado COM transaccional en bloque:** `DesktopCOMAdapter.import_wbs_tree` suspende `ScreenUpdating` y `Calculation`, abre `OpenUndoTransaction` (deshacer en 1 paso en MS Project), ejecuta `CalculateProject()` al final y revierte todas las tareas creadas si falla alguna inserción o vínculo.
+

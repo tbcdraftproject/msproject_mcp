@@ -1221,6 +1221,7 @@ class ExcelCalculationEngine:
         naturaleza: Literal["todos", "capitulos", "partidas"] = "todos",
         nivel_maximo_capitulo: int | None = None,
         limite: int = 50,
+        _sin_limite_interno: bool = False,
     ) -> dict[str, Any]:
         """Explora el árbol de capítulos BC3 o busca partidas por texto/código con costes evaluados."""
         try:
@@ -1331,7 +1332,11 @@ class ExcelCalculationEngine:
             filtered.append((entry, wbs_lvl, parent_code))
 
         total_matches = len(filtered)
-        eff_limit = max(1, min(500, int(limite)))
+        eff_limit = (
+            max(1, int(limite))
+            if _sin_limite_interno
+            else max(1, min(500, int(limite)))
+        )
         sliced = filtered[:eff_limit]
 
         items_out: list[PartidaCapituloResumenExcel] = []

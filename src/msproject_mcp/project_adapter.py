@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from datetime import date, datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -92,6 +93,10 @@ PJ_LINK_FINISH_TO_FINISH = 0
 PJ_LINK_FINISH_TO_START = 1
 PJ_LINK_START_TO_FINISH = 2
 PJ_LINK_START_TO_START = 3
+
+# PjCalculation (Application.Calculation en Microsoft Project Desktop COM)
+PJ_CALCULATION_AUTOMATIC = -1
+PJ_CALCULATION_MANUAL = 0
 
 
 class TaskSummary(BaseModel):
@@ -404,6 +409,8 @@ class ImportedWbsTreeResult(BaseModel):
     total_cost: float = 0.0
     root_duration_days: float = 0.0
     closing_milestone_task_id: int | str | None = None
+    max_outline_level: int = 1
+    batch_transaction_used: bool = False
     created_tasks: list[ImportedWbsTaskItem] = Field(default_factory=list)
 
 
@@ -1706,6 +1713,42 @@ def validate_assign_equipment_request(
     )
 
 
+_TYPED_PRED_RE = re.compile(
+    r"^([A-Za-z]{2})\s*(?:([+-]?\d+(?:\.\d+)?)\s*(?:d|dias|días|day|days)?)?$"
+)
+
+
+def parse_wbs_predecessor_spec(
+    raw_spec: str,
+    *,
+    known_codes: set[str] | dict[str, Any] | None = None,
+    default_type_en: Literal["FS", "SS", "FF", "SF"] = "FS",
+    default_lag_days: float = 0.0,
+) -> tuple[str, Literal["FS", "SS", "FF", "SF"], float]:
+    """Interpreta una especificación de predecesora (``'COD'`` o ``'COD:CC+3d'``)."""
+    clean = str(raw_spec or "").strip()
+    if not clean:
+        raise MSProjectAdapterError(
+            "Código de predecesora vacío.",
+            error_code="missing_wbs_predecessor",
+        )
+    if known_codes is not None and clean in known_codes:
+        return (clean, default_type_en, round(float(default_lag_days), 2))
+    if ":" in clean:
+        base_code, suffix = clean.rsplit(":", 1)
+        base_code = base_code.strip()
+        match = _TYPED_PRED_RE.match(suffix.strip())
+        if not match or not base_code:
+            raise MSProjectAdapterError(
+                f"Especificación de vínculo inválida {raw_spec!r}. Usa 'CODIGO' o 'CODIGO:FC+2d'.",
+                error_code="invalid_link_type",
+            )
+        edge_en, _edge_es = normalize_link_type(match.group(1))
+        edge_lag = round(float(match.group(2)), 2) if match.group(2) is not None else 0.0
+        return (base_code, edge_en, edge_lag)
+    return (clean, default_type_en, round(float(default_lag_days), 2))
+
+
 def validate_wbs_tree_import_request(
     *,
     nodes: list[dict[str, Any] | WbsImportNodeInput],
@@ -1849,31 +1892,42 @@ def validate_wbs_tree_import_request(
                     error_code="empty_wbs_summary_node",
                 )
 
-    op_nodes_by_code = {
+    linkable_nodes_by_code = {
         node.code: node
         for node in validated
-        if node.task_type == "normal" and node.code is not None
+        if node.task_type in ("normal", "hito") and node.code is not None
     }
+    adj_by_code: dict[str, list[str]] = {}
     if any(node.predecessor_codes for node in validated):
         for node in validated:
             if not node.predecessor_codes:
                 continue
-            if node.task_type != "normal":
+            if node.task_type not in ("normal", "hito"):
                 raise MSProjectAdapterError(
-                    f"Solo los nodos operativos admiten predecessor_codes ({node.name!r}).",
+                    f"Los nodos resumen no admiten predecessor_codes ({node.name!r}).",
                     error_code="invalid_wbs_dependency",
                 )
-            for p_code in node.predecessor_codes:
+            parsed_targets: list[str] = []
+            for p_spec in node.predecessor_codes:
+                p_code, _edge_en, _edge_lag = parse_wbs_predecessor_spec(
+                    p_spec,
+                    known_codes=linkable_nodes_by_code,
+                    default_type_en=norm_en,
+                    default_lag_days=lag_days,
+                )
                 if node.code and p_code == node.code:
                     raise MSProjectAdapterError(
                         f"El elemento {node.code!r} no puede depender de sí mismo.",
                         error_code="wbs_dependency_cycle",
                     )
-                if p_code not in op_nodes_by_code:
+                if p_code not in linkable_nodes_by_code:
                     raise MSProjectAdapterError(
-                        f"La predecesora interna {p_code!r} referenciada en {node.name!r} no existe como nodo operativo.",
+                        f"La predecesora interna {p_code!r} referenciada en {node.name!r} no existe como tarea ni hito.",
                         error_code="missing_wbs_predecessor",
                     )
+                parsed_targets.append(p_code)
+            if node.code is not None:
+                adj_by_code[node.code] = parsed_targets
 
         visit_state: dict[str, int] = {}
 
@@ -1887,11 +1941,11 @@ def validate_wbs_tree_import_request(
             if st == 2:
                 return
             visit_state[c_code] = 1
-            for p_c in op_nodes_by_code[c_code].predecessor_codes:
+            for p_c in adj_by_code.get(c_code, ()):
                 _check_cycle(p_c)
             visit_state[c_code] = 2
 
-        for c_code in op_nodes_by_code:
+        for c_code in linkable_nodes_by_code:
             if visit_state.get(c_code, 0) == 0:
                 _check_cycle(c_code)
 
@@ -2003,7 +2057,7 @@ class DesktopCOMAdapter:
                     f"No se pudo conectar con Microsoft Project ({self.PROG_ID}): {dispatch_exc}"
                 ) from dispatch_exc
 
-    def _get_active_project(self) -> tuple[Any, type[BaseException] | None]:
+    def _get_app_and_active_project(self) -> tuple[Any, Any, type[BaseException] | None]:
         app, com_error_cls = self._get_application()
         try:
             project = getattr(app, "ActiveProject", None)
@@ -2016,6 +2070,10 @@ class DesktopCOMAdapter:
             raise
         if project is None:
             raise NoActiveProjectError()
+        return app, project, com_error_cls
+
+    def _get_active_project(self) -> tuple[Any, type[BaseException] | None]:
+        _app, project, com_error_cls = self._get_app_and_active_project()
         return project, com_error_cls
 
     @staticmethod
@@ -3360,7 +3418,7 @@ class DesktopCOMAdapter:
             fecha_inicio=fecha_inicio,
         )
 
-        project, com_error_cls = self._get_active_project()
+        app, project, com_error_cls = self._get_app_and_active_project()
         hours_per_day = self._get_hours_per_day(project)
         minutes_per_day = hours_per_day * 60.0
         project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
@@ -3382,7 +3440,7 @@ class DesktopCOMAdapter:
             if tasks_collection is None:
                 raise MSProjectCOMError("La colección ActiveProject.Tasks no está disponible.")
 
-            # Prevalidación de referencias antes de crear nodos en COM
+            # Prevalidación de referencias antes de mutar configuración de Application o crear nodos
             pred_task = (
                 self._find_task_by_id(project, pred_id)
                 if pred_id is not None
@@ -3403,132 +3461,218 @@ class DesktopCOMAdapter:
                 next_insert_pos = None
                 base_level = 1
 
+            prev_screen = _safe_getattr(app, "ScreenUpdating", True)
+            prev_calc = _safe_getattr(app, "Calculation", PJ_CALCULATION_AUTOMATIC)
+            screen_disabled = False
+            calc_suspended = False
+            undo_opened = False
+            calc_restored = False
+            batch_tx_used = False
             created_records: list[tuple[WbsImportNodeInput, Any]] = []
-            assigned_start = False
 
-            for node in validated_nodes:
-                t_obj = self._add_com_task(tasks_collection, node.name, next_insert_pos)
-                if next_insert_pos is not None:
-                    next_insert_pos += 1
-                target_lvl = base_level + node.relative_level
-                t_obj.OutlineLevel = target_lvl
+            try:
+                with suppress(Exception):
+                    app.ScreenUpdating = False
+                    screen_disabled = True
+                with suppress(Exception):
+                    app.Calculation = PJ_CALCULATION_MANUAL
+                    calc_suspended = True
+                open_undo = getattr(app, "OpenUndoTransaction", None)
+                if callable(open_undo):
+                    with suppress(Exception):
+                        res_undo = open_undo(f"MCP Import WBS ({len(validated_nodes)} nodos)")
+                        undo_opened = True if res_undo is None else bool(res_undo)
+                batch_tx_used = bool(screen_disabled or calc_suspended or undo_opened)
 
-                if node.task_type in ("normal", "hito"):
-                    eff_dur_days = 0.0 if node.task_type == "hito" else node.duration_days
-                    t_obj.Duration = round(eff_dur_days * minutes_per_day, 2)
-                    if node.task_type == "hito":
-                        t_obj.Milestone = True
-                    if node.cost is not None:
-                        t_obj.Cost = float(node.cost)
-                    if start_iso is not None and not assigned_start:
-                        t_obj.Start = start_iso
-                        assigned_start = True
+                assigned_start = False
 
-                if node.notes:
-                    t_obj.Notes = node.notes
+                for node in validated_nodes:
+                    t_obj = self._add_com_task(tasks_collection, node.name, next_insert_pos)
+                    if next_insert_pos is not None:
+                        next_insert_pos += 1
+                    target_lvl = base_level + node.relative_level
+                    t_obj.OutlineLevel = target_lvl
 
-                created_records.append((node, t_obj))
+                    if node.task_type in ("normal", "hito"):
+                        eff_dur_days = 0.0 if node.task_type == "hito" else node.duration_days
+                        t_obj.Duration = round(eff_dur_days * minutes_per_day, 2)
+                        if node.task_type == "hito":
+                            t_obj.Milestone = True
+                        if node.cost is not None:
+                            t_obj.Cost = float(node.cost)
+                        if start_iso is not None and not assigned_start:
+                            t_obj.Start = start_iso
+                            assigned_start = True
 
-            def _add_link(pred_o: Any, succ_o: Any, dep_pj_type: int, dep_lag: int | float) -> None:
-                deps_col = _safe_getattr(succ_o, "TaskDependencies", None)
-                if deps_col is not None:
-                    deps_col.Add(pred_o, dep_pj_type, dep_lag)
-                elif dep_pj_type == PJ_LINK_FINISH_TO_START and abs(float(dep_lag)) < 1e-6:
-                    succ_o.LinkPredecessors(pred_o)
-                else:
-                    raise MSProjectCOMError(
-                        "La colección TaskDependencies no está disponible para aplicar tipo/retardo."
-                    )
+                    if node.notes:
+                        t_obj.Notes = node.notes
 
-            links_created = 0
-            op_indices = [
-                i for i, (n, _) in enumerate(created_records) if n.task_type == "normal"
-            ]
-            has_custom_internal_preds = any(
-                bool(created_records[i][0].predecessor_codes) for i in op_indices
-            )
-            op_obj_by_code = {
-                created_records[i][0].code: created_records[i][1]
-                for i in op_indices
-                if created_records[i][0].code
-            }
+                    created_records.append((node, t_obj))
 
-            if pred_task is not None:
-                if has_custom_internal_preds:
-                    root_ops = [
-                        i
-                        for i in op_indices
-                        if not created_records[i][0].predecessor_codes
-                    ] or (op_indices[:1] if op_indices else [0])
-                    for r_idx in root_ops:
-                        _add_link(
-                            pred_task,
-                            created_records[r_idx][1],
-                            PJ_LINK_FINISH_TO_START,
-                            0,
+                def _add_link(pred_o: Any, succ_o: Any, dep_pj_type: int, dep_lag: int | float) -> None:
+                    deps_col = _safe_getattr(succ_o, "TaskDependencies", None)
+                    if deps_col is not None:
+                        deps_col.Add(pred_o, dep_pj_type, dep_lag)
+                    elif dep_pj_type == PJ_LINK_FINISH_TO_START and abs(float(dep_lag)) < 1e-6:
+                        succ_o.LinkPredecessors(pred_o)
+                    else:
+                        raise MSProjectCOMError(
+                            "La colección TaskDependencies no está disponible para aplicar tipo/retardo."
                         )
-                        links_created += 1
-                else:
-                    first_target = (
-                        created_records[op_indices[0]][1]
-                        if op_indices
-                        else created_records[0][1]
-                    )
-                    _add_link(pred_task, first_target, PJ_LINK_FINISH_TO_START, 0)
-                    links_created += 1
 
-            if has_custom_internal_preds:
-                for op_i in op_indices:
-                    op_node, succ_obj = created_records[op_i]
-                    for p_code in op_node.predecessor_codes:
-                        pred_obj = op_obj_by_code.get(p_code)
-                        if pred_obj is not None:
-                            _add_link(pred_obj, succ_obj, pj_type, lag_com_arg)
-                            links_created += 1
-            elif vincular_secuencialmente and len(op_indices) > 1:
-                for pos_i in range(len(op_indices) - 1):
-                    prev_obj = created_records[op_indices[pos_i]][1]
-                    next_obj = created_records[op_indices[pos_i + 1]][1]
-                    _add_link(prev_obj, next_obj, pj_type, lag_com_arg)
-                    links_created += 1
+                links_created = 0
+                op_indices = [
+                    i for i, (n, _) in enumerate(created_records) if n.task_type == "normal"
+                ]
+                has_custom_internal_preds = any(
+                    bool(created_records[i][0].predecessor_codes) for i in op_indices
+                )
+                linkable_obj_by_code = {
+                    created_records[i][0].code: created_records[i][1]
+                    for i in range(len(created_records))
+                    if created_records[i][0].task_type in ("normal", "hito")
+                    and created_records[i][0].code
+                }
 
-            # Enlazar hitos con los nodos operativos sumidero (o último anterior)
-            for idx, (node, t_obj) in enumerate(created_records):
-                if node.task_type == "hito":
-                    prior_ops = [op_i for op_i in op_indices if op_i < idx]
-                    if has_custom_internal_preds and prior_ops:
-                        referenced = {
-                            p_c
-                            for op_i in prior_ops
-                            for p_c in created_records[op_i][0].predecessor_codes
-                        }
-                        sink_ops = [
-                            op_i
-                            for op_i in prior_ops
-                            if (created_records[op_i][0].code or "") not in referenced
-                        ] or [prior_ops[-1]]
-                        for s_idx in sink_ops:
+                if pred_task is not None:
+                    if has_custom_internal_preds:
+                        root_ops = [
+                            i
+                            for i in op_indices
+                            if not created_records[i][0].predecessor_codes
+                        ] or (op_indices[:1] if op_indices else [0])
+                        for r_idx in root_ops:
                             _add_link(
-                                created_records[s_idx][1],
-                                t_obj,
+                                pred_task,
+                                created_records[r_idx][1],
                                 PJ_LINK_FINISH_TO_START,
                                 0,
                             )
                             links_created += 1
                     else:
-                        anchor_idx = (
-                            prior_ops[-1]
-                            if prior_ops
-                            else (op_indices[-1] if op_indices else None)
+                        first_target = (
+                            created_records[op_indices[0]][1]
+                            if op_indices
+                            else created_records[0][1]
                         )
-                        if anchor_idx is not None:
-                            _add_link(
-                                created_records[anchor_idx][1],
-                                t_obj,
-                                PJ_LINK_FINISH_TO_START,
-                                0,
+                        _add_link(pred_task, first_target, PJ_LINK_FINISH_TO_START, 0)
+                        links_created += 1
+
+                if has_custom_internal_preds:
+                    for op_i in op_indices:
+                        op_node, succ_obj = created_records[op_i]
+                        for p_spec in op_node.predecessor_codes:
+                            t_code, e_en, e_lag = parse_wbs_predecessor_spec(
+                                p_spec,
+                                known_codes=linkable_obj_by_code,
+                                default_type_en=norm_en,
+                                default_lag_days=lag_days,
                             )
-                            links_created += 1
+                            pred_obj = linkable_obj_by_code.get(t_code)
+                            if pred_obj is not None:
+                                e_lag_mins = round(float(e_lag) * minutes_per_day, 2)
+                                e_lag_arg: int | float = (
+                                    int(e_lag_mins)
+                                    if abs(e_lag_mins - round(e_lag_mins)) < 1e-6
+                                    else e_lag_mins
+                                )
+                                _add_link(pred_obj, succ_obj, pj_type_map[e_en], e_lag_arg)
+                                links_created += 1
+                elif vincular_secuencialmente and len(op_indices) > 1:
+                    for pos_i in range(len(op_indices) - 1):
+                        prev_obj = created_records[op_indices[pos_i]][1]
+                        next_obj = created_records[op_indices[pos_i + 1]][1]
+                        _add_link(prev_obj, next_obj, pj_type, lag_com_arg)
+                        links_created += 1
+
+                # Enlazar hitos con sus predecesoras explícitas o con los nodos operativos sumidero
+                for idx, (node, t_obj) in enumerate(created_records):
+                    if node.task_type == "hito":
+                        if node.predecessor_codes:
+                            for p_spec in node.predecessor_codes:
+                                t_code, e_en, e_lag = parse_wbs_predecessor_spec(
+                                    p_spec,
+                                    known_codes=linkable_obj_by_code,
+                                    default_type_en="FS",
+                                    default_lag_days=0.0,
+                                )
+                                pred_obj = linkable_obj_by_code.get(t_code)
+                                if pred_obj is not None:
+                                    e_lag_mins = round(float(e_lag) * minutes_per_day, 2)
+                                    e_lag_arg = (
+                                        int(e_lag_mins)
+                                        if abs(e_lag_mins - round(e_lag_mins)) < 1e-6
+                                        else e_lag_mins
+                                    )
+                                    _add_link(pred_obj, t_obj, pj_type_map[e_en], e_lag_arg)
+                                    links_created += 1
+                            continue
+                        prior_ops = [op_i for op_i in op_indices if op_i < idx]
+                        if has_custom_internal_preds and prior_ops:
+                            referenced = {
+                                parse_wbs_predecessor_spec(
+                                    p_c,
+                                    known_codes=linkable_obj_by_code,
+                                    default_type_en=norm_en,
+                                    default_lag_days=lag_days,
+                                )[0]
+                                for op_i in prior_ops
+                                for p_c in created_records[op_i][0].predecessor_codes
+                            }
+                            sink_ops = [
+                                op_i
+                                for op_i in prior_ops
+                                if (created_records[op_i][0].code or "") not in referenced
+                            ] or [prior_ops[-1]]
+                            for s_idx in sink_ops:
+                                _add_link(
+                                    created_records[s_idx][1],
+                                    t_obj,
+                                    PJ_LINK_FINISH_TO_START,
+                                    0,
+                                )
+                                links_created += 1
+                        else:
+                            anchor_idx = (
+                                prior_ops[-1]
+                                if prior_ops
+                                else (op_indices[-1] if op_indices else None)
+                            )
+                            if anchor_idx is not None:
+                                _add_link(
+                                    created_records[anchor_idx][1],
+                                    t_obj,
+                                    PJ_LINK_FINISH_TO_START,
+                                    0,
+                                )
+                                links_created += 1
+
+                # Recalcular todo el bloque de golpe antes de leer resultados agregados
+                if calc_suspended:
+                    with suppress(Exception):
+                        app.Calculation = prev_calc
+                        calc_restored = True
+                calc_fn = getattr(app, "CalculateProject", None)
+                if callable(calc_fn):
+                    with suppress(Exception):
+                        calc_fn()
+            except Exception:
+                for _, t_obj in reversed(created_records):
+                    with suppress(Exception):
+                        t_obj.Delete()
+                raise
+            finally:
+                if undo_opened:
+                    close_undo = getattr(app, "CloseUndoTransaction", None)
+                    if callable(close_undo):
+                        with suppress(Exception):
+                            close_undo()
+                if calc_suspended and not calc_restored:
+                    with suppress(Exception):
+                        app.Calculation = prev_calc
+                if screen_disabled:
+                    with suppress(Exception):
+                        app.ScreenUpdating = prev_screen
 
             created_items: list[ImportedWbsTaskItem] = []
             summary_cnt = 0
@@ -3600,6 +3744,7 @@ class DesktopCOMAdapter:
                 if root_item.cost is not None and float(root_item.cost) > 0
                 else op_cost_sum
             )
+            max_lvl = max((it.outline_level for it in created_items), default=1)
 
             return ImportedWbsTreeResult(
                 project_name=project_name,
@@ -3614,6 +3759,8 @@ class DesktopCOMAdapter:
                 total_cost=total_cost_out,
                 root_duration_days=root_item.duration_days,
                 closing_milestone_task_id=closing_milestone_id,
+                max_outline_level=max_lvl,
+                batch_transaction_used=batch_tx_used,
                 created_tasks=created_items,
             )
         except MSProjectAdapterError:
@@ -6662,13 +6809,14 @@ class ProjectOnlineCSOMAdapter:
             has_custom_internal_preds = any(
                 bool(created_records[i][0].predecessor_codes) for i in op_indices
             )
-            guid_by_code = {
+            linkable_guid_by_code = {
                 created_records[i][0].code: (
                     created_records[i][1],
                     created_records[i][2],
                 )
-                for i in op_indices
-                if created_records[i][0].code
+                for i in range(len(created_records))
+                if created_records[i][0].task_type in ("normal", "hito")
+                and created_records[i][0].code
             }
 
             if ext_pred_guid is not None and pred_id is not None:
@@ -6703,18 +6851,24 @@ class ProjectOnlineCSOMAdapter:
             if has_custom_internal_preds:
                 for op_i in op_indices:
                     op_node, succ_guid, _ = created_records[op_i]
-                    for p_code in op_node.predecessor_codes:
-                        p_target = guid_by_code.get(p_code)
+                    for p_spec in op_node.predecessor_codes:
+                        t_code, e_en, e_lag = parse_wbs_predecessor_spec(
+                            p_spec,
+                            known_codes=linkable_guid_by_code,
+                            default_type_en=norm_en,
+                            default_lag_days=lag_days,
+                        )
+                        p_target = linkable_guid_by_code.get(t_code)
                         if p_target is not None:
                             p_guid, p_id = p_target
                             _add_csom_link(
                                 p_guid,
                                 p_id,
                                 succ_guid,
-                                dep_type_num,
-                                lag_tenths,
-                                lag_days,
-                                norm_en,
+                                dep_type_map[e_en],
+                                int(round(float(e_lag) * 8.0 * 600.0)),
+                                e_lag,
+                                e_en,
                             )
             elif vincular_secuencialmente and len(op_indices) > 1:
                 for pos_i in range(len(op_indices) - 1):
@@ -6732,10 +6886,36 @@ class ProjectOnlineCSOMAdapter:
 
             for idx, (node, t_guid, _) in enumerate(created_records):
                 if node.task_type == "hito":
+                    if node.predecessor_codes:
+                        for p_spec in node.predecessor_codes:
+                            t_code, e_en, e_lag = parse_wbs_predecessor_spec(
+                                p_spec,
+                                known_codes=linkable_guid_by_code,
+                                default_type_en="FS",
+                                default_lag_days=0.0,
+                            )
+                            p_target = linkable_guid_by_code.get(t_code)
+                            if p_target is not None:
+                                p_guid, p_id = p_target
+                                _add_csom_link(
+                                    p_guid,
+                                    p_id,
+                                    t_guid,
+                                    dep_type_map[e_en],
+                                    int(round(float(e_lag) * 8.0 * 600.0)),
+                                    e_lag,
+                                    e_en,
+                                )
+                        continue
                     prior_ops = [op_i for op_i in op_indices if op_i < idx]
                     if has_custom_internal_preds and prior_ops:
                         referenced = {
-                            p_c
+                            parse_wbs_predecessor_spec(
+                                p_c,
+                                known_codes=linkable_guid_by_code,
+                                default_type_en=norm_en,
+                                default_lag_days=lag_days,
+                            )[0]
                             for op_i in prior_ops
                             for p_c in created_records[op_i][0].predecessor_codes
                         }
@@ -6809,6 +6989,7 @@ class ProjectOnlineCSOMAdapter:
                 )
 
             root_item = created_items[0]
+            max_lvl = max((it.outline_level for it in created_items), default=1)
             return ImportedWbsTreeResult(
                 project_name=self.config.project_id,
                 root_task_id=root_item.task_id,
@@ -6822,6 +7003,8 @@ class ProjectOnlineCSOMAdapter:
                 total_cost=round(op_cost_sum, 2),
                 root_duration_days=round(op_dur_sum, 2),
                 closing_milestone_task_id=closing_milestone_id,
+                max_outline_level=max_lvl,
+                batch_transaction_used=False,
                 created_tasks=created_items,
             )
         finally:

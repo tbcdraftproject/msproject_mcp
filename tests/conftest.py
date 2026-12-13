@@ -526,6 +526,12 @@ class FakeCOMTask:
             raise NotImplementedError("TimeScaleData no configurado en este mock")
         return list(self.timescale_map.get((int(data_type), int(timescale_unit)), []))
 
+    def Delete(self) -> None:
+        owner = self.__dict__.get("_owner_collection")
+        if owner is not None and self in owner._items:
+            owner._items.remove(self)
+            owner.recompute_hierarchy()
+
 
 class FakeCOMTasksCollection:
     """Simula ``ActiveProject.Tasks`` incluyendo filas ``None`` intermedias de MS Project."""
@@ -541,6 +547,7 @@ class FakeCOMTasksCollection:
         self._owner_project = owner_project
         self._recomputing = False
         self._needs_sequential_ids = False
+        self.recompute_calls: int = 0
         self._legacy_summary_ids: set[int] = {
             id(t) for t in self._items if t is not None and bool(t.Summary)
         }
@@ -578,11 +585,17 @@ class FakeCOMTasksCollection:
     def __len__(self) -> int:
         return len(self._items)
 
-    def recompute_hierarchy(self) -> None:
+    def recompute_hierarchy(self, force: bool = False) -> None:
         """Recalcula ``ID``, ``Predecessors``, ``Summary`` y agregados jerárquicos."""
         if self._recomputing:
             return
+        if not force:
+            proj = self._owner_project
+            app = getattr(proj, "_app", None) if proj is not None else None
+            if app is not None and getattr(app, "Calculation", -1) == 0:
+                return
         self._recomputing = True
+        self.recompute_calls += 1
         try:
             non_none = [t for t in self._items if t is not None]
             if not non_none:
@@ -735,13 +748,56 @@ class FakeCOMProject:
         self.Start = start
         self.Finish = finish
         self.ProjectSummaryTask = project_summary_task
+        self._app: Any = None
 
 
 class FakeCOMApplication:
     """Simula ``MSProject.Application``."""
 
     def __init__(self, active_project: FakeCOMProject | None = None) -> None:
+        object.__setattr__(self, "_initialized", False)
         self.ActiveProject = active_project
+        self.ScreenUpdating: bool = True
+        self.Calculation: int = -1
+        self.undo_history: list[tuple[str, str]] = []
+        self._active_undo_label: str | None = None
+        self.calculate_project_calls: int = 0
+        self.screen_updating_transitions: list[bool] = []
+        self.calculation_transitions: list[int] = []
+        if active_project is not None:
+            active_project._app = self
+        object.__setattr__(self, "_initialized", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        initialized = self.__dict__.get("_initialized", False)
+        if initialized and name == "ScreenUpdating":
+            self.screen_updating_transitions.append(bool(value))
+        elif initialized and name == "Calculation":
+            val_int = int(value)
+            self.calculation_transitions.append(val_int)
+            object.__setattr__(self, name, val_int)
+            proj = self.__dict__.get("ActiveProject")
+            if val_int == -1 and proj is not None:
+                proj.Tasks.recompute_hierarchy(force=True)
+            return
+        elif initialized and name == "ActiveProject" and value is not None:
+            value._app = self
+        object.__setattr__(self, name, value)
+
+    def OpenUndoTransaction(self, label: str) -> bool:
+        self._active_undo_label = str(label)
+        self.undo_history.append(("open", self._active_undo_label))
+        return True
+
+    def CloseUndoTransaction(self) -> None:
+        label = self._active_undo_label or ""
+        self._active_undo_label = None
+        self.undo_history.append(("close", label))
+
+    def CalculateProject(self) -> None:
+        self.calculate_project_calls += 1
+        if self.ActiveProject is not None:
+            self.ActiveProject.Tasks.recompute_hierarchy(force=True)
 
 
 @pytest.fixture(scope="session")

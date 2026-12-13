@@ -641,6 +641,7 @@ def condensar_elementos_ejecucion_ms_project(
     codigos_partidas: list[str] | None = None,
     criterio_condensacion: Literal[
         "subcapitulos",
+        "subcapitulos_y_lotes",
         "lotes_subcontrata",
         "zonificacion",
         "sistemas_constructivos",
@@ -654,6 +655,10 @@ def condensar_elementos_ejecucion_ms_project(
     vincular_elementos_secuencialmente: bool = True,
     tipo_vinculo: str = "FC",
     retardo_dias: float = 0.0,
+    objetivo_lineas: int | None = None,
+    modo_red: Literal["auto", "constructiva", "secuencial", "ninguna"] = "auto",
+    incluir_hitos_por_capitulo: bool | None = None,
+    decalaje_frentes_dias: float = 3.0,
     produccion_diaria_eur: float = 5000.0,
     num_equipos: float = 1.0,
     horas_jornada: float = 8.0,
@@ -675,7 +680,9 @@ def condensar_elementos_ejecucion_ms_project(
     """Condensa partidas CBS (Excel o ``.bc3``) en Elementos de Ejecución ($E_k$) y los vuelca en MS Project.
 
     Transforma cientos de partidas en paquetes de trabajo ejecutables mediante
-    agregación por ``'subcapitulos'``, ``'lotes_subcontrata'``, ``'zonificacion'``,
+    agregación por ``'subcapitulos'``, ``'subcapitulos_y_lotes'`` (multinivel
+    calibrable con ``objetivo_lineas`` y ``modo_red='constructiva'`` para Gantt
+    completos de 200+ líneas en 1 llamada), ``'lotes_subcontrata'``, ``'zonificacion'``,
     ``'sistemas_constructivos'`` o lista explícita ``elementos_ejecucion``, calcula
     $D(E_k) = \\max_i Q_i/(R_i N_i)$ (paralelo) o $\\sum_i Q_i/(R_i N_i)$ (serie) y
     BAC en memoria con ``formualizer``, bloquea mapeos 1:1 masivos e inserta
@@ -717,6 +724,10 @@ def condensar_elementos_ejecucion_ms_project(
             vincular_elementos_secuencialmente=vincular_elementos_secuencialmente,
             tipo_vinculo=eng_link_type,
             retardo_dias=retardo_dias,
+            objetivo_lineas=objetivo_lineas,
+            modo_red=modo_red,
+            incluir_hitos_por_capitulo=incluir_hitos_por_capitulo,
+            decalaje_frentes_dias=decalaje_frentes_dias,
             produccion_diaria_eur=produccion_diaria_eur,
             num_equipos=num_equipos,
             horas_jornada=horas_jornada,
@@ -802,6 +813,7 @@ def condensar_elementos_ejecucion_ms_project(
             "fuente": plan.get("fuente"),
             "origen_identificador": plan.get("origen_identificador"),
             "criterio_condensacion": plan.get("criterio_condensacion"),
+            "modo_red": modo_red,
             "relacion_interna_defecto": plan.get("relacion_interna_defecto"),
             "coef_costes_indirectos": plan.get("coef_costes_indirectos"),
             "total_partidas_alcance_origen": plan.get("total_partidas_alcance_origen"),
@@ -845,11 +857,15 @@ def condensar_elementos_ejecucion_ms_project(
 
     try:
         adapter = get_project_adapter()
+        eff_vincular_seq = bool(
+            vincular_elementos_secuencialmente
+            and str(modo_red or "auto").strip().lower() != "ninguna"
+        )
         result = adapter.import_wbs_tree(
             nodes=validated_nodes,
             tarea_resumen_padre_id=validated_parent_id,
             predecesora_id=validated_pred_id,
-            vincular_secuencialmente=vincular_elementos_secuencialmente,
+            vincular_secuencialmente=eff_vincular_seq,
             tipo_vinculo=validated_spa_link,
             retardo_dias=validated_lag,
             fecha_inicio=validated_start_date,
@@ -859,11 +875,15 @@ def condensar_elementos_ejecucion_ms_project(
             "fuente": plan.get("fuente"),
             "origen_identificador": plan.get("origen_identificador"),
             "criterio_condensacion": plan.get("criterio_condensacion"),
+            "modo_red": modo_red,
             "relacion_interna_defecto": plan.get("relacion_interna_defecto"),
             "coef_costes_indirectos": plan.get("coef_costes_indirectos"),
             "total_partidas_alcance_origen": plan.get("total_partidas_alcance_origen"),
             "total_elementos_ejecucion": plan.get("total_elementos_ejecucion"),
             "ratio_condensacion": plan.get("ratio_condensacion"),
+            "total_nodos_wbs": plan.get("total_nodos_wbs"),
+            "total_resumenes": plan.get("total_resumenes"),
+            "total_hitos": plan.get("total_hitos"),
             "coste_alcance_origen_con_ci": plan.get("coste_alcance_origen_con_ci"),
             "coste_total_pem": plan.get("coste_total_pem"),
             "bac_total_con_ci": plan.get("bac_total_con_ci"),

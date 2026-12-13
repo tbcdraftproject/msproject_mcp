@@ -32,8 +32,32 @@ from msproject_mcp.excel_engine import (
     _to_json_scalar,
     col_index_to_letter,
 )
+from msproject_mcp.project_adapter import parse_wbs_predecessor_spec
 
 MAX_UNCONDENSED_1TO1_ELEMENTS = 15
+
+# (macro_ola 1..4, orden_etapa_tecnologica, es_transversal)
+_LOT_STAGE_ORDER: dict[str, tuple[int, int, bool]] = {
+    "LOTE-DEM": (1, 10, False),
+    "LOTE-TIE": (1, 20, False),
+    "LOTE-DRE": (2, 30, False),
+    "LOTE-EST": (2, 40, False),
+    "LOTE-MET": (2, 50, False),
+    "LOTE-FIR": (3, 60, False),
+    "LOTE-INS": (4, 70, False),
+    "LOTE-URB": (4, 80, False),
+    "LOTE-SEG": (0, 90, True),
+}
+
+
+@dataclass
+class _WbsTrieNode:
+    code: str
+    title: str
+    subgroups: list[_WbsTrieNode] = field(default_factory=list)
+    subgroup_by_code: dict[str, _WbsTrieNode] = field(default_factory=dict)
+    leaves: list[ElementoEjecucionPlanificado] = field(default_factory=list)
+    rolled_cost: float = 0.0
 
 _TRADE_LOT_RULES: list[tuple[str, str, tuple[str, ...]]] = [
     (
@@ -252,6 +276,9 @@ class _ElementSpec:
     produccion_diaria_override: float | None = None
     duracion_fija_dias: float | None = None
     predecesoras_internas: list[str] = field(default_factory=list)
+    capitulo_origen_wbs: str | None = None
+    es_subdivision_lote: bool = False
+    lot_code: str | None = None
 
 
 def _match_override(mapping: dict[str, float] | None, code: str) -> float | None:
@@ -329,23 +356,32 @@ def _compute_network_duration(
             progressed = False
             next_rem: list[ElementoEjecucionPlanificado] = []
             for el in remaining:
-                preds = [p for p in el.predecesoras_internas if p in by_code]
-                if all(p in ef_by_code for p in preds):
-                    if not preds:
+                parsed_edges: list[tuple[str, str, float]] = []
+                for p_spec in el.predecesoras_internas:
+                    t_code, e_en, e_lag = parse_wbs_predecessor_spec(
+                        p_spec,
+                        known_codes=by_code,
+                        default_type_en=ltype,  # type: ignore[arg-type]
+                        default_lag_days=lag,
+                    )
+                    if t_code in by_code:
+                        parsed_edges.append((t_code, e_en, e_lag))
+                if all(t_code in ef_by_code for t_code, _, _ in parsed_edges):
+                    if not parsed_edges:
                         es = 0.0
                     else:
                         cands: list[float] = []
-                        for p in preds:
-                            p_es = es_by_code[p]
-                            p_ef = ef_by_code[p]
-                            if ltype == "FS":
-                                cands.append(p_ef + lag)
-                            elif ltype == "SS":
-                                cands.append(p_es + lag)
-                            elif ltype == "FF":
-                                cands.append(p_ef + lag - el.duracion_dias)
+                        for t_code, e_en, e_lag in parsed_edges:
+                            p_es = es_by_code[t_code]
+                            p_ef = ef_by_code[t_code]
+                            if e_en == "FS":
+                                cands.append(p_ef + e_lag)
+                            elif e_en == "SS":
+                                cands.append(p_es + e_lag)
+                            elif e_en == "FF":
+                                cands.append(p_ef + e_lag - el.duracion_dias)
                             else:
-                                cands.append(p_es + lag - el.duracion_dias)
+                                cands.append(p_es + e_lag - el.duracion_dias)
                         es = max(0.0, max(cands))
                     es_by_code[el.codigo_elemento] = es
                     ef_by_code[el.codigo_elemento] = es + el.duracion_dias
@@ -398,6 +434,7 @@ def condensar_cbs_a_elementos_ejecucion(
     codigos_partidas: list[str] | None = None,
     criterio_condensacion: Literal[
         "subcapitulos",
+        "subcapitulos_y_lotes",
         "lotes_subcontrata",
         "zonificacion",
         "sistemas_constructivos",
@@ -411,6 +448,10 @@ def condensar_cbs_a_elementos_ejecucion(
     vincular_elementos_secuencialmente: bool = True,
     tipo_vinculo: Literal["FS", "SS", "FF", "SF"] = "FS",
     retardo_dias: float = 0.0,
+    objetivo_lineas: int | None = None,
+    modo_red: Literal["auto", "constructiva", "secuencial", "ninguna"] = "auto",
+    incluir_hitos_por_capitulo: bool | None = None,
+    decalaje_frentes_dias: float = 3.0,
     produccion_diaria_eur: float = 5000.0,
     num_equipos: float = 1.0,
     horas_jornada: float = 8.0,
@@ -441,6 +482,7 @@ def condensar_cbs_a_elementos_ejecucion(
     crit_clean = str(criterio_condensacion or "subcapitulos").strip().lower()
     valid_criteria = (
         "subcapitulos",
+        "subcapitulos_y_lotes",
         "lotes_subcontrata",
         "zonificacion",
         "sistemas_constructivos",
@@ -457,6 +499,38 @@ def condensar_cbs_a_elementos_ejecucion(
                 f"criterio_condensacion inválido: {criterio_condensacion!r}. "
                 f"Valores válidos: {valid_criteria}."
             ),
+        ).model_dump(mode="json")
+
+    modo_red_clean = str(modo_red or "auto").strip().lower()
+    valid_net_modes = ("auto", "constructiva", "secuencial", "ninguna")
+    if modo_red_clean not in valid_net_modes:
+        return PlanCondensacionCBSWBS(
+            status="error",
+            fuente="bc3" if (bc3_doc is not None or ruta_bc3) else "excel",
+            origen_identificador=str(ruta_bc3 or hoja or ""),
+            criterio_condensacion=crit_clean,
+            error_code="invalid_condensation_parameters",
+            mensaje=f"modo_red inválido: {modo_red!r}. Valores válidos: {valid_net_modes}.",
+        ).model_dump(mode="json")
+
+    if float(decalaje_frentes_dias) < 0.0:
+        return PlanCondensacionCBSWBS(
+            status="error",
+            fuente="bc3" if (bc3_doc is not None or ruta_bc3) else "excel",
+            origen_identificador=str(ruta_bc3 or hoja or ""),
+            criterio_condensacion=crit_clean,
+            error_code="invalid_condensation_parameters",
+            mensaje="decalaje_frentes_dias debe ser >= 0.",
+        ).model_dump(mode="json")
+
+    if objetivo_lineas is not None and int(objetivo_lineas) < 5:
+        return PlanCondensacionCBSWBS(
+            status="error",
+            fuente="bc3" if (bc3_doc is not None or ruta_bc3) else "excel",
+            origen_identificador=str(ruta_bc3 or hoja or ""),
+            criterio_condensacion=crit_clean,
+            error_code="invalid_condensation_parameters",
+            mensaje="objetivo_lineas debe ser >= 5 (o None).",
         ).model_dump(mode="json")
 
     if float(produccion_diaria_eur) <= 0.0 or float(num_equipos) <= 0.0 or float(horas_jornada) <= 0.0:
@@ -543,7 +617,8 @@ def condensar_cbs_a_elementos_ejecucion(
         budget_data = excel_engine.buscar_presupuesto(
             hoja=hoja,
             naturaleza="todos",
-            limite=5000,
+            limite=50000,
+            _sin_limite_interno=True,
         )
         if budget_data.get("status") != "ok":
             return PlanCondensacionCBSWBS(
@@ -806,6 +881,26 @@ def condensar_cbs_a_elementos_ejecucion(
         ).model_dump(mode="json")
 
     # 3. Construir especificaciones de Elementos de Ejecución ($E_k$)
+    scope_cap_codes = {c.codigo for c in scope_chapters}
+
+    def _chapter_ancestor_chain(cap_code: str | None) -> list[str]:
+        """Cadena de códigos ancestros estrictamente bajo ``root_code`` (de raíz a padre)."""
+        chain: list[str] = []
+        seen_c: set[str] = set()
+        curr = cap_code
+        while curr and curr != root_code and curr not in seen_c:
+            seen_c.add(curr)
+            ch = cap_map.get(curr)
+            if ch is None:
+                break
+            if curr in scope_cap_codes:
+                chain.append(curr)
+            else:
+                break
+            curr = ch.capitulo_padre
+        chain.reverse()
+        return chain
+
     specs: list[_ElementSpec] = []
     allocated_factor_by_partida: dict[tuple[int, str], float] = {}
 
@@ -1090,9 +1185,205 @@ def condensar_cbs_a_elementos_ejecucion(
                     )
                 )
 
+        elif crit_clean == "subcapitulos_y_lotes":
+            by_cap_sl: dict[str, list[_SourcePartida]] = {}
+            for sp in scope_partidas:
+                c_key = sp.capitulo_padre or root_code
+                by_cap_sl.setdefault(c_key, []).append(sp)
+
+            zone_defs_sl: list[tuple[str | None, str | None, str | None, float]] = []
+            if zonas:
+                for z_idx, z_def in enumerate(zonas, start=1):
+                    zn = str(z_def.get("nombre") or f"Zona {z_idx}").strip()
+                    zc = str(z_def.get("codigo_zona") or f"ZONA-{z_idx:02d}").strip()
+                    zf = (
+                        str(z_def["filtro_medicion"]).strip()
+                        if z_def.get("filtro_medicion")
+                        else None
+                    )
+                    zw = (
+                        float(z_def["peso"])
+                        if z_def.get("peso") is not None
+                        else round(1.0 / len(zonas), 6)
+                    )
+                    zone_defs_sl.append((zc, zn, zf, zw))
+            else:
+                zone_defs_sl.append((None, None, None, 1.0))
+
+            lots_sorted_by_cap: dict[str, list[tuple[tuple[str, str], list[_SourcePartida]]]] = {}
+            for c_key, parts_in_cap in by_cap_sl.items():
+                tmp_lots: dict[tuple[str, str], list[_SourcePartida]] = {}
+                for sp in parts_in_cap:
+                    tmp_lots.setdefault(_classify_lot(sp), []).append(sp)
+                ordered_lots = sorted(
+                    tmp_lots.items(),
+                    key=lambda kv: (_LOT_STAGE_ORDER.get(kv[0][0], (4, 85, False))[1], kv[0][0]),
+                )
+                lots_sorted_by_cap[c_key] = ordered_lots
+
+            distinct_sl_count = len({(sp.orden, sp.codigo) for sp in scope_partidas})
+            eff_hitos_cap_est = (
+                incluir_hitos_por_capitulo
+                if incluir_hitos_por_capitulo is not None
+                else bool(incluir_hito_fin)
+            )
+            multi_zones = len(zone_defs_sl) > 1
+
+            def _estimate_total_wbs_lines(thresh: int) -> tuple[int, int, float]:
+                est_ops = 0
+                summaries: set[str] = set()
+                lvl1_caps: set[str] = set()
+                for c_key, parts_in_cap in by_cap_sl.items():
+                    lots_cnt = len(lots_sorted_by_cap[c_key])
+                    split_flag = len(parts_in_cap) >= thresh and lots_cnt >= 2
+                    per_zone_ops = lots_cnt if split_flag else 1
+                    est_ops += per_zone_ops * len(zone_defs_sl)
+                    if conservar_jerarquia_capitulos:
+                        chain = _chapter_ancestor_chain(c_key)
+                        anc = chain if (split_flag or multi_zones) else chain[:-1]
+                        summaries.update(anc)
+                        if anc:
+                            lvl1_caps.add(anc[0])
+                est_miles = (len(lvl1_caps) if eff_hitos_cap_est else 0) + (
+                    1 if incluir_hito_fin else 0
+                )
+                est_total = 1 + len(summaries) + est_ops + est_miles
+                est_avg = (distinct_sl_count / est_ops) if est_ops > 0 else 0.0
+                return est_total, est_ops, est_avg
+
+            if objetivo_lineas is not None:
+                target_n = int(objetivo_lineas)
+                candidates_sl: list[tuple[int, int, int, float]] = []
+                for th in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 35, 50, 100000):
+                    tot_wbs, ops_cnt, avg_p = _estimate_total_wbs_lines(th)
+                    candidates_sl.append((th, tot_wbs, ops_cnt, avg_p))
+                safe_cands = [
+                    c
+                    for c in candidates_sl
+                    if c[2] <= MAX_UNCONDENSED_1TO1_ELEMENTS or c[3] > 1.15
+                ] or candidates_sl
+                best_cand = min(
+                    safe_cands,
+                    key=lambda c: (abs(c[1] - target_n), 0 if c[1] >= target_n else 1, c[0]),
+                )
+                min_parts_split = best_cand[0]
+            else:
+                if len(scope_partidas) >= 300:
+                    min_parts_split = 10
+                elif len(scope_partidas) >= 60:
+                    min_parts_split = 4
+                else:
+                    min_parts_split = 2
+
+            for z_code, z_name, z_filter, z_weight in zone_defs_sl:
+                z_prefix = f"{z_code}-" if z_code else ""
+                z_label = f"[{z_name}] " if z_name else ""
+                for c_key, parts_in_cap in by_cap_sl.items():
+                    cap_info = cap_map.get(c_key)
+                    c_resumen = cap_info.resumen if cap_info else root_title
+
+                    # Agrupar por lotes respetando orden tecnológico y calculando asignaciones por zona
+                    allocs_by_lot: list[tuple[str, str, list[_ComponentAllocation]]] = []
+                    all_zone_allocs: list[_ComponentAllocation] = []
+                    for (lot_code, lot_name), lot_parts in lots_sorted_by_cap[c_key]:
+                        lot_allocs: list[_ComponentAllocation] = []
+                        for sp in lot_parts:
+                            if z_code is None:
+                                fac = 1.0
+                            elif z_filter is not None and fuente == "bc3":
+                                mqty = _extract_bc3_measurement_qty_for_zone(sp, z_filter)
+                                if mqty is not None:
+                                    fac = float(mqty) / float(sp.cantidad) if sp.cantidad > 0 else 0.0
+                                else:
+                                    fac = float(z_weight)
+                            else:
+                                fac = float(z_weight)
+                            if fac > 0.0:
+                                rec_a = _record_alloc(sp, fac)
+                                lot_allocs.append(rec_a)
+                                all_zone_allocs.append(rec_a)
+                        if lot_allocs:
+                            allocs_by_lot.append((lot_code, lot_name, lot_allocs))
+
+                    if not all_zone_allocs:
+                        continue
+
+                    will_split = len(parts_in_cap) >= min_parts_split and len(allocs_by_lot) >= 2
+                    if will_split:
+                        for lot_code, lot_name, lot_allocs in allocs_by_lot:
+                            specs.append(
+                                _ElementSpec(
+                                    codigo_elemento=f"{z_prefix}{c_key}-{lot_code}",
+                                    nombre_tarea=f"{z_label}[{c_key} · {lot_code}] {lot_name} ({c_resumen})",
+                                    criterio="subcapitulos_y_lotes",
+                                    allocations=lot_allocs,
+                                    relacion_interna=rel_default,
+                                    subcontrata_o_lote=lot_name,
+                                    zona=z_name,
+                                    capitulo_padre_wbs=c_key if c_key != root_code else None,
+                                    capitulo_padre_titulo=(
+                                        f"[{c_key}] {c_resumen}" if c_key != root_code else None
+                                    ),
+                                    cbs_account=f"{c_key}:{lot_code}",
+                                    capitulo_origen_wbs=c_key,
+                                    es_subdivision_lote=True,
+                                    lot_code=lot_code,
+                                )
+                            )
+                    else:
+                        # Lote dominante por importe dentro del subcapítulo
+                        best_lot = max(
+                            allocs_by_lot,
+                            key=lambda item: sum(
+                                a.partida.coste_con_ci * a.factor for a in item[2]
+                            ),
+                        )
+                        dom_lot_code, dom_lot_name = best_lot[0], best_lot[1]
+                        parent_wbs: str | None = None
+                        parent_title: str | None = None
+                        if (
+                            conservar_jerarquia_capitulos
+                            and cap_info is not None
+                            and cap_info.capitulo_padre
+                            and cap_info.capitulo_padre != root_code
+                            and cap_info.capitulo_padre in scope_cap_codes
+                        ):
+                            p_info = cap_map.get(cap_info.capitulo_padre)
+                            if p_info is not None:
+                                parent_wbs = p_info.codigo
+                                parent_title = f"[{p_info.codigo}] {p_info.resumen}"
+                        specs.append(
+                            _ElementSpec(
+                                codigo_elemento=f"{z_prefix}{c_key}",
+                                nombre_tarea=(
+                                    f"{z_label}[{c_key}] {c_resumen}"
+                                    if c_key != root_code
+                                    else f"{z_label}Ejecución {c_resumen}"
+                                ),
+                                criterio="subcapitulos_y_lotes",
+                                allocations=all_zone_allocs,
+                                relacion_interna=rel_default,
+                                subcontrata_o_lote=dom_lot_name,
+                                zona=z_name,
+                                capitulo_padre_wbs=(
+                                    c_key
+                                    if (multi_zones and c_key != root_code)
+                                    else parent_wbs
+                                ),
+                                capitulo_padre_titulo=(
+                                    f"[{c_key}] {c_resumen}"
+                                    if (multi_zones and c_key != root_code)
+                                    else parent_title
+                                ),
+                                cbs_account=f"{z_code}:{c_key}" if z_code else c_key,
+                                capitulo_origen_wbs=c_key,
+                                es_subdivision_lote=multi_zones,
+                                lot_code=dom_lot_code,
+                            )
+                        )
+
         else:  # "subcapitulos" o "personalizado" sin lista explícita
             by_cap: dict[str, list[_SourcePartida]] = {}
-            scope_cap_codes = {c.codigo for c in scope_chapters}
             for sp in scope_partidas:
                 c_key = sp.capitulo_padre or root_code
                 by_cap.setdefault(c_key, []).append(sp)
@@ -1113,6 +1404,11 @@ def condensar_cbs_a_elementos_ejecucion(
                         parent_wbs = p_info.codigo
                         parent_title = f"[{p_info.codigo}] {p_info.resumen}"
                 allocs = [_record_alloc(sp, 1.0) for sp in parts_in_cap]
+                lot_costs: dict[str, float] = {}
+                for sp in parts_in_cap:
+                    lc, _ln = _classify_lot(sp)
+                    lot_costs[lc] = lot_costs.get(lc, 0.0) + float(sp.coste_con_ci or 0.0)
+                dom_lot = max(lot_costs.items(), key=lambda kv: kv[1])[0] if lot_costs else None
                 specs.append(
                     _ElementSpec(
                         codigo_elemento=c_key,
@@ -1123,6 +1419,9 @@ def condensar_cbs_a_elementos_ejecucion(
                         capitulo_padre_wbs=parent_wbs,
                         capitulo_padre_titulo=parent_title,
                         cbs_account=c_key,
+                        capitulo_origen_wbs=c_key,
+                        es_subdivision_lote=False,
+                        lot_code=dom_lot,
                     )
                 )
     except ValueError as exc:
@@ -1469,6 +1768,230 @@ def condensar_cbs_a_elementos_ejecucion(
             mensaje="Se detectaron errores de fórmula al calcular los Elementos de Ejecución en formualizer.",
         ).model_dump(mode="json")
 
+    # 4b. Red de precedencias constructiva (DAG con oficios, frentes escalonados y macro-olas)
+    if not vincular_elementos_secuencialmente or modo_red_clean == "ninguna":
+        eff_net_mode = "ninguna"
+    elif modo_red_clean == "auto":
+        eff_net_mode = (
+            "constructiva"
+            if (crit_clean == "subcapitulos_y_lotes" and not elementos_ejecucion)
+            else "secuencial"
+        )
+    else:
+        eff_net_mode = modo_red_clean
+
+    if (
+        eff_net_mode == "constructiva"
+        and len(elementos_plan) > 1
+        and not any(el.predecesoras_internas for el in elementos_plan)
+    ):
+        el_by_code: dict[str, ElementoEjecucionPlanificado] = {
+            el.codigo_elemento: el for el in elementos_plan
+        }
+        ancestors_dag: dict[str, set[str]] = {el.codigo_elemento: set() for el in elementos_plan}
+        descendants_dag: dict[str, set[str]] = {el.codigo_elemento: set() for el in elementos_plan}
+        existing_pred_targets: dict[str, set[str]] = {
+            el.codigo_elemento: set() for el in elementos_plan
+        }
+
+        def _safe_add_edge(pred_code: str, succ_code: str, suffix: str) -> bool:
+            if (
+                pred_code == succ_code
+                or pred_code not in el_by_code
+                or succ_code not in el_by_code
+                or succ_code in ancestors_dag[pred_code]
+            ):
+                return False
+            if pred_code in existing_pred_targets[succ_code]:
+                return True
+            el_by_code[succ_code].predecesoras_internas.append(f"{pred_code}:{suffix}")
+            existing_pred_targets[succ_code].add(pred_code)
+            new_anc = ancestors_dag[pred_code] | {pred_code}
+            affected = {succ_code} | descendants_dag[succ_code]
+            for node_c in affected:
+                ancestors_dag[node_c] |= new_anc
+            for anc_c in new_anc:
+                descendants_dag[anc_c] |= affected
+            return True
+
+        def _spec_stage_info(
+            spec_obj: _ElementSpec,
+            el_obj: ElementoEjecucionPlanificado,
+        ) -> tuple[int, int, bool]:
+            base_w, base_st, is_tr = _LOT_STAGE_ORDER.get(
+                spec_obj.lot_code or "", (2, 45, False)
+            )
+            ch_chain = _chapter_ancestor_chain(spec_obj.capitulo_origen_wbs)
+            top_c = ch_chain[0] if ch_chain else (spec_obj.capitulo_origen_wbs or "")
+            top_title_low = _norm_txt(cap_map[top_c].resumen) if top_c in cap_map else ""
+            orig_title_low = (
+                _norm_txt(cap_map[spec_obj.capitulo_origen_wbs].resumen)
+                if spec_obj.capitulo_origen_wbs in cap_map
+                else ""
+            )
+            joined = f"{top_title_low} {orig_title_low} {_norm_txt(el_obj.nombre_tarea)}"
+            if any(
+                kw in joined
+                for kw in (
+                    "seguridad y salud",
+                    "estudio de seguridad",
+                    "gestion de residuos",
+                    "auscultacion",
+                    "control arqueologico",
+                )
+            ):
+                return (0, 90, True)
+            if any(
+                kw in top_title_low
+                for kw in ("servicios afectados", "situaciones provisionales", "movimiento de tierras")
+            ):
+                return (1, base_st, False)
+            if "superestructura de via" in top_title_low or "firme" in top_title_low:
+                return (max(base_w, 3), max(base_st, 60), False)
+            if any(
+                kw in top_title_low
+                for kw in ("reorganizacion de viales", "integracion urbana", "integracion ambiental")
+            ):
+                return (max(base_w, 3), base_st, False)
+            return (base_w, base_st, is_tr)
+
+        lag_fc_suffix = "FC" if abs(float(retardo_dias)) < 1e-6 else f"FC{float(retardo_dias):+g}d"
+        lag_step = float(decalaje_frentes_dias)
+        lag_cc_suffix = f"CC+{lag_step:g}d" if lag_step > 0.0 else "CC"
+
+        front_buckets: dict[tuple[str, str], list[tuple[int, int, int, _ElementSpec, ElementoEjecucionPlanificado]]] = {}
+        front_order: list[tuple[str, str]] = []
+        transversal_items: list[tuple[_ElementSpec, ElementoEjecucionPlanificado]] = []
+
+        for seq_idx, (sp_obj, el_obj) in enumerate(zip(specs, elementos_plan)):
+            w_val, st_val, is_tr = _spec_stage_info(sp_obj, el_obj)
+            if is_tr:
+                transversal_items.append((sp_obj, el_obj))
+            else:
+                fk = (sp_obj.zona or "", sp_obj.capitulo_origen_wbs or el_obj.codigo_elemento)
+                if fk not in front_buckets:
+                    front_buckets[fk] = []
+                    front_order.append(fk)
+                front_buckets[fk].append((w_val, st_val, seq_idx, sp_obj, el_obj))
+
+        front_entry: dict[tuple[str, str], str] = {}
+        front_exit: dict[tuple[str, str], str] = {}
+        front_wave: dict[tuple[str, str], int] = {}
+
+        for fk in front_order:
+            items_fk = sorted(front_buckets[fk], key=lambda tup: (tup[1], tup[2]))
+            front_entry[fk] = items_fk[0][4].codigo_elemento
+            front_exit[fk] = items_fk[-1][4].codigo_elemento
+            front_wave[fk] = items_fk[0][0]
+            for j in range(1, len(items_fk)):
+                _safe_add_edge(
+                    items_fk[j - 1][4].codigo_elemento,
+                    items_fk[j][4].codigo_elemento,
+                    lag_fc_suffix,
+                )
+
+        # Agrupar frentes por (zona, top_cap) -> subramas parent_cap
+        by_top_branch: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = {}
+        top_branch_order: list[tuple[str, str]] = []
+        for fk in front_order:
+            z_k, orig_cap = fk
+            ch_chain = _chapter_ancestor_chain(orig_cap)
+            top_cap = ch_chain[0] if ch_chain else orig_cap
+            if len(ch_chain) >= 2:
+                parent_cap = ch_chain[-2]
+            elif ch_chain and ch_chain[0] != orig_cap:
+                parent_cap = ch_chain[0]
+            else:
+                parent_cap = root_code
+            tb_key = (z_k, top_cap)
+            if tb_key not in by_top_branch:
+                by_top_branch[tb_key] = {}
+                top_branch_order.append(tb_key)
+            by_top_branch[tb_key].setdefault(parent_cap, []).append(fk)
+
+        top_entry: dict[tuple[str, str], str] = {}
+        top_first_exit: dict[tuple[str, str], str] = {}
+        top_wave: dict[tuple[str, str], int] = {}
+
+        for tb_key in top_branch_order:
+            parent_groups_dict = by_top_branch[tb_key]
+            groups_list = list(parent_groups_dict.items())
+            for p_code_g, fk_list in groups_list:
+                if len(fk_list) <= 4 and p_code_g != root_code:
+                    for j in range(1, len(fk_list)):
+                        _safe_add_edge(
+                            front_exit[fk_list[j - 1]],
+                            front_entry[fk_list[j]],
+                            "FC",
+                        )
+                else:
+                    # Tren de trabajo escalonado en 3 frentes simultáneos (rolling wave)
+                    for j in range(1, len(fk_list)):
+                        _safe_add_edge(
+                            front_entry[fk_list[j - 1]],
+                            front_entry[fk_list[j]],
+                            lag_cc_suffix,
+                        )
+                        if j >= 3:
+                            _safe_add_edge(
+                                front_exit[fk_list[j - 3]],
+                                front_entry[fk_list[j]],
+                                "FC",
+                            )
+            for b_idx in range(1, len(groups_list)):
+                prev_grp = groups_list[b_idx - 1][1]
+                curr_grp = groups_list[b_idx][1]
+                _safe_add_edge(
+                    front_entry[prev_grp[0]],
+                    front_entry[curr_grp[0]],
+                    lag_cc_suffix,
+                )
+                if b_idx >= 3:
+                    release_grp = groups_list[b_idx - 3][1]
+                    _safe_add_edge(
+                        front_exit[release_grp[-1]],
+                        front_entry[curr_grp[0]],
+                        "FC",
+                    )
+
+            first_fk = groups_list[0][1][0]
+            top_entry[tb_key] = front_entry[first_fk]
+            top_first_exit[tb_key] = front_exit[first_fk]
+            top_wave[tb_key] = min(front_wave[fk] for _, fk_l in groups_list for fk in fk_l)
+
+        chapters_by_wave: dict[int, list[tuple[str, str]]] = {}
+        for tb_key in top_branch_order:
+            chapters_by_wave.setdefault(top_wave[tb_key], []).append(tb_key)
+
+        sorted_waves = sorted(chapters_by_wave.keys())
+        for w_idx, w_val in enumerate(sorted_waves):
+            tb_list = chapters_by_wave[w_val]
+            if w_idx > 0:
+                prev_w = sorted_waves[w_idx - 1]
+                prev_anchor = top_entry[chapters_by_wave[prev_w][0]]
+                wave_lag = max(lag_step, 2.0)
+                _safe_add_edge(prev_anchor, top_entry[tb_list[0]], f"CC+{wave_lag:g}d")
+                if sorted_waves[0] == 1:
+                    lead_wave1_tb = chapters_by_wave[1][0]
+                    _safe_add_edge(
+                        top_first_exit[lead_wave1_tb],
+                        top_entry[tb_list[0]],
+                        "FC",
+                    )
+            for k_idx in range(1, len(tb_list)):
+                _safe_add_edge(
+                    top_entry[tb_list[k_idx - 1]],
+                    top_entry[tb_list[k_idx]],
+                    lag_cc_suffix,
+                )
+
+        global_first_prod = front_entry[front_order[0]] if front_order else None
+        for sp_obj, el_obj in transversal_items:
+            fk = (sp_obj.zona or "", sp_obj.capitulo_origen_wbs or el_obj.codigo_elemento)
+            anchor = front_entry.get(fk) or global_first_prod
+            if anchor is not None and anchor != el_obj.codigo_elemento:
+                _safe_add_edge(anchor, el_obj.codigo_elemento, "CC")
+
     # 5. Construir nodos WBS jerárquicos compatibles con import_wbs_tree
     total_pem = round(sum(el.coste_pem for el in elementos_plan), 2)
     total_bac = round(sum(el.bac_coste_con_ci for el in elementos_plan), 2)
@@ -1505,102 +2028,259 @@ def condensar_cbs_a_elementos_ejecucion(
         }
     ]
     summary_count = 1
+    milestone_count = 0
 
-    # Decidir si agrupar bajo resúmenes intermedios (p. ej. zonas con múltiples subcapítulos o subcapítulos con padre común)
-    parent_groups_ordered: list[str] = []
-    elems_by_parent: dict[str | None, list[ElementoEjecucionPlanificado]] = {}
-    title_by_parent: dict[str, str] = {}
+    eff_hitos_cap = (
+        incluir_hitos_por_capitulo
+        if incluir_hitos_por_capitulo is not None
+        else (crit_clean == "subcapitulos_y_lotes" and bool(incluir_hito_fin))
+    )
 
-    if conservar_jerarquia_capitulos and any(el.capitulo_padre_wbs for el in elementos_plan):
-        for el in elementos_plan:
-            p_k = el.capitulo_padre_wbs
-            if p_k and p_k not in elems_by_parent:
-                parent_groups_ordered.append(p_k)
-            elems_by_parent.setdefault(p_k, []).append(el)
-        for spec in specs:
-            if spec.capitulo_padre_wbs and spec.capitulo_padre_wbs not in title_by_parent:
-                title_by_parent[spec.capitulo_padre_wbs] = (
-                    spec.capitulo_padre_titulo or spec.capitulo_padre_wbs
-                )
-        for p_k in parent_groups_ordered:
-            grp_elems = elems_by_parent[p_k]
-            grp_cost = round(sum(e.bac_coste_con_ci for e in grp_elems), 2)
+    if (
+        conservar_jerarquia_capitulos
+        and crit_clean in ("subcapitulos", "subcapitulos_y_lotes")
+        and not elementos_ejecucion
+    ):
+        ancestor_caps_of_others: set[str] = {
+            c
+            for sp_s in specs
+            for c in _chapter_ancestor_chain(sp_s.capitulo_origen_wbs)
+            if c != sp_s.capitulo_origen_wbs
+        }
+        trie_root = _WbsTrieNode(code=root_code, title=root_title, rolled_cost=total_bac)
+
+        for sp_obj, el in zip(specs, elementos_plan):
+            ch_chain = _chapter_ancestor_chain(sp_obj.capitulo_origen_wbs)
+            if sp_obj.es_subdivision_lote or (
+                sp_obj.capitulo_origen_wbs in ancestor_caps_of_others
+            ):
+                anc_codes = ch_chain
+            else:
+                anc_codes = [c for c in ch_chain if c != sp_obj.capitulo_origen_wbs]
+
+            curr_node = trie_root
+            for ac in anc_codes:
+                child = curr_node.subgroup_by_code.get(ac)
+                if child is None:
+                    cap_inf = cap_map.get(ac)
+                    ac_title = f"[{ac}] {cap_inf.resumen}" if cap_inf is not None else ac
+                    child = _WbsTrieNode(code=ac, title=ac_title)
+                    curr_node.subgroup_by_code[ac] = child
+                    curr_node.subgroups.append(child)
+                child.rolled_cost += float(el.bac_coste_con_ci or 0.0)
+                curr_node = child
+            curr_node.leaves.append(el)
+
+        def _collect_subtree_leaves(node: _WbsTrieNode) -> list[ElementoEjecucionPlanificado]:
+            out: list[ElementoEjecucionPlanificado] = []
+            for sub in node.subgroups:
+                out.extend(_collect_subtree_leaves(sub))
+            out.extend(node.leaves)
+            return out
+
+        def _compute_sinks(leaves_list: list[ElementoEjecucionPlanificado]) -> list[str]:
+            if not leaves_list:
+                return []
+            if not vincular_elementos_secuencialmente or eff_net_mode == "ninguna":
+                return []
+            code_set = {lf.codigo_elemento for lf in leaves_list}
+            if any(bool(lf.predecesoras_internas) for lf in leaves_list):
+                refs: set[str] = set()
+                for lf in leaves_list:
+                    for p_sp in lf.predecesoras_internas:
+                        tc = parse_wbs_predecessor_spec(p_sp, known_codes=code_set)[0]
+                        if tc in code_set:
+                            refs.add(tc)
+                sinks_out = [
+                    lf.codigo_elemento for lf in leaves_list if lf.codigo_elemento not in refs
+                ]
+                return sinks_out or [leaves_list[-1].codigo_elemento]
+            return [leaves_list[-1].codigo_elemento]
+
+        chapter_milestone_codes: list[str] = []
+
+        def _emit_trie_group(grp: _WbsTrieNode, rel_lvl: int) -> None:
+            nonlocal summary_count, milestone_count
             nodos_wbs.append(
                 {
-                    "code": p_k,
-                    "name": title_by_parent.get(p_k, p_k),
+                    "code": grp.code,
+                    "name": grp.title,
                     "task_type": "resumen",
-                    "relative_level": 1,
+                    "relative_level": rel_lvl,
                     "duration_days": 0.0,
-                    "cost": grp_cost,
-                    "notes": f"Agrupación WBS {p_k}",
+                    "cost": round(grp.rolled_cost, 2),
+                    "notes": f"Agrupación WBS {grp.code}",
                     "predecessor_codes": [],
                 }
             )
             summary_count += 1
-            for el in grp_elems:
-                el.nivel_relativo = 2
+            for sub in grp.subgroups:
+                _emit_trie_group(sub, rel_lvl + 1)
+            for lf in grp.leaves:
+                lf.nivel_relativo = rel_lvl + 1
+                nodos_wbs.append(
+                    {
+                        "code": lf.codigo_elemento,
+                        "name": lf.nombre_tarea,
+                        "task_type": "normal",
+                        "relative_level": rel_lvl + 1,
+                        "duration_days": lf.duracion_dias,
+                        "cost": lf.bac_coste_con_ci,
+                        "notes": lf.notas,
+                        "predecessor_codes": list(lf.predecesoras_internas),
+                    }
+                )
+            if rel_lvl == 1 and eff_hitos_cap:
+                sub_leaves = _collect_subtree_leaves(grp)
+                sinks = _compute_sinks(sub_leaves)
+                ch_m_code = f"HITO-CAP-{grp.code}"
+                nodos_wbs.append(
+                    {
+                        "code": ch_m_code,
+                        "name": f"Hito: Fin {grp.title}",
+                        "task_type": "hito",
+                        "relative_level": rel_lvl + 1,
+                        "duration_days": 0.0,
+                        "cost": 0.0,
+                        "notes": f"Hito de fase capítulo {grp.code}",
+                        "predecessor_codes": [f"{sc}:FC" for sc in sinks],
+                    }
+                )
+                milestone_count += 1
+                chapter_milestone_codes.append(ch_m_code)
+
+        for top_sub in trie_root.subgroups:
+            _emit_trie_group(top_sub, 1)
+
+        for lf in trie_root.leaves:
+            lf.nivel_relativo = 1
+            nodos_wbs.append(
+                {
+                    "code": lf.codigo_elemento,
+                    "name": lf.nombre_tarea,
+                    "task_type": "normal",
+                    "relative_level": 1,
+                    "duration_days": lf.duracion_dias,
+                    "cost": lf.bac_coste_con_ci,
+                    "notes": lf.notas,
+                    "predecessor_codes": list(lf.predecesoras_internas),
+                }
+            )
+
+        if incluir_hito_fin:
+            milestone_count += 1
+            end_preds: list[str] = [f"{mc}:FC" for mc in chapter_milestone_codes]
+            if trie_root.leaves and (
+                chapter_milestone_codes or any(lf.predecesoras_internas for lf in trie_root.leaves)
+            ):
+                end_preds.extend(f"{sc}:FC" for sc in _compute_sinks(trie_root.leaves))
+            nodos_wbs.append(
+                {
+                    "code": f"HITO-{root_code}",
+                    "name": f"Hito: Fin {root_title}",
+                    "task_type": "hito",
+                    "relative_level": 1,
+                    "duration_days": 0.0,
+                    "cost": 0.0,
+                    "notes": f"Hito de cierre EDT {root_code}",
+                    "predecessor_codes": end_preds,
+                }
+            )
+    else:
+        # Agrupación plana / de 2 niveles para lotes, sistemas, zonificación o lista explícita
+        parent_groups_ordered: list[str] = []
+        elems_by_parent: dict[str | None, list[ElementoEjecucionPlanificado]] = {}
+        title_by_parent: dict[str, str] = {}
+
+        if conservar_jerarquia_capitulos and any(el.capitulo_padre_wbs for el in elementos_plan):
+            for el in elementos_plan:
+                p_k = el.capitulo_padre_wbs
+                if p_k and p_k not in elems_by_parent:
+                    parent_groups_ordered.append(p_k)
+                elems_by_parent.setdefault(p_k, []).append(el)
+            for spec in specs:
+                if spec.capitulo_padre_wbs and spec.capitulo_padre_wbs not in title_by_parent:
+                    title_by_parent[spec.capitulo_padre_wbs] = (
+                        spec.capitulo_padre_titulo or spec.capitulo_padre_wbs
+                    )
+            for p_k in parent_groups_ordered:
+                grp_elems = elems_by_parent[p_k]
+                grp_cost = round(sum(e.bac_coste_con_ci for e in grp_elems), 2)
+                nodos_wbs.append(
+                    {
+                        "code": p_k,
+                        "name": title_by_parent.get(p_k, p_k),
+                        "task_type": "resumen",
+                        "relative_level": 1,
+                        "duration_days": 0.0,
+                        "cost": grp_cost,
+                        "notes": f"Agrupación WBS {p_k}",
+                        "predecessor_codes": [],
+                    }
+                )
+                summary_count += 1
+                for el in grp_elems:
+                    el.nivel_relativo = 2
+                    nodos_wbs.append(
+                        {
+                            "code": el.codigo_elemento,
+                            "name": el.nombre_tarea,
+                            "task_type": "normal",
+                            "relative_level": 2,
+                            "duration_days": el.duracion_dias,
+                            "cost": el.bac_coste_con_ci,
+                            "notes": el.notas,
+                            "predecessor_codes": list(el.predecesoras_internas),
+                        }
+                    )
+            for el in elems_by_parent.get(None, []):
+                el.nivel_relativo = 1
                 nodos_wbs.append(
                     {
                         "code": el.codigo_elemento,
                         "name": el.nombre_tarea,
                         "task_type": "normal",
-                        "relative_level": 2,
+                        "relative_level": 1,
                         "duration_days": el.duracion_dias,
                         "cost": el.bac_coste_con_ci,
                         "notes": el.notas,
                         "predecessor_codes": list(el.predecesoras_internas),
                     }
                 )
-        for el in elems_by_parent.get(None, []):
-            el.nivel_relativo = 1
-            nodos_wbs.append(
-                {
-                    "code": el.codigo_elemento,
-                    "name": el.nombre_tarea,
-                    "task_type": "normal",
-                    "relative_level": 1,
-                    "duration_days": el.duracion_dias,
-                    "cost": el.bac_coste_con_ci,
-                    "notes": el.notas,
-                    "predecessor_codes": list(el.predecesoras_internas),
-                }
-            )
-    else:
-        for el in elementos_plan:
-            el.nivel_relativo = 1
-            nodos_wbs.append(
-                {
-                    "code": el.codigo_elemento,
-                    "name": el.nombre_tarea,
-                    "task_type": "normal",
-                    "relative_level": 1,
-                    "duration_days": el.duracion_dias,
-                    "cost": el.bac_coste_con_ci,
-                    "notes": el.notas,
-                    "predecessor_codes": list(el.predecesoras_internas),
-                }
-            )
+        else:
+            for el in elementos_plan:
+                el.nivel_relativo = 1
+                nodos_wbs.append(
+                    {
+                        "code": el.codigo_elemento,
+                        "name": el.nombre_tarea,
+                        "task_type": "normal",
+                        "relative_level": 1,
+                        "duration_days": el.duracion_dias,
+                        "cost": el.bac_coste_con_ci,
+                        "notes": el.notas,
+                        "predecessor_codes": list(el.predecesoras_internas),
+                    }
+                )
 
-    milestone_count = 0
-    if incluir_hito_fin:
-        milestone_count = 1
-        nodos_wbs.append(
-            {
-                "code": f"HITO-{root_code}",
-                "name": f"Hito: Fin {root_title}",
-                "task_type": "hito",
-                "relative_level": 1,
-                "duration_days": 0.0,
-                "cost": 0.0,
-                "notes": f"Hito de cierre EDT {root_code}",
-                "predecessor_codes": [],
-            }
-        )
+        if incluir_hito_fin:
+            milestone_count = 1
+            nodos_wbs.append(
+                {
+                    "code": f"HITO-{root_code}",
+                    "name": f"Hito: Fin {root_title}",
+                    "task_type": "hito",
+                    "relative_level": 1,
+                    "duration_days": 0.0,
+                    "cost": 0.0,
+                    "notes": f"Hito de cierre EDT {root_code}",
+                    "predecessor_codes": [],
+                }
+            )
 
     net_duration = _compute_network_duration(
         elementos_plan,
-        vincular_secuencialmente=vincular_elementos_secuencialmente,
+        vincular_secuencialmente=(vincular_elementos_secuencialmente and eff_net_mode != "ninguna"),
         tipo_vinculo=tipo_vinculo,
         retardo_dias=retardo_dias,
     )

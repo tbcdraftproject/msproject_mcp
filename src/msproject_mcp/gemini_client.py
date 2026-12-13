@@ -117,8 +117,10 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "5. PROHIBICIÓN DE MAPEO 1:1 MASIVO (Regla 1): nunca vuelques decenas de partidas "
     "individuales una a una como tareas del Gantt. Usa de forma preferente "
     "`condensar_elementos_ejecucion_ms_project` para agrupar en Elementos de Ejecución "
-    "(subcapítulos, lotes de subcontrata, zonificación o sistemas constructivos con "
-    "D(E_k) = max en paralelo o sum en serie y trazabilidad `[CBS_TRACE]`), o "
+    "(subcapítulos, `subcapitulos_y_lotes` con `modo_red='constructiva'` y "
+    "`objetivo_lineas` para Gantt completos de 200+ líneas en 1 sola llamada, lotes de "
+    "subcontrata, zonificación o sistemas constructivos con D(E_k) = max en paralelo o "
+    "sum en serie y trazabilidad `[CBS_TRACE]`), o "
     "`importar_capitulo_excel_a_ms_project` (condensado por defecto; selecciones de "
     "partidas acotadas a <= 15), además de `crear_tarea_ms_project`, "
     "`crear_tarea_resumen_ms_project` o `crear_hito_ms_project`.\n"
@@ -1040,7 +1042,7 @@ class MSProjectGeminiOrchestrator:
     async def run_prompt(
         self,
         prompt: str,
-        max_turns: int = 8,
+        max_turns: int | None = None,
         confirmation_handler: ConfirmationHandler | None = None,
         static_cache_context: list[Any] | None = None,
         history: Sequence[Any] | None = None,
@@ -1048,12 +1050,17 @@ class MSProjectGeminiOrchestrator:
         stream_llm: bool | None = None,
     ) -> OrchestrationResult:
         """Abre una sesión MCP (en memoria o ``stdio``) contra ``msproject_mcp.server`` y ejecuta la consulta."""
+        eff_max_turns = (
+            max(1, int(max_turns))
+            if max_turns is not None
+            else max(1, _safe_env_int("GEMINI_MAX_TURNS", 12))
+        )
         if self.in_process:
             async with create_in_process_mcp_session(self.server_env) as (session, _init):
                 return await self.run_with_session(
                     session=session,
                     prompt=prompt,
-                    max_turns=max_turns,
+                    max_turns=eff_max_turns,
                     confirmation_handler=confirmation_handler,
                     static_cache_context=static_cache_context,
                     history=history,
@@ -1078,7 +1085,7 @@ class MSProjectGeminiOrchestrator:
                     return await self.run_with_session(
                         session=session,
                         prompt=prompt,
-                        max_turns=max_turns,
+                        max_turns=eff_max_turns,
                         confirmation_handler=confirmation_handler,
                         static_cache_context=static_cache_context,
                         history=history,
@@ -1096,7 +1103,7 @@ class MSProjectGeminiOrchestrator:
         self,
         session: Any,
         prompt: str,
-        max_turns: int = 8,
+        max_turns: int | None = None,
         confirmation_handler: ConfirmationHandler | None = None,
         static_cache_context: list[Any] | None = None,
         history: Sequence[Any] | None = None,
@@ -1104,6 +1111,11 @@ class MSProjectGeminiOrchestrator:
         stream_llm: bool | None = None,
     ) -> OrchestrationResult:
         """Ejecuta el bucle de razonamiento y tool-calling sobre una ``ClientSession`` activa."""
+        max_turns = (
+            max(1, int(max_turns))
+            if max_turns is not None
+            else max(1, _safe_env_int("GEMINI_MAX_TURNS", 12))
+        )
         run_t0 = time.perf_counter()
         activity_log: list[dict[str, Any]] = []
         all_thoughts: list[str] = []
