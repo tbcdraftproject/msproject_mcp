@@ -226,5 +226,7 @@ En la pestaña **Tools**:
 
 ### Latencia y saturación de Gemini
 
-- Tras 2 errores 503 consecutivos el orquestador cambia automáticamente al siguiente modelo de `FALLBACK_GEMINI_MODELS` (evento `model_fallback`).
+- Tras 2 errores 503 consecutivos el orquestador cambia automáticamente al siguiente modelo de `FALLBACK_GEMINI_MODELS` (`gemini-3.6-flash` → `gemini-3.5-flash-lite` → `gemini-3.8-flash` → `gemini-2.5-flash-lite`, evento `model_fallback`).
 - Para modelos `gemini-3*` se envía `thinking_level=LOW` por defecto. Variable `GEMINI_THINKING_LEVEL` = `low|medium|high|minimal|off` (`off` no envía nada). Los `gemini-2.5-*` nunca lo reciben.
+- Para reducir tokens sin alterar el contrato del servidor MCP, `GEMINI_COMPACT_TOOLS` (por defecto `1`) elimina metadatos redundantes del esquema JSON para Gemini preservando las reglas de dominio, y `GEMINI_HISTORY_TOOL_MAX_CHARS` (por defecto `2500`) / `GEMINI_MAX_HISTORY_MESSAGES` (por defecto `24`) compactan salidas de herramientas de turnos anteriores en el historial.
+

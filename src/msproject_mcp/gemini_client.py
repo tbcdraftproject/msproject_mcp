@@ -19,7 +19,9 @@ import inspect
 import json
 import os
 import random
+import re
 import sys
+import textwrap
 import threading
 import time
 from collections import deque
@@ -58,9 +60,9 @@ logger = configure_stderr_logging(logger_name="msproject_mcp.gemini_client")
 
 DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
 FALLBACK_GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-2.5-flash-lite",
 )
 
@@ -192,7 +194,7 @@ def format_exception_message(exc: BaseException) -> str:
     if _is_model_not_found(primary):
         return (
             "El modelo de Gemini seleccionado no está disponible o fue retirado por Google. "
-            "Selecciona 'gemini-3.8-flash' o 'gemini-3.5-flash-lite'. Detalle: "
+            "Selecciona 'gemini-3.6-flash', 'gemini-3.8-flash' o 'gemini-3.5-flash-lite'. Detalle: "
             + raw
         )
     if code == 429 or "RESOURCE_EXHAUSTED" in upper:
@@ -420,33 +422,143 @@ class GeminiQuotaController:
         raise RuntimeError("Fallo inesperado en GeminiQuotaController.execute_with_retry")
 
 
-def _normalize_json_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+def _is_compact_tools_enabled() -> bool:
+    """Activa por defecto la compactación de metadatos de herramientas para Gemini."""
+    return os.environ.get("GEMINI_COMPACT_TOOLS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _safe_env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def compact_tool_docstring_for_gemini(description: str) -> tuple[str, dict[str, str]]:
+    """Separa el resumen operativo (manteniendo reglas de dominio) y descripciones cortas de ``Args:``."""
+    dedented = textwrap.dedent(description or "").strip().replace("``", "`")
+    if not dedented:
+        return "", {}
+
+    parts = re.split(r"\n\s*(?:Args|Parameters|Returns|Raises):\s*\n", dedented, maxsplit=1)
+    summary = re.sub(r"[ \t]+", " ", parts[0]).strip()
+    summary = re.sub(r"\n{2,}", "\n", summary)
+
+    param_docs: dict[str, str] = {}
+    args_match = re.search(
+        r"\n\s*(?:Args|Parameters):\s*\n(.*?)(?:\n\s*(?:Returns|Raises):\s*\n|\Z)",
+        "\n" + dedented,
+        flags=re.S,
+    )
+    if args_match:
+        cur_name: str | None = None
+        cur_lines: list[str] = []
+        for raw_line in args_match.group(1).splitlines():
+            pm = re.match(
+                r"^\s{2,8}([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\([^)]*\))?:\s*(.*)$",
+                raw_line,
+            )
+            if pm:
+                if cur_name:
+                    txt = re.sub(r"\s+", " ", " ".join(cur_lines)).strip()
+                    first_sent = re.split(r"(?<=\.)\s+(?=[A-ZÁÉÍÓÚ(])", txt, maxsplit=1)[0]
+                    param_docs[cur_name] = first_sent[:140]
+                cur_name = pm.group(1)
+                cur_lines = [pm.group(2)]
+            elif cur_name and raw_line.strip():
+                cur_lines.append(raw_line.strip())
+        if cur_name:
+            txt = re.sub(r"\s+", " ", " ".join(cur_lines)).strip()
+            first_sent = re.split(r"(?<=\.)\s+(?=[A-ZÁÉÍÓÚ(])", txt, maxsplit=1)[0]
+            param_docs[cur_name] = first_sent[:140]
+
+    return summary, param_docs
+
+
+def _strip_schema_bloat(node: Any) -> Any:
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k == "$schema":
+                continue
+            if k == "title" and isinstance(v, str):
+                continue
+            if k == "default" and v is None:
+                continue
+            out[k] = _strip_schema_bloat(v)
+        return out
+    if isinstance(node, list):
+        return [_strip_schema_bloat(item) for item in node]
+    return node
+
+
+def _normalize_json_schema(
+    schema: dict[str, Any] | None,
+    *,
+    compact: bool = True,
+    param_docs: dict[str, str] | None = None,
+) -> dict[str, Any]:
     if not schema:
         return {"type": "object", "properties": {}}
-    cleaned = {k: v for k, v in schema.items() if k != "$schema"}
+    if compact:
+        cleaned = _strip_schema_bloat(schema)
+    else:
+        cleaned = {k: v for k, v in schema.items() if k != "$schema"}
+    if not isinstance(cleaned, dict):
+        return {"type": "object", "properties": {}}
     if "type" not in cleaned and "properties" in cleaned:
         cleaned["type"] = "object"
+    if compact and param_docs:
+        props = cleaned.get("properties")
+        if isinstance(props, dict):
+            for pname, pschema in props.items():
+                if (
+                    isinstance(pschema, dict)
+                    and "description" not in pschema
+                    and pname in param_docs
+                    and param_docs[pname]
+                ):
+                    pschema["description"] = param_docs[pname]
     return cleaned
 
 
 def mcp_tools_to_gemini_tools(mcp_tools: Sequence[Any]) -> list[types.Tool]:
     """Convierte definiciones ``mcp.types.Tool`` en ``google.genai.types.Tool``."""
+    compact = _is_compact_tools_enabled()
     declarations: list[types.FunctionDeclaration] = []
     for tool in mcp_tools:
         input_schema = getattr(tool, "inputSchema", None)
         if input_schema is None and isinstance(tool, dict):
             input_schema = tool.get("inputSchema")
         name = getattr(tool, "name", None) or (tool.get("name") if isinstance(tool, dict) else "")
-        description = (
+        raw_description = (
             getattr(tool, "description", None)
             or (tool.get("description") if isinstance(tool, dict) else "")
             or ""
         )
+        if compact:
+            final_desc, param_docs = compact_tool_docstring_for_gemini(str(raw_description))
+            norm_schema = _normalize_json_schema(
+                input_schema,
+                compact=True,
+                param_docs=param_docs,
+            )
+        else:
+            final_desc = str(raw_description)
+            norm_schema = _normalize_json_schema(input_schema, compact=False)
         declarations.append(
             types.FunctionDeclaration(
                 name=str(name),
-                description=str(description),
-                parameters_json_schema=_normalize_json_schema(input_schema),
+                description=final_desc,
+                parameters_json_schema=norm_schema,
             )
         )
     if not declarations:
@@ -454,12 +566,138 @@ def mcp_tools_to_gemini_tools(mcp_tools: Sequence[Any]) -> list[types.Tool]:
     return [types.Tool(function_declarations=declarations)]
 
 
+def compact_tool_payload_for_gemini(
+    payload: dict[str, Any],
+    *,
+    max_chars: int = 2500,
+    max_list_items: int = 8,
+) -> dict[str, Any]:
+    """Compacta respuestas de herramientas voluminosas sin alterar el resultado MCP original."""
+    if max_chars <= 0 or not isinstance(payload, dict):
+        return payload
+    serialized = json.dumps(payload, ensure_ascii=False, default=str)
+    if len(serialized) <= max_chars:
+        return payload
+
+    str_limit = max(600, max_chars // 2)
+    compacted: dict[str, Any] = {}
+    trimmed = False
+    omitted_notes: list[str] = []
+
+    for k, v in payload.items():
+        if isinstance(v, list) and len(v) > max_list_items:
+            compacted[k] = v[:max_list_items]
+            omitted_notes.append(f"{k}:{len(v) - max_list_items}")
+            trimmed = True
+        elif isinstance(v, dict):
+            sub: dict[str, Any] = {}
+            sub_changed = False
+            for sk, sv in v.items():
+                if isinstance(sv, list) and len(sv) > max_list_items:
+                    sub[sk] = sv[:max_list_items]
+                    omitted_notes.append(f"{k}.{sk}:{len(sv) - max_list_items}")
+                    sub_changed = True
+                    trimmed = True
+                elif isinstance(sv, str) and len(sv) > str_limit:
+                    sub[sk] = sv[:str_limit] + "… [truncado]"
+                    sub_changed = True
+                    trimmed = True
+                else:
+                    sub[sk] = sv
+            compacted[k] = sub if sub_changed else v
+        elif isinstance(v, str) and len(v) > str_limit:
+            compacted[k] = v[:str_limit] + "… [truncado]"
+            trimmed = True
+        else:
+            compacted[k] = v
+
+    if trimmed:
+        detail = f"; omitidos={', '.join(omitted_notes)}" if omitted_notes else ""
+        compacted["_compactado_para_contexto"] = (
+            f"Payload reducido (máx {max_list_items} elementos por lista{detail}) para ahorrar tokens."
+        )
+    return compacted
+
+
+def compact_history_for_gemini(history: Sequence[Any] | None) -> list[Any]:
+    """Recorta historial antiguo en límites seguros y compacta ``function_response`` pasados."""
+    if not history:
+        return []
+    max_messages = _safe_env_int("GEMINI_MAX_HISTORY_MESSAGES", 24)
+    tool_max_chars = _safe_env_int("GEMINI_HISTORY_TOOL_MAX_CHARS", 2500)
+
+    items: list[Any] = list(history)
+    if max_messages > 0 and len(items) > max_messages:
+        start_min = len(items) - max_messages
+        for idx in range(start_min, len(items)):
+            item = items[idx]
+            if getattr(item, "role", None) != "user":
+                continue
+            parts = getattr(item, "parts", None) or []
+            if any(getattr(part, "function_response", None) is not None for part in parts):
+                continue
+            items = items[idx:]
+            break
+
+    if tool_max_chars > 0:
+        for i, content_item in enumerate(items):
+            parts = getattr(content_item, "parts", None)
+            if not parts:
+                continue
+            changed = False
+            new_parts: list[Any] = []
+            for part in parts:
+                fn_resp = getattr(part, "function_response", None)
+                resp_data = getattr(fn_resp, "response", None) if fn_resp is not None else None
+                if isinstance(resp_data, dict):
+                    new_resp = compact_tool_payload_for_gemini(
+                        resp_data,
+                        max_chars=tool_max_chars,
+                        max_list_items=8,
+                    )
+                    if new_resp is not resp_data:
+                        changed = True
+                        if hasattr(part, "model_copy") and hasattr(fn_resp, "model_copy"):
+                            new_part = part.model_copy(
+                                update={
+                                    "function_response": fn_resp.model_copy(
+                                        update={"response": new_resp}
+                                    )
+                                }
+                            )
+                        else:
+                            new_part = types.Part.from_function_response(
+                                name=str(getattr(fn_resp, "name", "")),
+                                response=new_resp,
+                            )
+                        new_parts.append(new_part)
+                        continue
+                new_parts.append(part)
+            if changed:
+                if hasattr(content_item, "model_copy"):
+                    items[i] = content_item.model_copy(update={"parts": new_parts})
+                else:
+                    items[i] = types.Content(
+                        role=getattr(content_item, "role", "user"),
+                        parts=new_parts,
+                    )
+
+    return items
+
+
 def estimate_prompt_tokens(
     contents: Sequence[Any],
     system_instruction: str | None = None,
+    tools: Sequence[Any] | None = None,
 ) -> int:
     """Estima conservadoramente tokens de entrada (~4 caracteres/token) para TPM."""
     chars = len(system_instruction or "")
+    if tools:
+        for tool in tools:
+            if hasattr(tool, "model_dump"):
+                chars += len(json.dumps(tool.model_dump(exclude_none=True), ensure_ascii=False))
+            else:
+                chars += len(str(tool))
     for item in contents:
         chars += len(str(item))
     return max(256, (chars // 4) + 256)
@@ -896,9 +1134,13 @@ class MSProjectGeminiOrchestrator:
             model=active_model,
         )
 
+        tools_count = (
+            sum(len(getattr(t, "function_declarations", None) or []) for t in gemini_tools)
+            or len(gemini_tools)
+        )
         logger.info(
             "🔌 [Orchestrator] Sesión MCP lista (%d herramientas · modelo %s · cache=%s)",
-            len(gemini_tools),
+            tools_count,
             active_model,
             "sí" if cached_name else "no",
         )
@@ -906,13 +1148,16 @@ class MSProjectGeminiOrchestrator:
             {
                 "type": "session_ready",
                 "model": active_model,
-                "tools_count": len(gemini_tools),
+                "tools_count": tools_count,
                 "cached": cached_name is not None,
-                "message": f"Sesión MCP lista ({len(gemini_tools)} herramientas · modelo {active_model})",
+                "message": (
+                    f"Sesión MCP lista ({tools_count} herramientas · modelo {active_model}"
+                    f" · cache={'sí' if cached_name else 'no'})"
+                ),
             }
         )
 
-        contents: list[Any] = list(history) if history else []
+        contents: list[Any] = compact_history_for_gemini(history)
         contents.append(
             types.Content(
                 role="user",
@@ -933,6 +1178,7 @@ class MSProjectGeminiOrchestrator:
             estimated_tokens = estimate_prompt_tokens(
                 contents,
                 system_instruction=None if cached_name else self.system_instruction,
+                tools=None if cached_name else gemini_tools,
             )
             turn_msg = f"Turno {turns}/{max_turns}: consultando a {active_model} (~{estimated_tokens} tokens)..."
             logger.info("🧠 [Gemini %d/%d] %s", turns, max_turns, turn_msg)
@@ -1328,10 +1574,20 @@ class MSProjectGeminiOrchestrator:
                             }
                         )
 
+                live_max_chars = _safe_env_int("GEMINI_LIVE_TOOL_MAX_CHARS", 20000)
+                response_for_gemini = (
+                    compact_tool_payload_for_gemini(
+                        parsed_result,
+                        max_chars=live_max_chars,
+                        max_list_items=40,
+                    )
+                    if isinstance(parsed_result, dict)
+                    else parsed_result
+                )
                 response_parts.append(
                     types.Part.from_function_response(
                         name=tool_name,
-                        response=parsed_result,
+                        response=response_for_gemini,
                     )
                 )
 

@@ -420,7 +420,7 @@ async def test_orchestrator_falls_back_automatically_when_model_returns_404() ->
                 404,
                 {"error": {"message": "This model models/gemini-2.0-flash is no longer available"}},
             )
-        text = "Respuesta generada tras cambiar automáticamente a gemini-3.8-flash."
+        text = "Respuesta generada tras cambiar automáticamente a gemini-3.6-flash."
         return SimpleNamespace(
             function_calls=[],
             text=text,
@@ -449,9 +449,9 @@ async def test_orchestrator_falls_back_automatically_when_model_returns_404() ->
         prompt="Prueba fallback de modelo",
     )
 
-    assert models_tried == ["gemini-2.0-flash", "gemini-3.8-flash"]
-    assert result.model_used == "gemini-3.8-flash"
-    assert "gemini-3.8-flash" in result.response_text
+    assert models_tried == ["gemini-2.0-flash", "gemini-3.6-flash"]
+    assert result.model_used == "gemini-3.6-flash"
+    assert "gemini-3.6-flash" in result.response_text
 
 
 @pytest.mark.asyncio

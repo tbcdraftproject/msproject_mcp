@@ -356,7 +356,7 @@ async def test_inspector_chat_unwraps_taskgroup_errors_and_reports_model_fallbac
                 404,
                 {"error": {"message": "This model models/gemini-2.0-flash is no longer available"}},
             )
-        text = "Ok usando gemini-3.8-flash."
+        text = "Ok usando gemini-3.6-flash."
         return SimpleNamespace(
             function_calls=[],
             text=text,
@@ -394,5 +394,5 @@ async def test_inspector_chat_unwraps_taskgroup_errors_and_reports_model_fallbac
         assert ok_res.status_code == 200
         ok_payload = ok_res.json()
         assert ok_payload["status"] == "ok"
-        assert ok_payload["model_used"] == "gemini-3.8-flash"
-        assert "gemini-3.8-flash" in ok_payload["reply"]
+        assert ok_payload["model_used"] == "gemini-3.6-flash"
+        assert "gemini-3.6-flash" in ok_payload["reply"]
