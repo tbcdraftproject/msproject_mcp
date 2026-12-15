@@ -679,6 +679,9 @@ def condensar_elementos_ejecucion_ms_project(
     aplicar_criterio_ingenieril: bool | None = None,
     plazo_objetivo_meses: float | None = None,
     duracion_maxima_tajo_dias: float = 44.0,
+    dias_curado_hormigon: float = 7.0,
+    factor_climatico_pct: float = 0.0,
+    turnos_por_dia: float = 1.0,
 ) -> dict[str, Any]:
     """Condensa partidas CBS (Excel o ``.bc3``) en Elementos de Ejecución ($E_k$) y los vuelca en MS Project.
 
@@ -695,7 +698,9 @@ def condensar_elementos_ejecucion_ms_project(
     ``subcapitulos_y_lotes`` o ``plazo_objetivo_meses``): partidas ``ud·mes``/alquileres/
     soporte se tratan como hamacas LOE sin inflar el plazo, banco de productividad por
     oficio/unidad y cuadrillas automáticas (``duracion_maxima_tajo_dias``); con
-    ``plazo_objetivo_meses`` refuerza cuadrillas críticas. Ver ``supuestos_ingenieriles``.
+    ``plazo_objetivo_meses`` refuerza cuadrillas críticas. Añade curado de hormigón
+    (``dias_curado_hormigon``), pérdida climática (``factor_climatico_pct``), turnos
+    (``turnos_por_dia``) y curva S mensual. Ver ``supuestos_ingenieriles``.
     """
     try:
         eng_link_type, spa_link_type = normalize_link_type(tipo_vinculo)
@@ -753,6 +758,9 @@ def condensar_elementos_ejecucion_ms_project(
             aplicar_criterio_ingenieril=aplicar_criterio_ingenieril,
             plazo_objetivo_meses=plazo_objetivo_meses,
             duracion_maxima_tajo_dias=duracion_maxima_tajo_dias,
+            dias_curado_hormigon=dias_curado_hormigon,
+            factor_climatico_pct=factor_climatico_pct,
+            turnos_por_dia=turnos_por_dia,
         )
     except Exception as exc:
         logger.exception("Error inesperado en condensar_elementos_ejecucion_ms_project")

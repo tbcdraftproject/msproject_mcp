@@ -244,3 +244,4 @@ En la pestaña **Tools**:
 - **`plazo_objetivo_meses`**: refuerza iterativamente las cuadrillas conductoras; el resultado queda en `supuestos_ingenieriles`.
 - Se activa por defecto con `criterio_condensacion="subcapitulos_y_lotes"` o `plazo_objetivo_meses`; `aplicar_criterio_ingenieril=False` restaura el cálculo legado.
 - **`auditar_calidad_cronograma_ms_project`** (solo lectura): DCMA 14-Point + secuencia tecnológica invertida, curado de hormigón, LOE en ruta crítica y concentración del flujo de caja. Devuelve `indice_calidad_global` (0-100).
+- **Curado, calendario y curva S**: `dias_curado_hormigon` (FC+7d tras hormigón estructural), `factor_climatico_pct` y `turnos_por_dia` ajustan el calendario efectivo; el plan incluye `curva_s_mensual` y `ratio_pico_promedio` en `supuestos_ingenieriles`.

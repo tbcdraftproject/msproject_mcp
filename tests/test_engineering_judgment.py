@@ -131,3 +131,20 @@ def test_audit_server_tool_json() -> None:
         server.set_project_adapter(None)
     assert payload["status"] == "ok"
     assert "indice_calidad_global" in payload
+
+
+def test_curing_calendar_and_s_curve(xlsm_path: Path) -> None:
+    base = _plan(xlsm_path, dias_curado_hormigon=0.0)
+    cur = _plan(xlsm_path, dias_curado_hormigon=7.0)
+    sup = cur["supuestos_ingenieriles"]
+    assert sup["vinculos_con_curado"] > 0
+    assert cur["duracion_estimada_red_dias"] >= base["duracion_estimada_red_dias"]
+    assert any("FC+7d" in p for e in cur["elementos"] for p in e["predecesoras_internas"])
+
+    clima = _plan(xlsm_path, factor_climatico_pct=15.0, turnos_por_dia=2.0)
+    assert clima["supuestos_ingenieriles"]["calendario_efectivo"]["factor_capacidad_turnos"] == pytest.approx(1.85)
+    assert clima["duracion_estimada_red_dias"] < cur["duracion_estimada_red_dias"]
+
+    curva = sup["curva_s_mensual"]
+    assert curva and curva[-1]["acumulado_pct"] == pytest.approx(100.0, abs=0.1)
+    assert sum(m["coste"] for m in curva) == pytest.approx(cur["bac_total_con_ci"], rel=1e-3)

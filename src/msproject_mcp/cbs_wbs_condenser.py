@@ -15,6 +15,7 @@ auditoría y control EVM/ruta crítica en Microsoft Project.
 
 from __future__ import annotations
 
+import math
 import os
 import unicodedata
 from dataclasses import dataclass, field
@@ -344,6 +345,7 @@ def _compute_network_duration(
     vincular_secuencialmente: bool,
     tipo_vinculo: Literal["FS", "SS", "FF", "SF"],
     retardo_dias: float,
+    es_out: dict[str, float] | None = None,
 ) -> float:
     if not elementos:
         return 0.0
@@ -402,9 +404,14 @@ def _compute_network_duration(
         if remaining:
             for el in remaining:
                 ef_by_code[el.codigo_elemento] = el.duracion_dias
+                es_by_code.setdefault(el.codigo_elemento, 0.0)
+        if es_out is not None:
+            es_out.update(es_by_code)
         return round(max(ef_by_code.values()), 2)
 
     if not vincular_secuencialmente or len(elementos) == 1:
+        if es_out is not None:
+            es_out.update({el.codigo_elemento: 0.0 for el in elementos})
         return round(max(el.duracion_dias for el in elementos), 2)
 
     prev_es = 0.0
@@ -412,6 +419,8 @@ def _compute_network_duration(
     max_ef = prev_ef
     lag = float(retardo_dias)
     ltype = str(tipo_vinculo or "FS").upper()
+    if es_out is not None:
+        es_out[elementos[0].codigo_elemento] = 0.0
     for el in elementos[1:]:
         dur = float(el.duracion_dias)
         if ltype == "FS":
@@ -423,6 +432,8 @@ def _compute_network_duration(
         else:
             es = prev_es + lag - dur
         es = max(0.0, es)
+        if es_out is not None:
+            es_out[el.codigo_elemento] = es
         ef = es + dur
         if ef > max_ef:
             max_ef = ef
@@ -476,6 +487,9 @@ def _condensar_core(
     aplicar_criterio_ingenieril: bool = False,
     duracion_maxima_tajo_dias: float = 44.0,
     plazo_referencia_meses: float = 21.0,
+    dias_curado_hormigon: float = 7.0,
+    factor_climatico_pct: float = 0.0,
+    turnos_por_dia: float = 1.0,
 ) -> dict[str, Any]:
     """Condensa partidas CBS en Elementos de Ejecución ($E_k$) listos para MS Project."""
     eff_ing = bool(aplicar_criterio_ingenieril)
@@ -1871,6 +1885,20 @@ def _condensar_core(
             )
         )
 
+    # 4a. Calendario efectivo: turnos y pérdida climática (solo trabajo productivo)
+    if eff_ing and (float(factor_climatico_pct) > 0.0 or float(turnos_por_dia) > 1.0):
+        cap_turnos = 1.0 + 0.85 * (max(1.0, min(3.0, float(turnos_por_dia))) - 1.0)
+        clima = 1.0 + max(0.0, float(factor_climatico_pct)) / 100.0
+        for el in elementos_plan:
+            if el.codigo_elemento in pure_loe_codes:
+                continue
+            el.duracion_dias = round(max(float(duracion_minima_dias), el.duracion_dias * clima / cap_turnos), 2)
+        sup_stats["calendario_efectivo"] = {
+            "factor_climatico_pct": float(factor_climatico_pct),
+            "turnos_por_dia": float(turnos_por_dia),
+            "factor_capacidad_turnos": round(cap_turnos, 3),
+        }
+
     if formula_errors:
         return PlanCondensacionCBSWBS(
             status="error",
@@ -2107,6 +2135,30 @@ def _condensar_core(
             anchor = front_entry.get(fk) or global_first_prod
             if anchor is not None and anchor != el_obj.codigo_elemento:
                 _safe_add_edge(anchor, el_obj.codigo_elemento, "CC")
+
+    # 4b'. Curado del hormigón: FC+Nd tras elementos cuya partida conductora es hormigón estructural
+    if eff_ing and float(dias_curado_hormigon) > 0.0:
+        conc_codes: set[str] = set()
+        for el in elementos_plan:
+            gov = next(
+                (d for d in el.partidas_detalle if d.codigo == el.partida_conductora_codigo), None
+            )
+            if gov is not None and "hormig" in _norm_txt(gov.resumen) and _norm_txt(gov.unidad) in ("m3", "m2"):
+                conc_codes.add(el.codigo_elemento)
+        lag_cur = float(dias_curado_hormigon)
+        n_cur = 0
+        for el in elementos_plan:
+            new_preds: list[str] = []
+            for ps in el.predecesoras_internas:
+                code_p, sep, suf = ps.rpartition(":")
+                if sep and suf.strip().upper() == "FC" and code_p in conc_codes and code_p != el.codigo_elemento:
+                    new_preds.append(f"{code_p}:FC+{lag_cur:g}d")
+                    n_cur += 1
+                else:
+                    new_preds.append(ps)
+            el.predecesoras_internas = new_preds
+        sup_stats["vinculos_con_curado"] = n_cur
+        sup_stats["dias_curado_hormigon"] = lag_cur
 
     # 4c. Elementos LOE puros: hamacas acotadas al horizonte productivo de la red
     if eff_ing and pure_loe_codes and len(elementos_plan) > len(pure_loe_codes):
@@ -2426,12 +2478,40 @@ def _condensar_core(
                 }
             )
 
+    es_map: dict[str, float] = {}
     net_duration = _compute_network_duration(
         elementos_plan,
         vincular_secuencialmente=(vincular_elementos_secuencialmente and eff_net_mode != "ninguna"),
         tipo_vinculo=tipo_vinculo,
         retardo_dias=retardo_dias,
+        es_out=es_map,
     )
+    if eff_ing:
+        dm = max(1.0, float(dias_laborables_mes))
+        n_m = max(1, int(math.ceil(max(net_duration, 0.01) / dm)))
+        buckets = [0.0] * n_m
+        for el in elementos_plan:
+            es0 = float(es_map.get(el.codigo_elemento, 0.0))
+            dur0 = float(el.duracion_dias)
+            if dur0 <= 0.0:
+                buckets[min(n_m - 1, int(es0 // dm))] += el.bac_coste_con_ci
+                continue
+            for m_i in range(n_m):
+                lo, hi = m_i * dm, (m_i + 1) * dm
+                ov = max(0.0, min(hi, es0 + dur0) - max(lo, es0))
+                if ov > 0.0:
+                    buckets[m_i] += el.bac_coste_con_ci * ov / dur0
+        tot_b = sum(buckets) or 1.0
+        acc = 0.0
+        curva: list[dict[str, Any]] = []
+        for m_i, b in enumerate(buckets, start=1):
+            acc += b
+            curva.append({"mes": m_i, "coste": round(b, 2), "acumulado_pct": round(100.0 * acc / tot_b, 2)})
+        avg_b = tot_b / n_m
+        sup_stats["curva_s_mensual"] = curva
+        sup_stats["ratio_pico_promedio"] = round(max(buckets) / avg_b, 2) if avg_b > 0 else 0.0
+        if n_m >= 6 and sup_stats["ratio_pico_promedio"] > 2.5:
+            sup_stats["aviso_flujo_caja"] = "Pico mensual > 2,5x el promedio: revisar escalonado de frentes."
 
     return PlanCondensacionCBSWBS(
         status="ok",
