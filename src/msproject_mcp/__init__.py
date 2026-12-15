@@ -173,6 +173,11 @@ def summarize_tool_result(
             if k in parsed and parsed[k] is not None:
                 val = len(parsed[k]) if isinstance(parsed[k], list) else parsed[k]
                 highlights.append(f"{k}={val}")
+    elif "auditar" in lowered or "calidad_cronograma" in lowered:
+        for k in ("indice_calidad_global", "calificacion", "hallazgos_ingenieriles", "indicadores_dcma"):
+            if k in parsed and parsed[k] is not None:
+                val = len(parsed[k]) if isinstance(parsed[k], list) else parsed[k]
+                highlights.append(f"{k}={val}")
     elif "estado_proyecto" in lowered or "ruta_critica" in lowered or "produccion_mensual" in lowered:
         for k in (
             "total_tasks",

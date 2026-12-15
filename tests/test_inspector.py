@@ -59,6 +59,7 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
             "consultar_carga_trabajo_recursos",
             "consultar_detalle_asignaciones_recurso",
             "consultar_equipos_y_costes",
+            "auditar_calidad_cronograma_ms_project",
         }
         resource_uris = {r["uri"] for r in schema_payload["resources"]}
         assert {

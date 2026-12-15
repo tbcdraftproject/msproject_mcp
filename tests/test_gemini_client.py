@@ -52,6 +52,7 @@ async def test_mcp_tools_convert_to_gemini_tool_declarations() -> None:
         "consultar_carga_trabajo_recursos",
         "consultar_detalle_asignaciones_recurso",
         "consultar_equipos_y_costes",
+        "auditar_calidad_cronograma_ms_project",
     }
 
 

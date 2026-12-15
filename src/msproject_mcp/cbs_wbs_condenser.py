@@ -25,6 +25,11 @@ from pydantic import BaseModel, Field
 
 from msproject_mcp.analytics import append_cbs_trace_to_notes
 from msproject_mcp.bc3_parser import BC3Document, parse_bc3_file
+from msproject_mcp.engineering_rules import (
+    classify_loe_partida,
+    compute_auto_crew_count,
+    resolve_engineering_productivity,
+)
 from msproject_mcp.excel_engine import (
     ErrorFormulaDetalle,
     ExcelCalculationEngine,
@@ -171,6 +176,8 @@ class PartidaCondensadaDetalle(BaseModel):
     rendimiento_aplicado: float | None = None
     num_equipos: float = 1.0
     duracion_individual_dias: float = 0.0
+    max_equipos_frente: float | None = None
+    unidades_simultaneas: float | None = None
 
 
 class ElementoEjecucionPlanificado(BaseModel):
@@ -218,6 +225,7 @@ class PlanCondensacionCBSWBS(BaseModel):
     bac_total_con_ci: float = 0.0
     cobertura_presupuestaria_pct: float = 0.0
     duracion_estimada_red_dias: float = 0.0
+    supuestos_ingenieriles: dict[str, Any] = Field(default_factory=dict)
     elementos: list[ElementoEjecucionPlanificado] = Field(default_factory=list)
     nodos_wbs: list[dict[str, Any]] = Field(default_factory=list)
     errores_formula: list[ErrorFormulaDetalle] = Field(default_factory=list)
@@ -422,7 +430,7 @@ def _compute_network_duration(
     return round(max_ef, 2)
 
 
-def condensar_cbs_a_elementos_ejecucion(
+def _condensar_core(
     *,
     excel_engine: ExcelCalculationEngine | None = None,
     hoja: str | None = None,
@@ -465,8 +473,20 @@ def condensar_cbs_a_elementos_ejecucion(
     precios_por_partida: dict[str, float] | None = None,
     nombre_resumen_raiz: str | None = None,
     permitir_exceso_medicion: bool = False,
+    aplicar_criterio_ingenieril: bool = False,
+    duracion_maxima_tajo_dias: float = 44.0,
+    plazo_referencia_meses: float = 21.0,
 ) -> dict[str, Any]:
     """Condensa partidas CBS en Elementos de Ejecución ($E_k$) listos para MS Project."""
+    eff_ing = bool(aplicar_criterio_ingenieril)
+    sup_stats: dict[str, Any] = {
+        "partidas_loe_detectadas": 0,
+        "partidas_banco_fisico": 0,
+        "partidas_banco_oficio_eur": 0,
+        "partidas_con_cuadrillas_multiples": 0,
+        "codigos_loe": [],
+    }
+    pure_loe_codes: set[str] = set()
     try:
         rel_default = _normalize_internal_relation(relacion_interna)
     except ValueError as exc:
@@ -1532,9 +1552,33 @@ def condensar_cbs_a_elementos_ejecucion(
             else produccion_diaria_eur
         )
 
-        for alloc in spec.allocations:
+        loe_by_idx: list[Any] = []
+        for alloc_x in spec.allocations:
+            sp_x = alloc_x.partida
+            cls_x = None
+            if eff_ing:
+                cap_x = cap_map.get(sp_x.capitulo_padre or "")
+                cls_x = classify_loe_partida(
+                    sp_x.codigo,
+                    sp_x.unidad,
+                    float(sp_x.cantidad),
+                    sp_x.resumen,
+                    cap_x.resumen if cap_x is not None else "",
+                    plazo_referencia_meses=plazo_referencia_meses,
+                )
+                if not cls_x.es_loe:
+                    cls_x = None
+            loe_by_idx.append(cls_x)
+        el_pure_loe = bool(loe_by_idx) and all(c is not None for c in loe_by_idx)
+        if el_pure_loe:
+            pure_loe_codes.add(spec.codigo_elemento)
+
+        for alloc_i, alloc in enumerate(spec.allocations):
             sp = alloc.partida
             r = curr_row
+            loe_cls = loe_by_idx[alloc_i]
+            bank_res = None
+            sim_units: float | None = None
             can_ov = _match_override(cantidades_por_partida, sp.codigo)
             pu_ov = _match_override(precios_por_partida, sp.codigo)
             rend_ov = _match_override(rendimientos_por_partida, sp.codigo)
@@ -1588,11 +1632,52 @@ def condensar_cbs_a_elementos_ejecucion(
                 m_rend = float(sp.recurso_critico_horas_por_ud)
                 wb.set_value(calc, r, 9, m_rend)
                 wb.set_formula(calc, r, 11, f"=(C{r}*I{r})/($K$1*J{r})")
+            elif loe_cls is not None and sp.unidad.strip().lower() in ("mes", "meses"):
+                sup_stats["partidas_loe_detectadas"] += 1
+                sup_stats["codigos_loe"].append(sp.codigo)
+                if el_pure_loe:
+                    m_dur = "loe_hamaca_ud_mes"
+                    sim_units = float(loe_cls.unidades_simultaneas_estimadas)
+                    m_rend = sim_units
+                    wb.set_value(calc, r, 9, sim_units)
+                    wb.set_formula(calc, r, 11, f"=(C{r}*$L$1)/(I{r}*J{r})")
+                else:
+                    m_dur = "loe_hamaca_no_conductora"
+                    sim_units = float(loe_cls.unidades_simultaneas_estimadas)
+                    m_rend = None
+                    wb.set_value(calc, r, 9, 1.0)
+                    wb.set_value(calc, r, 11, 0.0)
+            elif loe_cls is not None and not el_pure_loe:
+                sup_stats["partidas_loe_detectadas"] += 1
+                sup_stats["codigos_loe"].append(sp.codigo)
+                m_dur = "loe_hamaca_no_conductora"
+                m_rend = None
+                wb.set_value(calc, r, 9, 1.0)
+                wb.set_value(calc, r, 11, 0.0)
             elif sp.unidad.strip().lower() == "mes":
                 m_dur = "unidad_temporal_mes"
                 m_rend = None
                 wb.set_value(calc, r, 9, float(dias_laborables_mes))
                 wb.set_formula(calc, r, 11, f"=(C{r}*$L$1)/J{r}")
+            elif eff_ing and loe_cls is None and spec.produccion_diaria_override is None:
+                bank_res = resolve_engineering_productivity(
+                    spec.lot_code or _classify_lot(sp)[0],
+                    sp.unidad,
+                    sp.resumen,
+                    float(eff_pu) * float(eff_coef_ci),
+                    default_prod_eur=el_prod,
+                )
+                m_dur = bank_res.modo_duracion
+                if bank_res.rendimiento_fisico is not None:
+                    m_rend = float(bank_res.rendimiento_fisico)
+                    wb.set_value(calc, r, 9, m_rend)
+                    wb.set_formula(calc, r, 11, f"=C{r}/(I{r}*J{r})")
+                    sup_stats["partidas_banco_fisico"] += 1
+                else:
+                    m_rend = float(bank_res.prod_diaria_eur)
+                    wb.set_value(calc, r, 9, m_rend)
+                    wb.set_formula(calc, r, 11, f"=H{r}/(I{r}*J{r})")
+                    sup_stats["partidas_banco_oficio_eur"] += 1
             else:
                 m_dur = "produccion_economica"
                 m_rend = el_prod
@@ -1608,6 +1693,13 @@ def condensar_cbs_a_elementos_ejecucion(
                     "eq": eff_eq,
                     "eff_can_full": eff_can_full,
                     "eff_pu": eff_pu,
+                    "max_eq": (float(bank_res.max_equipos_frente) if bank_res is not None else None),
+                    "auto_crew": bool(
+                        bank_res is not None
+                        and eq_ov is None
+                        and spec.num_equipos_override is None
+                    ),
+                    "sim": sim_units,
                 }
             )
             curr_row += 1
@@ -1638,6 +1730,28 @@ def condensar_cbs_a_elementos_ejecucion(
         curr_row += 1
 
     wb.recalc()
+
+    # Dimensionado inverso de cuadrillas (criterio ingenieril): N_i = ceil(D_1 / D_max)
+    if eff_ing and float(duracion_maxima_tajo_dias) > 0.0:
+        crews_changed = False
+        for meta_c in el_row_meta:
+            for cm_c in meta_c["components"]:
+                if not cm_c.get("auto_crew") or not cm_c.get("max_eq"):
+                    continue
+                raw_d = wb.evaluate_cell(calc, cm_c["row"], 11)
+                d1 = _to_json_scalar(raw_d)
+                if not isinstance(d1, (int, float)):
+                    continue
+                n_c = compute_auto_crew_count(
+                    float(d1), float(duracion_maxima_tajo_dias), int(cm_c["max_eq"])
+                )
+                if n_c > 1:
+                    wb.set_value(calc, cm_c["row"], 10, float(n_c))
+                    cm_c["eq"] = float(n_c)
+                    sup_stats["partidas_con_cuadrillas_multiples"] += 1
+                    crews_changed = True
+        if crews_changed:
+            wb.recalc()
 
     # Leer evaluaciones y capturar cualquier error de fórmula (#DIV/0!, #VALUE!, ...)
     formula_errors: list[ErrorFormulaDetalle] = []
@@ -1693,6 +1807,8 @@ def condensar_cbs_a_elementos_ejecucion(
                     rendimiento_aplicado=cm["rend"],
                     num_equipos=round(float(cm["eq"]), 2),
                     duracion_individual_dias=round(float(c_dur or 0.0), 2),
+                    max_equipos_frente=cm.get("max_eq"),
+                    unidades_simultaneas=cm.get("sim"),
                 )
             )
 
@@ -1991,6 +2107,38 @@ def condensar_cbs_a_elementos_ejecucion(
             anchor = front_entry.get(fk) or global_first_prod
             if anchor is not None and anchor != el_obj.codigo_elemento:
                 _safe_add_edge(anchor, el_obj.codigo_elemento, "CC")
+
+    # 4c. Elementos LOE puros: hamacas acotadas al horizonte productivo de la red
+    if eff_ing and pure_loe_codes and len(elementos_plan) > len(pure_loe_codes):
+        _link_seq = bool(vincular_elementos_secuencialmente and eff_net_mode != "ninguna")
+        loe_els = [el for el in elementos_plan if el.codigo_elemento in pure_loe_codes]
+        saved_dur = {el.codigo_elemento: el.duracion_dias for el in loe_els}
+        for el in loe_els:
+            el.duracion_dias = 0.0
+        horizon = _compute_network_duration(
+            elementos_plan,
+            vincular_secuencialmente=_link_seq,
+            tipo_vinculo=tipo_vinculo,
+            retardo_dias=retardo_dias,
+        )
+        for el in loe_els:
+            el.duracion_dias = round(min(saved_dur[el.codigo_elemento], horizon), 2)
+        for _ in range(4):
+            nd = _compute_network_duration(
+                elementos_plan,
+                vincular_secuencialmente=_link_seq,
+                tipo_vinculo=tipo_vinculo,
+                retardo_dias=retardo_dias,
+            )
+            if nd <= horizon + 0.01:
+                break
+            excess = nd - horizon
+            for el in loe_els:
+                el.duracion_dias = round(max(float(duracion_minima_dias), el.duracion_dias - excess), 2)
+        sup_stats["horizonte_productivo_dias"] = round(horizon, 2)
+        sup_stats["elementos_loe_acotados"] = [
+            {"codigo": c, "duracion_original_dias": round(d, 2)} for c, d in saved_dur.items()
+        ]
 
     # 5. Construir nodos WBS jerárquicos compatibles con import_wbs_tree
     total_pem = round(sum(el.coste_pem for el in elementos_plan), 2)
@@ -2303,6 +2451,97 @@ def condensar_cbs_a_elementos_ejecucion(
         bac_total_con_ci=total_bac,
         cobertura_presupuestaria_pct=coverage_pct,
         duracion_estimada_red_dias=net_duration,
+        supuestos_ingenieriles=(
+            {
+                "criterio_ingenieril_aplicado": True,
+                "duracion_maxima_tajo_dias": float(duracion_maxima_tajo_dias),
+                "plazo_referencia_meses": float(plazo_referencia_meses),
+                **sup_stats,
+            }
+            if eff_ing
+            else {}
+        ),
         elementos=elementos_plan,
         nodos_wbs=nodos_wbs,
     ).model_dump(mode="json")
+
+
+def condensar_cbs_a_elementos_ejecucion(
+    *,
+    aplicar_criterio_ingenieril: bool | None = None,
+    plazo_objetivo_meses: float | None = None,
+    duracion_maxima_tajo_dias: float = 44.0,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Condensa partidas CBS en Elementos de Ejecución ($E_k$) listos para MS Project.
+
+    Añade criterio ingenieril determinista: hamacas LOE (``ud·mes``), banco de productividad
+    por oficio/unidad, cuadrillas automáticas y ajuste iterativo a ``plazo_objetivo_meses``.
+    Por defecto se activa con ``subcapitulos_y_lotes`` o si se indica ``plazo_objetivo_meses``.
+    """
+    crit = str(kwargs.get("criterio_condensacion") or "subcapitulos").strip().lower()
+    eff = (
+        bool(aplicar_criterio_ingenieril)
+        if aplicar_criterio_ingenieril is not None
+        else (crit == "subcapitulos_y_lotes" or plazo_objetivo_meses is not None)
+    )
+    dias_mes = float(kwargs.get("dias_laborables_mes", 22.0))
+    ref_meses = float(plazo_objetivo_meses) if plazo_objetivo_meses else 21.0
+    plan = _condensar_core(
+        aplicar_criterio_ingenieril=eff,
+        duracion_maxima_tajo_dias=duracion_maxima_tajo_dias,
+        plazo_referencia_meses=ref_meses,
+        **kwargs,
+    )
+    if plazo_objetivo_meses is None or plan.get("status") != "ok":
+        return plan
+
+    target_days = float(plazo_objetivo_meses) * dias_mes
+    boosts: dict[str, float] = {}
+    user_eq = dict(kwargs.get("equipos_por_partida") or {})
+    iterations = 0
+    base_duration = float(plan.get("duracion_estimada_red_dias") or 0.0)
+    for _ in range(8):
+        dur = float(plan.get("duracion_estimada_red_dias") or 0.0)
+        if dur <= target_days:
+            break
+        els = sorted(plan["elementos"], key=lambda e: e["duracion_dias"], reverse=True)
+        top = els[: max(1, len(els) // 4)]
+        progressed = False
+        for el in top:
+            code = el.get("partida_conductora_codigo")
+            if not code or code in user_eq:
+                continue
+            det = next((d for d in el["partidas_detalle"] if d["codigo"] == code), None)
+            if det is None or not det.get("max_equipos_frente"):
+                continue
+            cur_n = boosts.get(code, float(det["num_equipos"]))
+            if cur_n < float(det["max_equipos_frente"]):
+                boosts[code] = cur_n + 1.0
+                progressed = True
+        if not progressed:
+            break
+        iterations += 1
+        kw2 = dict(kwargs)
+        kw2["equipos_por_partida"] = {**boosts, **user_eq}
+        plan = _condensar_core(
+            aplicar_criterio_ingenieril=eff,
+            duracion_maxima_tajo_dias=duracion_maxima_tajo_dias,
+            plazo_referencia_meses=ref_meses,
+            **kw2,
+        )
+        if plan.get("status") != "ok":
+            return plan
+    sup = plan.setdefault("supuestos_ingenieriles", {})
+    sup.update(
+        {
+            "plazo_objetivo_meses": float(plazo_objetivo_meses),
+            "plazo_objetivo_dias": round(target_days, 2),
+            "duracion_sin_ajuste_dias": round(base_duration, 2),
+            "duracion_final_dias": plan.get("duracion_estimada_red_dias"),
+            "iteraciones_ajuste_cuadrillas": iterations,
+            "plazo_cumplido": float(plan.get("duracion_estimada_red_dias") or 0.0) <= target_days,
+            "cuadrillas_reforzadas": {k: v for k, v in boosts.items()},
+        }
+    )
+    return plan

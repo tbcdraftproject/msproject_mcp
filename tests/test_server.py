@@ -139,6 +139,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 "consultar_carga_trabajo_recursos",
                 "consultar_detalle_asignaciones_recurso",
                 "consultar_equipos_y_costes",
+                "auditar_calidad_cronograma_ms_project",
             }
 
             resources_res = await session.list_resources()
@@ -305,6 +306,7 @@ async def test_stdio_end_to_end_session(xlsm_path: Path) -> None:
                 ("consultar_carga_trabajo_recursos", {}),
                 ("consultar_detalle_asignaciones_recurso", {"recurso_id": 1}),
                 ("consultar_equipos_y_costes", {}),
+                ("auditar_calidad_cronograma_ms_project", {}),
             ]:
                 call_res = await session.call_tool(tool_name, arguments=tool_args)
                 payload = json.loads(call_res.content[0].text)

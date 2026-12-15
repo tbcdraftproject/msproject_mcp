@@ -83,6 +83,11 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "coste": 1772.55,
     },
     "generar_informe_estado_proyecto": {},
+    "auditar_calidad_cronograma_ms_project": {
+        "duracion_maxima_dias": 44.0,
+        "holgura_maxima_dias": 44.0,
+        "incluir_reglas_constructivas": True,
+    },
     "analizar_ruta_critica": {
         "umbral_holgura_dias": 5.0,
         "incluir_casi_criticas": True,

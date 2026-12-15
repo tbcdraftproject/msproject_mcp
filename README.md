@@ -236,3 +236,11 @@ En la pestaña **Tools**:
 - **Red constructiva DAG (`modo_red="constructiva"`):** sustituye el encadenamiento lineal por precedencias tecnológicas (`DEM → TIE → DRE → EST → MET → FIR → INS → URB`), frentes en oleadas paralelas (`CC+decalaje_frentes_dias` con relevo `FC` entre cuadrillas) y soporte de aristas tipadas (`CODIGO:FC`, `CODIGO:CC+3d`, `CODIGO:FF-1.5d`).
 - **Volcado COM transaccional en bloque:** `DesktopCOMAdapter.import_wbs_tree` suspende `ScreenUpdating` y `Calculation`, abre `OpenUndoTransaction` (deshacer en 1 paso en MS Project), ejecuta `CalculateProject()` al final y revierte todas las tareas creadas si falla alguna inserción o vínculo.
 
+
+## Criterio ingenieril (LOE, banco de productividad y auditoría DCMA-14)
+
+- **Hamacas LOE**: partidas `ud·mes`, alquileres y soporte (seguridad y salud, residuos, auscultación, supervisión) no inflan la duración física ni la ruta crítica; su BAC se conserva al 100 %. En `PBL ` la red pasa de 4 221,8 d a ~223 d.
+- **Banco de productividad** por oficio/unidad (`LOTE-DEM`…`LOTE-URB`) con rendimientos físicos validados contra el precio unitario y cuadrillas automáticas (`duracion_maxima_tajo_dias`, 44 d por defecto).
+- **`plazo_objetivo_meses`**: refuerza iterativamente las cuadrillas conductoras; el resultado queda en `supuestos_ingenieriles`.
+- Se activa por defecto con `criterio_condensacion="subcapitulos_y_lotes"` o `plazo_objetivo_meses`; `aplicar_criterio_ingenieril=False` restaura el cálculo legado.
+- **`auditar_calidad_cronograma_ms_project`** (solo lectura): DCMA 14-Point + secuencia tecnológica invertida, curado de hormigón, LOE en ruta crítica y concentración del flujo de caja. Devuelve `indice_calidad_global` (0-100).

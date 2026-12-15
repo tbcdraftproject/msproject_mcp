@@ -29,6 +29,11 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from pydantic import BaseModel, Field
 
 from msproject_mcp import configure_stderr_logging
+from msproject_mcp.engineering_rules import (
+    AuditTask,
+    ScheduleQualityAuditReport,
+    build_schedule_quality_audit_report,
+)
 from msproject_mcp.analytics import (
     AggregatedEquipmentCostItem,
     CriticalPathReport,
@@ -628,6 +633,16 @@ class ProjectAdapterProtocol(Protocol):
         solo_pendientes: bool = False,
     ) -> CriticalPathReport:
         """Analiza la ruta crítica, holguras, cadena conductora y desviación vs línea base."""
+
+    def audit_schedule_quality(
+        self,
+        capitulo_id: int | None = None,
+        duracion_maxima_dias: float = 44.0,
+        holgura_maxima_dias: float = 44.0,
+        incluir_reglas_constructivas: bool = True,
+        limite_ejemplos: int = 10,
+    ) -> ScheduleQualityAuditReport:
+        """Audita la calidad del cronograma (DCMA-14 + coherencia constructiva)."""
 
     def get_equipment_and_costs(
         self,
@@ -4988,6 +5003,78 @@ class DesktopCOMAdapter:
                 ) from exc
             raise
 
+    def audit_schedule_quality(
+        self,
+        capitulo_id: int | None = None,
+        duracion_maxima_dias: float = 44.0,
+        holgura_maxima_dias: float = 44.0,
+        incluir_reglas_constructivas: bool = True,
+        limite_ejemplos: int = 10,
+    ) -> ScheduleQualityAuditReport:
+        """Audita la calidad del cronograma vía COM (solo lectura)."""
+        project, com_error_cls = self._get_active_project()
+        hours_per_day = self._get_hours_per_day(project)
+        minutes_per_day = hours_per_day * 60.0
+        project_name = str(_safe_getattr(project, "Name", "ActiveProject") or "ActiveProject")
+        try:
+            all_tasks = [
+                t for t in self._iter_collection(_safe_getattr(project, "Tasks", [])) if t is not None
+            ]
+            scope_tasks, scope_name = self._select_scope_tasks(all_tasks, capitulo_id)
+            audit_tasks: list[AuditTask] = []
+            for task in scope_tasks:
+                raw_dur = _safe_float(_safe_getattr(task, "Duration", 0.0), 0.0)
+                dur = round(raw_dur / minutes_per_day, 2) if minutes_per_day > 0 else 0.0
+                names = [
+                    p.strip()
+                    for p in str(_safe_getattr(task, "ResourceNames", "") or "").replace(";", ",").split(",")
+                    if p.strip()
+                ]
+                audit_tasks.append(
+                    AuditTask(
+                        task_id=int(_safe_getattr(task, "ID", 0)),
+                        unique_id=_safe_getattr(task, "UniqueID", None),
+                        name=str(_safe_getattr(task, "Name", "") or ""),
+                        wbs=str(_safe_getattr(task, "WBS", "") or ""),
+                        outline_level=int(_safe_float(_safe_getattr(task, "OutlineLevel", 1), 1.0)),
+                        is_milestone=bool(_safe_getattr(task, "Milestone", False)) or raw_dur <= 0.0,
+                        manual_scheduled=bool(_safe_getattr(task, "Manual", False)),
+                        constraint_type=int(_safe_float(_safe_getattr(task, "ConstraintType", 0), 0.0)),
+                        duration_days=dur,
+                        percent_complete=_safe_float(_safe_getattr(task, "PercentComplete", 0.0), 0.0),
+                        cost=round(_safe_float(_safe_getattr(task, "Cost", 0.0), 0.0), 2),
+                        start=_format_project_date(_safe_getattr(task, "Start", None)),
+                        finish=_format_project_date(_safe_getattr(task, "Finish", None)),
+                        predecessors=str(_safe_getattr(task, "Predecessors", "") or ""),
+                        critical_flag=bool(_safe_getattr(task, "Critical", False)),
+                        total_slack_days=self._read_optional_minutes_as_days(
+                            task, "TotalSlack", minutes_per_day
+                        ),
+                        baseline_start=_format_project_date(_safe_getattr(task, "BaselineStart", None)),
+                        resource_names=names,
+                        notes=str(_safe_getattr(task, "Notes", "") or ""),
+                    )
+                )
+            return build_schedule_quality_audit_report(
+                project_name=project_name,
+                tasks=audit_tasks,
+                scope_chapter_id=capitulo_id,
+                scope_chapter_name=scope_name,
+                duracion_maxima_dias=duracion_maxima_dias,
+                holgura_maxima_dias=holgura_maxima_dias,
+                incluir_reglas_constructivas=incluir_reglas_constructivas,
+                limite_ejemplos=limite_ejemplos,
+            )
+        except MSProjectAdapterError:
+            raise
+        except Exception as exc:
+            if _is_com_exception(exc, com_error_cls):
+                raise MSProjectCOMError(
+                    f"Error COM al auditar el cronograma: {exc}",
+                    hresult=_extract_hresult(exc),
+                ) from exc
+            raise
+
     def get_equipment_and_costs(
         self,
         tarea_id: int | None = None,
@@ -7822,6 +7909,99 @@ class ProjectOnlineCSOMAdapter:
             incluir_casi_criticas=incluir_casi_criticas,
             solo_pendientes=solo_pendientes,
             resource_catalog=resource_catalog,
+        )
+
+    def audit_schedule_quality(
+        self,
+        capitulo_id: int | None = None,
+        duracion_maxima_dias: float = 44.0,
+        holgura_maxima_dias: float = 44.0,
+        incluir_reglas_constructivas: bool = True,
+        limite_ejemplos: int = 10,
+    ) -> ScheduleQualityAuditReport:
+        """Audita la calidad del cronograma sobre Project Online CSOM REST (solo lectura)."""
+        project_meta = self._extract_odata_entity(self._request("GET", ""))
+        project_name = str(project_meta.get("Name") or self.config.project_id)
+        raw_tasks = self._extract_odata_results(self._request("GET", "/Tasks"))
+        raw_links = self._extract_odata_results(self._request("GET", "/TaskLinks"))
+
+        id_by_guid: dict[str, int] = {}
+        indexed_tasks: list[tuple[int, dict[str, Any]]] = []
+        for idx, item in enumerate(raw_tasks, start=1):
+            guid = str(item.get("Id") or "")
+            task_num = int(item.get("TaskIndex") or item.get("InternalId") or idx)
+            if guid:
+                id_by_guid[guid] = task_num
+            indexed_tasks.append((task_num, item))
+
+        preds_by_end_guid: dict[str, list[str]] = {}
+        for link in raw_links:
+            start_guid = str(link.get("StartId") or "")
+            end_guid = str(link.get("EndId") or "")
+            pred_num = id_by_guid.get(start_guid)
+            if not (end_guid and pred_num is not None):
+                continue
+            dep_type = self._map_csom_dependency_type(link.get("DependencyType"))
+            raw_lag = link.get("LinkLag")
+            lag_days = 0.0
+            if raw_lag is not None:
+                if isinstance(raw_lag, (int, float)):
+                    lag_days = round(float(raw_lag) / (600.0 * 8.0), 2)
+                else:
+                    lag_days = self._parse_csom_duration_days(raw_lag, hours_per_day=8.0)
+            token = f"{pred_num}{dep_type}" + (f"{lag_days:+g}d" if abs(lag_days) >= 1e-6 else "")
+            preds_by_end_guid.setdefault(end_guid, []).append(token)
+
+        scope_items, scope_name = self._select_csom_scope(indexed_tasks, capitulo_id)
+        hard_names = ("muststarton", "mustfinishon", "startnolaterthan", "finishnolaterthan")
+        audit_tasks: list[AuditTask] = []
+        for task_num, item in scope_items:
+            guid = str(item.get("Id") or "")
+            dur = self._parse_csom_duration_days(item.get("Duration", "0d"), 8.0)
+            tokens = preds_by_end_guid.get(guid, [])
+            raw_ct = item.get("ConstraintType")
+            ct = 0
+            if isinstance(raw_ct, (int, float)):
+                ct = int(raw_ct)
+            elif isinstance(raw_ct, str) and raw_ct.strip().lower() in hard_names:
+                ct = 2
+            res_names = [
+                p.strip()
+                for p in str(item.get("ResourceNames") or "").replace(";", ",").split(",")
+                if p.strip()
+            ]
+            audit_tasks.append(
+                AuditTask(
+                    task_id=task_num,
+                    unique_id=guid or task_num,
+                    name=str(item.get("Name") or ""),
+                    wbs=str(item.get("WBS") or ""),
+                    outline_level=int(item.get("OutlineLevel") or 1),
+                    is_milestone=bool(item.get("IsMilestone", False)) or dur <= 0.0,
+                    manual_scheduled=bool(item.get("IsManual", False)),
+                    constraint_type=ct,
+                    duration_days=dur,
+                    percent_complete=round(_safe_float(item.get("PercentComplete"), 0.0), 2),
+                    cost=round(_safe_float(item.get("Cost"), 0.0), 2),
+                    start=_format_project_date(item.get("Start")),
+                    finish=_format_project_date(item.get("Finish")),
+                    predecessors=",".join(tokens) if tokens else str(item.get("Predecessors") or ""),
+                    critical_flag=bool(item.get("IsCritical", False)),
+                    total_slack_days=self._parse_csom_optional_days(item.get("TotalSlack"), 8.0),
+                    baseline_start=_format_project_date(item.get("BaselineStart")),
+                    resource_names=res_names,
+                    notes=str(item.get("Notes") or ""),
+                )
+            )
+        return build_schedule_quality_audit_report(
+            project_name=project_name,
+            tasks=audit_tasks,
+            scope_chapter_id=capitulo_id,
+            scope_chapter_name=scope_name,
+            duracion_maxima_dias=duracion_maxima_dias,
+            holgura_maxima_dias=holgura_maxima_dias,
+            incluir_reglas_constructivas=incluir_reglas_constructivas,
+            limite_ejemplos=limite_ejemplos,
         )
 
     def get_equipment_and_costs(

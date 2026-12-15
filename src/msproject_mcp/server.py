@@ -676,6 +676,9 @@ def condensar_elementos_ejecucion_ms_project(
     predecesora_id: int | None = None,
     fecha_inicio: str | None = None,
     confirmado: bool = False,
+    aplicar_criterio_ingenieril: bool | None = None,
+    plazo_objetivo_meses: float | None = None,
+    duracion_maxima_tajo_dias: float = 44.0,
 ) -> dict[str, Any]:
     """Condensa partidas CBS (Excel o ``.bc3``) en Elementos de Ejecución ($E_k$) y los vuelca en MS Project.
 
@@ -687,6 +690,12 @@ def condensar_elementos_ejecucion_ms_project(
     $D(E_k) = \\max_i Q_i/(R_i N_i)$ (paralelo) o $\\sum_i Q_i/(R_i N_i)$ (serie) y
     BAC en memoria con ``formualizer``, bloquea mapeos 1:1 masivos e inserta
     trazabilidad ``[CBS_TRACE:{...}]`` en ``Task.Notes`` previo paso HITL.
+
+    Criterio ingenieril (``aplicar_criterio_ingenieril``, activo por defecto con
+    ``subcapitulos_y_lotes`` o ``plazo_objetivo_meses``): partidas ``ud·mes``/alquileres/
+    soporte se tratan como hamacas LOE sin inflar el plazo, banco de productividad por
+    oficio/unidad y cuadrillas automáticas (``duracion_maxima_tajo_dias``); con
+    ``plazo_objetivo_meses`` refuerza cuadrillas críticas. Ver ``supuestos_ingenieriles``.
     """
     try:
         eng_link_type, spa_link_type = normalize_link_type(tipo_vinculo)
@@ -741,6 +750,9 @@ def condensar_elementos_ejecucion_ms_project(
             precios_por_partida=precios_por_partida,
             nombre_resumen_raiz=nombre_resumen_raiz,
             permitir_exceso_medicion=permitir_exceso_medicion,
+            aplicar_criterio_ingenieril=aplicar_criterio_ingenieril,
+            plazo_objetivo_meses=plazo_objetivo_meses,
+            duracion_maxima_tajo_dias=duracion_maxima_tajo_dias,
         )
     except Exception as exc:
         logger.exception("Error inesperado en condensar_elementos_ejecucion_ms_project")
@@ -827,6 +839,7 @@ def condensar_elementos_ejecucion_ms_project(
             "bac_total_con_ci": plan.get("bac_total_con_ci"),
             "cobertura_presupuestaria_pct": plan.get("cobertura_presupuestaria_pct"),
             "duracion_estimada_red_dias": plan.get("duracion_estimada_red_dias"),
+            "supuestos_ingenieriles": plan.get("supuestos_ingenieriles") or {},
             "tipo_vinculo": validated_spa_link,
             "retardo_dias": validated_lag,
             "tarea_resumen_padre_id": validated_parent_id,
@@ -889,6 +902,7 @@ def condensar_elementos_ejecucion_ms_project(
             "bac_total_con_ci": plan.get("bac_total_con_ci"),
             "cobertura_presupuestaria_pct": plan.get("cobertura_presupuestaria_pct"),
             "duracion_estimada_red_dias": plan.get("duracion_estimada_red_dias"),
+            "supuestos_ingenieriles": plan.get("supuestos_ingenieriles") or {},
         }
         return payload
     except MSProjectAdapterError as exc:
@@ -1769,6 +1783,54 @@ def analizar_ruta_critica(
         return exc.to_error_dict()
     except Exception as exc:
         logger.exception("Error inesperado en analizar_ruta_critica")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+@_trace_mcp_tool
+def auditar_calidad_cronograma_ms_project(
+    capitulo_id: int | None = None,
+    duracion_maxima_dias: float = 44.0,
+    holgura_maxima_dias: float = 44.0,
+    incluir_reglas_constructivas: bool = True,
+    limite_ejemplos_por_hallazgo: int = 10,
+) -> dict[str, Any]:
+    """Audita la calidad del cronograma (DCMA 14-Point + coherencia constructiva).
+
+    Calcula en Python: lógica faltante, leads/lags, tipos de vínculo, restricciones duras,
+    holguras y duraciones altas, cobertura de recursos/línea base/``[CBS_TRACE]`` y reglas
+    de ingeniería (secuencia tecnológica invertida, curado de hormigón, LOE en ruta crítica,
+    concentración del flujo de caja). Solo lectura.
+
+    Args:
+        capitulo_id: ID de tarea resumen para acotar la auditoría.
+        duracion_maxima_dias: Umbral de duración alta (excluye LOE).
+        holgura_maxima_dias: Umbral de holgura total alta.
+        incluir_reglas_constructivas: Activa las reglas de coherencia constructiva.
+        limite_ejemplos_por_hallazgo: Máximo de ejemplos por indicador/hallazgo.
+
+    Returns:
+        JSON con ``indice_calidad_global`` (0-100), ``calificacion``, indicadores DCMA y hallazgos.
+    """
+    try:
+        adapter = get_project_adapter()
+        report = adapter.audit_schedule_quality(
+            capitulo_id=capitulo_id,
+            duracion_maxima_dias=duracion_maxima_dias,
+            holgura_maxima_dias=holgura_maxima_dias,
+            incluir_reglas_constructivas=incluir_reglas_constructivas,
+            limite_ejemplos=limite_ejemplos_por_hallazgo,
+        )
+        return report.model_dump(mode="json")
+    except MSProjectAdapterError as exc:
+        logger.warning("Error controlado auditando calidad del cronograma: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en auditar_calidad_cronograma_ms_project")
         return {
             "status": "error",
             "error_code": "unexpected_msproject_error",
