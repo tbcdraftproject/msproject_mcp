@@ -1579,6 +1579,7 @@ class MSProjectGeminiOrchestrator:
                         pending_confirmations.append(
                             {
                                 "tool": tool_name,
+                                "message": str(parsed_result.get("message") or ""),
                                 "proposed_action": parsed_result.get(
                                     "proposed_action", tool_args
                                 ),

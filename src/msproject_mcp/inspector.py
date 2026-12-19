@@ -678,15 +678,33 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       padding: 12px;
     }
     .hitl-card h4 {
-      margin: 0 0 8px;
+      margin: 0 0 6px;
       color: #fde68a;
       font-size: 0.92rem;
+    }
+    .hitl-summary {
+      margin: 0 0 10px;
+      color: #fef3c7;
+      font-size: 0.85rem;
+      line-height: 1.4;
     }
     .hitl-actions {
       display: flex;
       gap: 10px;
-      margin-top: 10px;
+      margin: 8px 0 10px;
       flex-wrap: wrap;
+    }
+    .hitl-details summary {
+      cursor: pointer;
+      color: #fcd34d;
+      font-size: 0.8rem;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .hitl-card pre {
+      max-height: 240px;
+      overflow: auto;
+      margin: 6px 0 0;
     }
     details.tool-trace {
       margin-top: 10px;
@@ -1098,9 +1116,11 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           title.textContent = "Confirmación requerida antes de modificar Microsoft Project";
           card.appendChild(title);
 
-          const pre = document.createElement("pre");
-          pre.textContent = JSON.stringify(item.proposed_action || item.confirmed_arguments, null, 2);
-          card.appendChild(pre);
+          const summaryText = item.message || (item.proposed_action && item.proposed_action.message) || `Acción pendiente en ${item.tool || "MS Project"}.`;
+          const summaryEl = document.createElement("p");
+          summaryEl.className = "hitl-summary";
+          summaryEl.textContent = summaryText;
+          card.appendChild(summaryEl);
 
           const actions = document.createElement("div");
           actions.className = "hitl-actions";
@@ -1125,6 +1145,17 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           actions.appendChild(approveBtn);
           actions.appendChild(cancelBtn);
           card.appendChild(actions);
+
+          const detailsEl = document.createElement("details");
+          detailsEl.className = "hitl-details";
+          const detSum = document.createElement("summary");
+          detSum.textContent = `Ver detalle técnico propuesto (${item.tool || "JSON"})`;
+          detailsEl.appendChild(detSum);
+          const pre = document.createElement("pre");
+          pre.textContent = JSON.stringify(item.proposed_action || item.confirmed_arguments, null, 2);
+          detailsEl.appendChild(pre);
+          card.appendChild(detailsEl);
+
           frag.appendChild(card);
         }
       }
