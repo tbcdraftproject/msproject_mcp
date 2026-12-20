@@ -3413,6 +3413,19 @@ class DesktopCOMAdapter:
                         )
                     )
 
+            if not target_tasks:
+                logger.warning(
+                    "asignar_equipos_ms_project ejecutado solo en catálogo (sin tarea_id/tareas_ids/nombre_tarea): "
+                    "%d recurso(s) creado(s), 0 asignaciones a tareas.",
+                    resources_created_count,
+                )
+            elif assignments_created_count or assignments_updated_count:
+                app_obj = _safe_getattr(project, "Application", None)
+                calc_fn = _safe_getattr(app_obj, "CalculateProject", None)
+                if callable(calc_fn):
+                    with suppress(Exception):
+                        calc_fn()
+
             return AssignEquipmentResult(
                 project_name=project_name,
                 resources_created_count=resources_created_count,

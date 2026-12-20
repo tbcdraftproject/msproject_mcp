@@ -1233,7 +1233,11 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
             const resNew = out.resources_created_count ?? 0;
             const asgNew = out.assignments_created_count ?? 0;
             const asgUpd = out.assignments_updated_count ?? 0;
-            summaryText = `Equipos aplicados en MS Project (${resNew} recurso(s) nuevo(s), ${asgNew} asignación(es) nueva(s), ${asgUpd} actualizada(s))`;
+            if (asgNew === 0 && asgUpd === 0) {
+              summaryText = `Recurso(s) gestionado(s) SOLO en el catálogo / Hoja de Recursos (${resNew} nuevo(s), 0 asignados a tareas — faltaba tarea_id/tareas_ids/nombre_tarea).`;
+            } else {
+              summaryText = `Equipos aplicados en MS Project (${resNew} recurso(s) nuevo(s), ${asgNew} asignación(es) nueva(s), ${asgUpd} actualizada(s))`;
+            }
           } else {
             let label = "Tarea creada en MS Project";
             if (out.is_milestone || out.task_type === "hito") {
