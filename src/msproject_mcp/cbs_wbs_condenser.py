@@ -163,6 +163,7 @@ def _normalize_internal_relation(raw: str | None) -> Literal["paralelo", "secuen
 class PartidaCondensadaDetalle(BaseModel):
     """Trazabilidad unitaria de cada partida CBS incluida en un Elemento de Ejecución."""
 
+    orden_origen: int | None = None
     codigo: str
     capitulo_origen: str | None = None
     unidad: str = ""
@@ -192,6 +193,9 @@ class ElementoEjecucionPlanificado(BaseModel):
     zona: str | None = None
     sistema_constructivo: str | None = None
     capitulo_padre_wbs: str | None = None
+    capitulo_origen_wbs: str | None = None
+    es_subdivision_lote: bool = False
+    lot_code: str | None = None
     nivel_relativo: int = 1
     relacion_interna: Literal["paralelo", "secuencial"] = "paralelo"
     predecesoras_internas: list[str] = Field(default_factory=list)
@@ -266,6 +270,8 @@ class _ComponentAllocation:
     partida: _SourcePartida
     factor: float
     cantidad_asignada: float
+    rendimiento_override: float | None = None
+    equipos_override: float | None = None
 
 
 @dataclass
@@ -484,6 +490,7 @@ def _condensar_core(
     precios_por_partida: dict[str, float] | None = None,
     nombre_resumen_raiz: str | None = None,
     permitir_exceso_medicion: bool = False,
+    conservar_alcance_origen: bool = False,
     aplicar_criterio_ingenieril: bool = False,
     duracion_maxima_tajo_dias: float = 44.0,
     plazo_referencia_meses: float = 21.0,
@@ -830,7 +837,7 @@ def _condensar_core(
                 root_title = "Selección Condensada CBS"
             root_code = "CBS-SEL"
 
-        elif elementos_ejecucion and not (
+        elif elementos_ejecucion and not conservar_alcance_origen and not (
             clean_caps_list or codigo_capitulo or nombre_capitulo or clean_parts_list
         ):
             seen_el_p: set[tuple[int, str]] = set()
@@ -938,18 +945,38 @@ def _condensar_core(
     specs: list[_ElementSpec] = []
     allocated_factor_by_partida: dict[tuple[int, str], float] = {}
 
-    def _record_alloc(p: _SourcePartida, factor: float) -> _ComponentAllocation:
+    def _record_alloc(
+        p: _SourcePartida,
+        factor: float,
+        *,
+        rendimiento_override: float | None = None,
+        equipos_override: float | None = None,
+    ) -> _ComponentAllocation:
         k = (p.orden, p.codigo)
         allocated_factor_by_partida[k] = allocated_factor_by_partida.get(k, 0.0) + factor
         return _ComponentAllocation(
             partida=p,
             factor=factor,
             cantidad_asignada=round(p.cantidad * factor, 4),
+            rendimiento_override=rendimiento_override,
+            equipos_override=equipos_override,
         )
 
     scope_by_code_low: dict[str, list[_SourcePartida]] = {}
+    scope_by_orden: dict[int, _SourcePartida] = {}
+    scope_by_cap_code: dict[tuple[str, str], list[_SourcePartida]] = {}
     for p in scope_partidas:
         scope_by_code_low.setdefault(p.codigo.lower(), []).append(p)
+        scope_by_orden[p.orden] = p
+        scope_by_cap_code.setdefault(
+            ((p.capitulo_padre or "").strip().lower(), p.codigo.lower()), []
+        ).append(p)
+    all_by_orden: dict[int, _SourcePartida] = {p.orden: p for p in all_partidas}
+    all_by_cap_code: dict[tuple[str, str], list[_SourcePartida]] = {}
+    for p in all_partidas:
+        all_by_cap_code.setdefault(
+            ((p.capitulo_padre or "").strip().lower(), p.codigo.lower()), []
+        ).append(p)
 
     try:
         if elementos_ejecucion:
@@ -978,67 +1005,158 @@ def _condensar_core(
                     else None
                 )
 
-                # Resolver partidas del elemento (cruzando capítulos si hace falta)
-                selected_parts: list[_SourcePartida] = []
-                seen_keys: set[tuple[int, str]] = set()
-                for cap_tok in raw_el.get("codigos_capitulos") or []:
-                    ch_obj = _resolve_chapter(str(cap_tok), None)
-                    assert ch_obj is not None
-                    desc = _descendant_chapters(ch_obj.codigo)
-                    for sp in all_partidas:
-                        if sp.capitulo_padre in desc and (sp.orden, sp.codigo) not in seen_keys:
-                            seen_keys.add((sp.orden, sp.codigo))
-                            selected_parts.append(sp)
-                for p_tok in raw_el.get("codigos_partidas") or []:
-                    p_str = str(p_tok).strip().lower()
-                    candidates = scope_by_code_low.get(p_str) or part_by_code_low.get(p_str, [])
-                    if not candidates:
-                        raise ValueError(
-                            f"Partida {p_tok!r} del elemento {el_name!r} no existe en {origen_id!r}."
-                        )
-                    for sp in candidates:
-                        if (sp.orden, sp.codigo) not in seen_keys:
-                            seen_keys.add((sp.orden, sp.codigo))
-                            selected_parts.append(sp)
-
-                if not selected_parts:
-                    raise ValueError(
-                        f"El Elemento de Ejecución {el_name!r} no agrupa ninguna partida."
-                    )
-
-                fac_map = raw_el.get("factores_por_partida") or {}
-                qty_map = raw_el.get("cantidades_por_partida_elemento") or {}
+                raw_asig = raw_el.get("asignaciones_partidas")
                 allocs: list[_ComponentAllocation] = []
-                for sp in selected_parts:
-                    qty_ov = _match_override(qty_map, sp.codigo)
-                    fac_ov = _match_override(fac_map, sp.codigo)
-                    if qty_ov is not None:
-                        eff_factor = (
-                            float(qty_ov) / float(sp.cantidad)
-                            if sp.cantidad > 0
-                            else 1.0
-                        )
-                    elif fac_ov is not None:
-                        eff_factor = float(fac_ov)
-                    elif filtro_med is not None and fuente == "bc3":
-                        mqty = _extract_bc3_measurement_qty_for_zone(sp, filtro_med)
-                        if mqty is not None:
-                            eff_factor = (
-                                float(mqty) / float(sp.cantidad)
-                                if sp.cantidad > 0
-                                else 0.0
+                if isinstance(raw_asig, list) and len(raw_asig) > 0:
+                    for asig_idx, asig_item in enumerate(raw_asig, start=1):
+                        if not isinstance(asig_item, dict):
+                            raise ValueError(
+                                f"Asignación #{asig_idx} en {el_name!r} debe ser un objeto JSON."
+                            )
+                        ord_val = asig_item.get("orden")
+                        cod_raw = str(asig_item.get("codigo") or "").strip()
+                        cap_orig_raw = str(asig_item.get("capitulo_origen") or "").strip()
+                        sp_match: _SourcePartida | None = None
+                        if ord_val is not None:
+                            try:
+                                ord_int = int(ord_val)
+                            except (TypeError, ValueError) as exc:
+                                raise ValueError(
+                                    f"El campo 'orden' ({ord_val!r}) en {el_name!r} no es un entero válido."
+                                ) from exc
+                            sp_match = scope_by_orden.get(ord_int) or all_by_orden.get(ord_int)
+                            if sp_match is not None:
+                                candidates_asig = [sp_match]
+                            else:
+                                candidates_asig = []
+                        elif cap_orig_raw and cod_raw:
+                            key_cc = (cap_orig_raw.lower(), cod_raw.lower())
+                            candidates_asig = scope_by_cap_code.get(key_cc) or all_by_cap_code.get(
+                                key_cc, []
+                            )
+                        elif cod_raw:
+                            p_str = cod_raw.lower()
+                            candidates_asig = scope_by_code_low.get(p_str) or part_by_code_low.get(
+                                p_str, []
                             )
                         else:
-                            eff_factor = 1.0
-                    else:
-                        eff_factor = 1.0
+                            raise ValueError(
+                                f"Asignación #{asig_idx} en {el_name!r} requiere 'orden' o 'codigo'."
+                            )
 
-                    if eff_factor < 0.0:
-                        raise ValueError(
-                            f"El factor para {sp.codigo!r} en {el_name!r} no puede ser negativo."
+                        if not candidates_asig:
+                            raise ValueError(
+                                f"Partida {cod_raw or ord_val!r} del elemento {el_name!r} "
+                                f"no existe en {origen_id!r}."
+                            )
+
+                        eff_factor = float(
+                            asig_item["factor"]
+                            if asig_item.get("factor") is not None
+                            else 1.0
                         )
-                    if eff_factor > 0.0:
-                        allocs.append(_record_alloc(sp, eff_factor))
+                        if eff_factor < 0.0:
+                            raise ValueError(
+                                f"El factor para {cod_raw or ord_val!r} en {el_name!r} "
+                                "no puede ser negativo."
+                            )
+                        rend_asig = (
+                            float(asig_item["rendimiento"])
+                            if asig_item.get("rendimiento") is not None
+                            else None
+                        )
+                        eq_asig = (
+                            float(asig_item["num_equipos"])
+                            if asig_item.get("num_equipos") is not None
+                            else None
+                        )
+                        if eff_factor > 0.0:
+                            for sp_cand in candidates_asig:
+                                allocs.append(
+                                    _record_alloc(
+                                        sp_cand,
+                                        eff_factor,
+                                        rendimiento_override=rend_asig,
+                                        equipos_override=eq_asig,
+                                    )
+                                )
+                else:
+                    # Resolver partidas del elemento (cruzando capítulos si hace falta)
+                    selected_parts: list[_SourcePartida] = []
+                    seen_keys: set[tuple[int, str]] = set()
+                    for cap_tok in raw_el.get("codigos_capitulos") or []:
+                        ch_obj = _resolve_chapter(str(cap_tok), None)
+                        assert ch_obj is not None
+                        desc = _descendant_chapters(ch_obj.codigo)
+                        for sp in all_partidas:
+                            if sp.capitulo_padre in desc and (sp.orden, sp.codigo) not in seen_keys:
+                                seen_keys.add((sp.orden, sp.codigo))
+                                selected_parts.append(sp)
+                    for p_tok in raw_el.get("codigos_partidas") or []:
+                        p_raw = str(p_tok).strip()
+                        candidates: list[_SourcePartida] = []
+                        if p_raw.startswith("#") and p_raw[1:].isdigit():
+                            ord_int = int(p_raw[1:])
+                            sp_o = scope_by_orden.get(ord_int) or all_by_orden.get(ord_int)
+                            if sp_o is not None:
+                                candidates = [sp_o]
+                        elif "::" in p_raw:
+                            cap_part, code_part = p_raw.split("::", 1)
+                            key_cc = (cap_part.strip().lower(), code_part.strip().lower())
+                            candidates = scope_by_cap_code.get(key_cc) or all_by_cap_code.get(
+                                key_cc, []
+                            )
+                        else:
+                            p_str = p_raw.lower()
+                            candidates = scope_by_code_low.get(p_str) or part_by_code_low.get(
+                                p_str, []
+                            )
+                        if not candidates:
+                            raise ValueError(
+                                f"Partida {p_tok!r} del elemento {el_name!r} no existe en {origen_id!r}."
+                            )
+                        for sp in candidates:
+                            if (sp.orden, sp.codigo) not in seen_keys:
+                                seen_keys.add((sp.orden, sp.codigo))
+                                selected_parts.append(sp)
+
+                    if not selected_parts:
+                        raise ValueError(
+                            f"El Elemento de Ejecución {el_name!r} no agrupa ninguna partida."
+                        )
+
+                    fac_map = raw_el.get("factores_por_partida") or {}
+                    qty_map = raw_el.get("cantidades_por_partida_elemento") or {}
+                    for sp in selected_parts:
+                        qty_ov = _match_override(qty_map, sp.codigo)
+                        fac_ov = _match_override(fac_map, sp.codigo)
+                        if qty_ov is not None:
+                            eff_factor = (
+                                float(qty_ov) / float(sp.cantidad)
+                                if sp.cantidad > 0
+                                else 1.0
+                            )
+                        elif fac_ov is not None:
+                            eff_factor = float(fac_ov)
+                        elif filtro_med is not None and fuente == "bc3":
+                            mqty = _extract_bc3_measurement_qty_for_zone(sp, filtro_med)
+                            if mqty is not None:
+                                eff_factor = (
+                                    float(mqty) / float(sp.cantidad)
+                                    if sp.cantidad > 0
+                                    else 0.0
+                                )
+                            else:
+                                eff_factor = 1.0
+                        else:
+                            eff_factor = 1.0
+
+                        if eff_factor < 0.0:
+                            raise ValueError(
+                                f"El factor para {sp.codigo!r} en {el_name!r} no puede ser negativo."
+                            )
+                        if eff_factor > 0.0:
+                            allocs.append(_record_alloc(sp, eff_factor))
 
                 if not allocs:
                     continue
@@ -1048,6 +1166,42 @@ def _condensar_core(
                     for pr in (raw_el.get("predecesoras_internas") or [])
                     if str(pr).strip()
                 ]
+                el_cap_orig = (
+                    str(raw_el["capitulo_origen_wbs"]).strip()
+                    if raw_el.get("capitulo_origen_wbs")
+                    else None
+                )
+                el_cap_padre = (
+                    str(raw_el["capitulo_padre_wbs"]).strip()
+                    if raw_el.get("capitulo_padre_wbs")
+                    else el_zona
+                )
+                cap_p_info = cap_map.get(el_cap_padre or "")
+                el_cap_titulo = (
+                    str(raw_el["capitulo_padre_titulo"]).strip()
+                    if raw_el.get("capitulo_padre_titulo")
+                    else (
+                        f"[{cap_p_info.codigo}] {cap_p_info.resumen}"
+                        if cap_p_info is not None
+                        else el_zona
+                    )
+                )
+                el_es_subdiv = bool(raw_el.get("es_subdivision_lote", False))
+                el_lot_code = (
+                    str(raw_el["lot_code"]).strip()
+                    if raw_el.get("lot_code")
+                    else None
+                )
+                if el_lot_code is None and el_cap_orig and allocs:
+                    lot_costs_el: dict[str, float] = {}
+                    for al_x in allocs:
+                        lc_x, _ln_x = _classify_lot(al_x.partida)
+                        lot_costs_el[lc_x] = lot_costs_el.get(lc_x, 0.0) + float(
+                            al_x.partida.coste_con_ci * al_x.factor
+                        )
+                    if lot_costs_el:
+                        el_lot_code = max(lot_costs_el.items(), key=lambda kv: kv[1])[0]
+
                 specs.append(
                     _ElementSpec(
                         codigo_elemento=el_code,
@@ -1058,8 +1212,8 @@ def _condensar_core(
                         subcontrata_o_lote=el_sub,
                         zona=el_zona,
                         sistema_constructivo=el_sys,
-                        capitulo_padre_wbs=el_zona,
-                        capitulo_padre_titulo=el_zona,
+                        capitulo_padre_wbs=el_cap_padre,
+                        capitulo_padre_titulo=el_cap_titulo,
                         cbs_account=el_code,
                         num_equipos_override=(
                             float(raw_el["num_equipos"])
@@ -1077,6 +1231,9 @@ def _condensar_core(
                             else None
                         ),
                         predecesoras_internas=preds_raw,
+                        capitulo_origen_wbs=el_cap_orig,
+                        es_subdivision_lote=el_es_subdiv,
+                        lot_code=el_lot_code,
                     )
                 )
 
@@ -1595,8 +1752,16 @@ def _condensar_core(
             sim_units: float | None = None
             can_ov = _match_override(cantidades_por_partida, sp.codigo)
             pu_ov = _match_override(precios_por_partida, sp.codigo)
-            rend_ov = _match_override(rendimientos_por_partida, sp.codigo)
-            eq_ov = _match_override(equipos_por_partida, sp.codigo)
+            rend_ov = (
+                alloc.rendimiento_override
+                if alloc.rendimiento_override is not None
+                else _match_override(rendimientos_por_partida, sp.codigo)
+            )
+            eq_ov = (
+                alloc.equipos_override
+                if alloc.equipos_override is not None
+                else _match_override(equipos_por_partida, sp.codigo)
+            )
             eff_eq = float(
                 eq_ov
                 if eq_ov is not None
@@ -1807,6 +1972,7 @@ def _condensar_core(
             c_dur = _eval_num(r, 11)
             detalles.append(
                 PartidaCondensadaDetalle(
+                    orden_origen=sp.orden,
                     codigo=sp.codigo,
                     capitulo_origen=sp.capitulo_padre,
                     unidad=sp.unidad,
@@ -1868,6 +2034,9 @@ def _condensar_core(
                 zona=spec.zona,
                 sistema_constructivo=spec.sistema_constructivo,
                 capitulo_padre_wbs=spec.capitulo_padre_wbs,
+                capitulo_origen_wbs=spec.capitulo_origen_wbs,
+                es_subdivision_lote=spec.es_subdivision_lote,
+                lot_code=spec.lot_code,
                 nivel_relativo=1,
                 relacion_interna=spec.relacion_interna,
                 predecesoras_internas=list(spec.predecesoras_internas),
@@ -2236,10 +2405,13 @@ def _condensar_core(
         else (crit_clean == "subcapitulos_y_lotes" and bool(incluir_hito_fin))
     )
 
-    if (
-        conservar_jerarquia_capitulos
-        and crit_clean in ("subcapitulos", "subcapitulos_y_lotes")
-        and not elementos_ejecucion
+    has_hierarchy_origins = any(
+        bool(sp_s.capitulo_origen_wbs and sp_s.capitulo_origen_wbs in cap_map)
+        for sp_s in specs
+    )
+    if conservar_jerarquia_capitulos and (
+        (crit_clean in ("subcapitulos", "subcapitulos_y_lotes") and not elementos_ejecucion)
+        or (bool(elementos_ejecucion) and has_hierarchy_origins)
     ):
         ancestor_caps_of_others: set[str] = {
             c
@@ -2247,12 +2419,20 @@ def _condensar_core(
             for c in _chapter_ancestor_chain(sp_s.capitulo_origen_wbs)
             if c != sp_s.capitulo_origen_wbs
         }
+        orig_cap_counts: dict[str, int] = {}
+        for sp_s in specs:
+            if sp_s.capitulo_origen_wbs:
+                orig_cap_counts[sp_s.capitulo_origen_wbs] = (
+                    orig_cap_counts.get(sp_s.capitulo_origen_wbs, 0) + 1
+                )
         trie_root = _WbsTrieNode(code=root_code, title=root_title, rolled_cost=total_bac)
 
         for sp_obj, el in zip(specs, elementos_plan):
             ch_chain = _chapter_ancestor_chain(sp_obj.capitulo_origen_wbs)
-            if sp_obj.es_subdivision_lote or (
-                sp_obj.capitulo_origen_wbs in ancestor_caps_of_others
+            if (
+                sp_obj.es_subdivision_lote
+                or orig_cap_counts.get(sp_obj.capitulo_origen_wbs or "", 0) > 1
+                or sp_obj.capitulo_origen_wbs in ancestor_caps_of_others
             ):
                 anc_codes = ch_chain
             else:

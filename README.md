@@ -14,9 +14,13 @@ msproject_mcp/
 │   ├── __init__.py          # Versión y logging UTF-8 exclusivo a sys.stderr
 │   ├── server.py            # Servidor FastMCP ("MSProject_Gemini_Bridge"), tools y resources
 │   ├── excel_engine.py      # Motor en memoria con formualizer (cálculo y captura de errores)
+│   ├── bc3_parser.py        # Parser nativo FIEBDC-3 (.bc3) con APU, ~M y formualizer
+│   ├── cbs_wbs_condenser.py # Condensación CBS -> Elementos de Ejecución (formualizer)
+│   ├── proposal_store.py    # Almacén de propuestas editables BC3/Excel -> EE (deshacer y alertas)
+│   ├── engineering_rules.py # Criterio ingenieril (LOE, banco rendimientos, DCMA-14)
 │   ├── analytics.py         # Modelos Curva S mensual, carga de recursos y exportadores xlsx/csv/md
 │   ├── project_adapter.py   # ProjectAdapterProtocol, DesktopCOMAdapter (pywin32) y ProjectOnlineCSOMAdapter
-│   ├── inspector.py         # Chat + Inspector web MCP nativo en Python (Starlette + sesión en memoria, sin Node/uv)
+│   ├── inspector.py         # Chat + Propuesta BC3->EE + Inspector web MCP en Python (Starlette, sin Node/uv)
 │   └── gemini_client.py     # Cliente google-genai (gemini-3.8-flash), cuotas 15 RPM/1M TPM, fallback y Context Caching
 └── tests/
     ├── conftest.py
@@ -51,6 +55,10 @@ El repositorio incluye el presupuesto real en `data/216_2023.CON_PRESUPUESTO_Con
 | Tool | `calcular_parametros_tarea_excel(hoja, parametros_entrada)` | Muta celdas en memoria, ejecuta `recalc()` con `formualizer` y devuelve `duracion_dias`, `coste` (con CI) y `coste_pem`. |
 | Tool | `buscar_presupuesto_excel(hoja=None, texto=None, capitulo=None, naturaleza="todos", nivel_maximo_capitulo=None, limite=50)` | Explora y busca capítulos, subcapítulos o partidas BC3 en el libro Excel con importes PEM y totales con Costes Indirectos. |
 | Tool | `analizar_archivo_bc3(ruta_bc3=None, texto=None, capitulo=None, naturaleza="resumen_estructura", incluir_mediciones_y_apu=False, limite=50)` | Lee y sintetiza localmente ficheros nativos FIEBDC-3 (`.bc3`: `~V`, `~K`, `~C`, `~D`, `~M`, `~T`, `~L`) en `UTF-8`/`CP850`/`CP1252` con APU, zonas `~M`/BIM y recálculo PEM/CI en `formualizer`. |
+| Tool | `proponer_elementos_ejecucion(ruta_bc3=None, hoja=None, ..., criterio_condensacion="subcapitulos_y_lotes", ...)` | Importa un `.bc3` o Excel y genera una propuesta editable (`propuesta_id`) sin tocar MS Project, con alertas cuestionables y recálculo determinista. |
+| Tool | `consultar_propuesta_elementos(propuesta_id=None, listar_propuestas=False, codigo_elemento=None, ...)` | Lista propuestas, filtra EEs, consulta partidas sin asignar o muestra el detalle de un EE con justificación ingenieril y contrafactuales `MAX` vs `SUM`. |
+| Tool | `editar_propuesta_elementos(propuesta_id=None, accion=None, operaciones=None, ...)` | Edita atómicamente la propuesta (renombrar, mover partidas, fusionar, dividir, crear, eliminar, ajustar rendimientos/equipos/red, deshacer) con rollback ante errores. |
+| Tool | `volcar_propuesta_ms_project(propuesta_id=None, ..., confirmado=False)` | Vuelca la propuesta revisada a MS Project tras vista previa HITL (`confirmado=False` → `confirmado=True`). |
 | Tool | `condensar_elementos_ejecucion_ms_project(hoja=None, ruta_bc3=None, codigo_capitulo=None, ..., criterio_condensacion="subcapitulos", ..., confirmado=False)` | Transforma partidas CBS (Excel o `.bc3`) en Elementos de Ejecución ($E_k$) por subcapítulos, lotes de subcontrata, zonificación o sistemas constructivos con cálculo $D(E_k)$ en `formualizer` (`max`/`sum`), guarda anti-1:1 (>15), trazabilidad `[CBS_TRACE:{...}]` en `Task.Notes` y compuerta HITL (`confirmado=False`). |
 | Tool | `importar_capitulo_excel_a_ms_project(hoja=None, codigo_capitulo=None, nombre_capitulo=None, codigos_partidas=None, modo_desglose=None, conservar_subcapitulos=True, ..., confirmado=False)` | Puente Excel BC3 → MS Project: condensa por defecto en subcapítulos (`solo_capitulos`) o importa selecciones acotadas (`<= 15` partidas), bloqueando volcados 1:1 masivos (Regla 1), protegido por Human-in-the-Loop (`confirmado=False`). |
 | Tool | `crear_tarea_ms_project(nombre, duracion_dias=None, predecesora_id=None, confirmado=False, coste=None, tipo_tarea="normal", ...)` | Añade una tarea normal, tarea resumen o hito al `ActiveProject` (incluyendo anidamiento en `tarea_resumen_padre_id`, `subtareas` o `subtareas_existentes_ids`). Con `confirmado=False` **no modifica el plan** y exige confirmación explícita (Human-in-the-Loop). |

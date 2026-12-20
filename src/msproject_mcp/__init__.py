@@ -158,6 +158,18 @@ def summarize_tool_result(
         for k in ("presupuesto_total", "coste_total", "total_cost"):
             if k in parsed and parsed[k] is not None:
                 highlights.append(f"{k}={parsed[k]}")
+    elif "propuesta" in lowered or "proponer_elementos" in lowered:
+        for k in (
+            "propuesta_id",
+            "version",
+            "total_elementos_ejecucion",
+            "cobertura_presupuestaria_pct",
+            "duracion_estimada_red_dias",
+            "operational_tasks_created",
+        ):
+            if k in parsed and parsed[k] is not None:
+                val = len(parsed[k]) if isinstance(parsed[k], list) else parsed[k]
+                highlights.append(f"{k}={val}")
     elif "condensar" in lowered or "importar" in lowered:
         for k in (
             "dry_run",

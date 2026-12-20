@@ -27,3 +27,7 @@ htmlcov/
 .idea/
 *.swp
 *.swo
+
+# Runtime BC3 uploads & editable proposals
+data/bc3_imports/
+data/propuestas/

@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -29,6 +30,7 @@ from msproject_mcp import (
 from msproject_mcp.bc3_parser import buscar_en_documento_bc3, parse_bc3_file
 from msproject_mcp.cbs_wbs_condenser import condensar_cbs_a_elementos_ejecucion
 from msproject_mcp.excel_engine import ExcelCalculationEngine
+from msproject_mcp.proposal_store import ProposalStore
 from msproject_mcp.project_adapter import (
     DesktopCOMAdapter,
     MSProjectAdapterError,
@@ -44,6 +46,7 @@ from msproject_mcp.project_adapter import (
 )
 
 MAX_EXPLICIT_1TO1_PARTIDAS = 15
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.server")
 
@@ -56,7 +59,9 @@ mcp = FastMCP(
         "Elementos de Ejecución mediante `condensar_elementos_ejecucion_ms_project` "
         "(por subcapítulos, lotes de subcontrata, zonificación o sistemas constructivos, "
         "calculando D(E_k) en paralelo max o serie sum con trazabilidad [CBS_TRACE]) o "
-        "usa `importar_capitulo_excel_a_ms_project` (condensado por defecto; selección "
+        "usa el flujo editable `proponer_elementos_ejecucion` → `consultar_propuesta_elementos` "
+        "→ `editar_propuesta_elementos` → `volcar_propuesta_ms_project`, o "
+        "`importar_capitulo_excel_a_ms_project` (condensado por defecto; selección "
         "acotada <= 15 partidas). Permite explorar presupuestos (`buscar_presupuesto_excel`, "
         "`analizar_archivo_bc3`, `project://presupuesto/estructura` y "
         "`project://conocimiento/cbs-wbs-evm`), calcular en memoria (`calcular_parametros_tarea_excel`), "
@@ -72,6 +77,7 @@ mcp = FastMCP(
 _excel_engine: ExcelCalculationEngine | None = None
 _excel_engine_injected: bool = False
 _project_adapter: ProjectAdapterProtocol | None = None
+_proposal_store: ProposalStore | None = None
 
 
 def _trace_mcp_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -163,6 +169,20 @@ def get_excel_engine() -> ExcelCalculationEngine:
     if _excel_engine is None or _excel_engine.workbook_path != expected_path:
         _excel_engine = ExcelCalculationEngine(expected_path)
     return _excel_engine
+
+
+def set_proposal_store(store: ProposalStore | None) -> None:
+    """Inyecta o reinicia el almacén de propuestas editables (útil para tests)."""
+    global _proposal_store
+    _proposal_store = store
+
+
+def get_proposal_store() -> ProposalStore:
+    """Obtiene el almacén activo de propuestas editables BC3/Excel → EE."""
+    global _proposal_store
+    if _proposal_store is None:
+        _proposal_store = ProposalStore(persist_dir=_REPO_ROOT / "data" / "propuestas")
+    return _proposal_store
 
 
 def set_project_adapter(adapter: ProjectAdapterProtocol | None) -> None:
@@ -921,6 +941,521 @@ def condensar_elementos_ejecucion_ms_project(
         return exc.to_error_dict()
     except Exception as exc:
         logger.exception("Error inesperado en condensar_elementos_ejecucion_ms_project")
+        return {
+            "status": "error",
+            "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+@_trace_mcp_tool
+def proponer_elementos_ejecucion(
+    ruta_bc3: str | None = None,
+    hoja: str | None = None,
+    codigo_capitulo: str | None = None,
+    nombre_capitulo: str | None = None,
+    codigos_capitulos: list[str] | None = None,
+    codigos_partidas: list[str] | None = None,
+    criterio_condensacion: Literal[
+        "subcapitulos",
+        "subcapitulos_y_lotes",
+        "lotes_subcontrata",
+        "zonificacion",
+        "sistemas_constructivos",
+    ] = "subcapitulos_y_lotes",
+    zonas: list[dict[str, Any]] | None = None,
+    relacion_interna: Literal["paralelo", "secuencial", "max", "sum"] = "paralelo",
+    conservar_jerarquia_capitulos: bool = True,
+    incluir_hito_fin: bool = True,
+    vincular_elementos_secuencialmente: bool = True,
+    tipo_vinculo: str = "FC",
+    retardo_dias: float = 0.0,
+    objetivo_lineas: int | None = None,
+    modo_red: Literal["auto", "constructiva", "secuencial", "ninguna"] = "constructiva",
+    incluir_hitos_por_capitulo: bool | None = None,
+    decalaje_frentes_dias: float = 3.0,
+    produccion_diaria_eur: float = 5000.0,
+    num_equipos: float = 1.0,
+    horas_jornada: float = 8.0,
+    dias_laborables_mes: float = 22.0,
+    duracion_minima_dias: float = 0.5,
+    usar_rendimiento_apu_bc3: bool = True,
+    coef_costes_indirectos: float | None = None,
+    rendimientos_por_partida: dict[str, float] | None = None,
+    equipos_por_partida: dict[str, float] | None = None,
+    cantidades_por_partida: dict[str, float] | None = None,
+    precios_por_partida: dict[str, float] | None = None,
+    nombre_resumen_raiz: str | None = None,
+    permitir_exceso_medicion: bool = False,
+    aplicar_criterio_ingenieril: bool | None = True,
+    plazo_objetivo_meses: float | None = None,
+    duracion_maxima_tajo_dias: float = 44.0,
+    dias_curado_hormigon: float = 7.0,
+    factor_climatico_pct: float = 0.0,
+    turnos_por_dia: float = 1.0,
+) -> dict[str, Any]:
+    """Importa un presupuesto ``.bc3`` o Excel y crea una propuesta editable de Elementos de Ejecución ($E_k$).
+
+    No modifica Microsoft Project: persiste un borrador consultable y cuestionable
+    identificado por ``propuesta_id`` con recálculo determinista en ``formualizer``,
+    criterio ingenieril y alertas para revisión previa al volcado.
+
+    Args:
+        ruta_bc3: Ruta local al archivo FIEBDC-3 (``.bc3``).
+        hoja: Nombre de hoja Excel alternativa si no se usa ``ruta_bc3``.
+        codigo_capitulo: Código de capítulo opcional para acotar el alcance.
+        nombre_capitulo: Nombre de capítulo opcional para acotar el alcance.
+        codigos_capitulos: Lista opcional de capítulos a incluir.
+        codigos_partidas: Lista opcional de códigos de partida a incluir.
+        criterio_condensacion: Estrategia de agrupación inicial (por defecto ``subcapitulos_y_lotes``).
+        zonas: Definición opcional de zonas o fases para desdoblar partidas.
+        relacion_interna: Cálculo interno ``paralelo`` (MAX) o ``secuencial`` (SUM).
+        conservar_jerarquia_capitulos: Si True mantiene la jerarquía de capítulos WBS.
+        incluir_hito_fin: Si True añade el hito de cierre del alcance.
+        vincular_elementos_secuencialmente: Si True genera red de dependencias.
+        tipo_vinculo: Tipo de vínculo por defecto (``FC``, ``CC``, ``FF``, ``CF``).
+        retardo_dias: Retardo o adelanto global en días laborables.
+        objetivo_lineas: Número objetivo aproximado de líneas WBS.
+        modo_red: Modo de red (``constructiva``, ``secuencial``, ``auto``, ``ninguna``).
+        incluir_hitos_por_capitulo: Si True añade hitos de cierre por capítulo.
+        decalaje_frentes_dias: Escalonado CC entre frentes en red constructiva.
+        produccion_diaria_eur: Ratio económica fallback en EUR/día.
+        num_equipos: Número base de cuadrillas/equipos.
+        horas_jornada: Horas laborables por día.
+        dias_laborables_mes: Días laborables por mes.
+        duracion_minima_dias: Duración mínima de un elemento operativo.
+        usar_rendimiento_apu_bc3: Si True prioriza rendimientos APU del ``.bc3``.
+        coef_costes_indirectos: Coeficiente de costes indirectos alternativo.
+        rendimientos_por_partida: Mapa opcional ``codigo -> rendimiento``.
+        equipos_por_partida: Mapa opcional ``codigo -> num_equipos``.
+        cantidades_por_partida: Mapa opcional ``codigo -> cantidad``.
+        precios_por_partida: Mapa opcional ``codigo -> precio``.
+        nombre_resumen_raiz: Título personalizado de la tarea resumen raíz.
+        permitir_exceso_medicion: Si True permite asignaciones >100%.
+        aplicar_criterio_ingenieril: Activa hamacas LOE y banco de rendimientos.
+        plazo_objetivo_meses: Plazo objetivo para refuerzo iterativo de cuadrillas.
+        duracion_maxima_tajo_dias: Umbral de duración por tajo (días).
+        dias_curado_hormigon: Días de curado FC+Nd en hormigón estructural.
+        factor_climatico_pct: Porcentaje adicional por pérdida climática.
+        turnos_por_dia: Número de turnos diarios (1 a 3).
+    """
+    try:
+        excel_eng: ExcelCalculationEngine | None = None if ruta_bc3 else get_excel_engine()
+        return get_proposal_store().crear_propuesta(
+            excel_engine=excel_eng,
+            ruta_bc3=ruta_bc3,
+            hoja=hoja,
+            codigo_capitulo=codigo_capitulo,
+            nombre_capitulo=nombre_capitulo,
+            codigos_capitulos=codigos_capitulos,
+            codigos_partidas=codigos_partidas,
+            criterio_condensacion=criterio_condensacion,
+            zonas=zonas,
+            relacion_interna=relacion_interna,
+            conservar_jerarquia_capitulos=conservar_jerarquia_capitulos,
+            incluir_hito_fin=incluir_hito_fin,
+            vincular_elementos_secuencialmente=vincular_elementos_secuencialmente,
+            tipo_vinculo=tipo_vinculo,
+            retardo_dias=retardo_dias,
+            objetivo_lineas=objetivo_lineas,
+            modo_red=modo_red,
+            incluir_hitos_por_capitulo=incluir_hitos_por_capitulo,
+            decalaje_frentes_dias=decalaje_frentes_dias,
+            produccion_diaria_eur=produccion_diaria_eur,
+            num_equipos=num_equipos,
+            horas_jornada=horas_jornada,
+            dias_laborables_mes=dias_laborables_mes,
+            duracion_minima_dias=duracion_minima_dias,
+            usar_rendimiento_apu_bc3=usar_rendimiento_apu_bc3,
+            coef_costes_indirectos=coef_costes_indirectos,
+            rendimientos_por_partida=rendimientos_por_partida,
+            equipos_por_partida=equipos_por_partida,
+            cantidades_por_partida=cantidades_por_partida,
+            precios_por_partida=precios_por_partida,
+            nombre_resumen_raiz=nombre_resumen_raiz,
+            permitir_exceso_medicion=permitir_exceso_medicion,
+            aplicar_criterio_ingenieril=aplicar_criterio_ingenieril,
+            plazo_objetivo_meses=plazo_objetivo_meses,
+            duracion_maxima_tajo_dias=duracion_maxima_tajo_dias,
+            dias_curado_hormigon=dias_curado_hormigon,
+            factor_climatico_pct=factor_climatico_pct,
+            turnos_por_dia=turnos_por_dia,
+        )
+    except MSProjectAdapterError as exc:
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en proponer_elementos_ejecucion")
+        return {"status": "error", "error_code": "proposal_error", "message": str(exc)}
+
+
+@mcp.tool()
+@_trace_mcp_tool
+def consultar_propuesta_elementos(
+    propuesta_id: str | None = None,
+    listar_propuestas: bool = False,
+    codigo_elemento: str | None = None,
+    capitulo: str | None = None,
+    texto: str | None = None,
+    solo_cuestionables: bool = False,
+    solo_sin_asignar: bool = False,
+    incluir_partidas: bool = False,
+    offset: int = 0,
+    limite: int = 50,
+) -> dict[str, Any]:
+    """Consulta y cuestiona una propuesta editable de Elementos de Ejecución ($E_k$).
+
+    Devuelve el resumen paginado, alertas cuestionables, partidas sin asignar o el
+    detalle completo de un EE con su justificación ingenieril y contrafactuales ``MAX`` vs ``SUM``.
+
+    Args:
+        propuesta_id: Identificador de la propuesta (omite para usar la activa).
+        listar_propuestas: Si True lista todas las propuestas disponibles.
+        codigo_elemento: Si se indica, devuelve el detalle y justificación de ese EE.
+        capitulo: Filtro opcional por capítulo origen o padre.
+        texto: Búsqueda insensible a tildes sobre código, nombre, lote o partidas.
+        solo_cuestionables: Si True muestra solo EEs con observaciones cuestionables.
+        solo_sin_asignar: Si True devuelve únicamente las partidas pendientes de asignar.
+        incluir_partidas: Si True adjunta ``partidas_detalle`` en la vista de lista.
+        offset: Desplazamiento de paginación.
+        limite: Máximo de filas devueltas.
+    """
+    try:
+        return get_proposal_store().consultar_propuesta(
+            propuesta_id=propuesta_id,
+            listar_propuestas=listar_propuestas,
+            codigo_elemento=codigo_elemento,
+            capitulo=capitulo,
+            texto=texto,
+            solo_cuestionables=solo_cuestionables,
+            solo_sin_asignar=solo_sin_asignar,
+            incluir_partidas=incluir_partidas,
+            offset=offset,
+            limite=limite,
+        )
+    except Exception as exc:
+        logger.exception("Error inesperado en consultar_propuesta_elementos")
+        return {"status": "error", "error_code": "proposal_error", "message": str(exc)}
+
+
+@mcp.tool()
+@_trace_mcp_tool
+def editar_propuesta_elementos(
+    propuesta_id: str | None = None,
+    accion: str | None = None,
+    operaciones: list[dict[str, Any]] | None = None,
+    codigo_elemento: str | None = None,
+    codigos_elementos: list[str] | None = None,
+    nuevo_nombre: str | None = None,
+    nuevo_codigo: str | None = None,
+    relacion_interna: str | None = None,
+    predecesoras_internas: list[str] | None = None,
+    num_equipos: float | None = None,
+    produccion_diaria_eur: float | None = None,
+    duracion_fija_dias: float | None = None,
+    limpiar_duracion_fija: bool = False,
+    notas_usuario: str | None = None,
+    origen_codigo_elemento: str | None = None,
+    destino_codigo_elemento: str | None = None,
+    codigos_partidas: list[str] | None = None,
+    ordenes_partidas: list[int] | None = None,
+    factor: float | None = None,
+    factor_division: float | None = None,
+    vinculo_division: str | None = None,
+    capitulo_padre_wbs: str | None = None,
+    extraer_de_existentes: bool = True,
+    rendimientos_por_partida: dict[str, float] | None = None,
+    equipos_por_partida: dict[str, float] | None = None,
+    plazo_objetivo_meses: float | None = None,
+    modo_red: str | None = None,
+    aplicar_criterio_ingenieril: bool | None = None,
+    dias_curado_hormigon: float | None = None,
+    factor_climatico_pct: float | None = None,
+    turnos_por_dia: float | None = None,
+    regenerar_red: bool = False,
+) -> dict[str, Any]:
+    """Edita atómicamente una propuesta de Elementos de Ejecución y recalcula con ``formualizer``.
+
+    Soporta renombrar, modificar, mover partidas, fusionar, dividir, crear, eliminar,
+    ajustar rendimientos/equipos/red y deshacer, con rollback automático ante violaciones
+    de Regla 1 o sobreasignación presupuestaria (>100%).
+
+    Args:
+        propuesta_id: Identificador de la propuesta (omite para usar la activa).
+        accion: Acción individual (``renombrar``, ``modificar_elemento``, ``mover_partidas``, ``fusionar``, ``dividir``, ``crear_elemento``, ``eliminar_elemento``, ``ajustar_partidas``, ``ajustar_parametros``, ``deshacer``).
+        operaciones: Lista opcional de operaciones por lote.
+        codigo_elemento: Código del EE objetivo.
+        codigos_elementos: Lista de códigos de EE para fusionar o eliminar.
+        nuevo_nombre: Nuevo nombre del EE.
+        nuevo_codigo: Nuevo código del EE (reescribe referencias en la red).
+        relacion_interna: ``paralelo`` (MAX) o ``secuencial`` (SUM).
+        predecesoras_internas: Lista de predecesoras (ej. ``['EE-01:FC', 'EE-02:CC+3d']``).
+        num_equipos: Número de cuadrillas del EE.
+        produccion_diaria_eur: Producción diaria EUR del EE.
+        duracion_fija_dias: Fija manualmente la duración del EE en días.
+        limpiar_duracion_fija: Si True elimina la duración fija manual.
+        notas_usuario: Nota libre que se anexará al volcar en MS Project.
+        origen_codigo_elemento: EE origen en ``mover_partidas``.
+        destino_codigo_elemento: EE destino en ``mover_partidas``.
+        codigos_partidas: Códigos de partida (admite ``CAP::COD`` o ``#ORDEN``).
+        ordenes_partidas: Identificadores únicos ``orden_origen`` de partidas.
+        factor: Fracción (0..1) a mover o asignar.
+        factor_division: Fracción (0..1) enviada al segundo EE al dividir.
+        vinculo_division: Vínculo entre partes al dividir (``FC``, ``CC`` o ``paralelo``).
+        capitulo_padre_wbs: Capítulo WBS padre opcional.
+        extraer_de_existentes: En ``crear_elemento``, extrae las partidas desde otros EEs.
+        rendimientos_por_partida: Mapa ``codigo_o_#orden -> rendimiento``.
+        equipos_por_partida: Mapa ``codigo_o_#orden -> num_equipos``.
+        plazo_objetivo_meses: Nuevo plazo objetivo en meses.
+        modo_red: Nuevo modo de red (``constructiva``, ``secuencial``, ``ninguna``).
+        aplicar_criterio_ingenieril: Activa o desactiva el criterio ingenieril.
+        dias_curado_hormigon: Días de curado de hormigón estructural.
+        factor_climatico_pct: Porcentaje de pérdida climática.
+        turnos_por_dia: Turnos diarios de trabajo.
+        regenerar_red: Si True recalcula automáticamente todas las precedencias.
+    """
+    try:
+        store = get_proposal_store()
+        snap = store.get_proposal_snapshot(propuesta_id)
+        uses_excel = bool(snap and not (snap.get("config") or {}).get("ruta_bc3"))
+        excel_eng: ExcelCalculationEngine | None = get_excel_engine() if uses_excel else None
+        return store.editar_propuesta(
+            propuesta_id=propuesta_id,
+            excel_engine=excel_eng,
+            operaciones=operaciones,
+            accion=accion,
+            codigo_elemento=codigo_elemento,
+            codigos_elementos=codigos_elementos,
+            nuevo_nombre=nuevo_nombre,
+            nuevo_codigo=nuevo_codigo,
+            relacion_interna=relacion_interna,
+            predecesoras_internas=predecesoras_internas,
+            num_equipos=num_equipos,
+            produccion_diaria_eur=produccion_diaria_eur,
+            duracion_fija_dias=duracion_fija_dias,
+            limpiar_duracion_fija=limpiar_duracion_fija,
+            notas_usuario=notas_usuario,
+            origen_codigo_elemento=origen_codigo_elemento,
+            destino_codigo_elemento=destino_codigo_elemento,
+            codigos_partidas=codigos_partidas,
+            ordenes_partidas=ordenes_partidas,
+            factor=factor,
+            factor_division=factor_division,
+            vinculo_division=vinculo_division,
+            capitulo_padre_wbs=capitulo_padre_wbs,
+            extraer_de_existentes=extraer_de_existentes,
+            rendimientos_por_partida=rendimientos_por_partida,
+            equipos_por_partida=equipos_por_partida,
+            plazo_objetivo_meses=plazo_objetivo_meses,
+            modo_red=modo_red,
+            aplicar_criterio_ingenieril=aplicar_criterio_ingenieril,
+            dias_curado_hormigon=dias_curado_hormigon,
+            factor_climatico_pct=factor_climatico_pct,
+            turnos_por_dia=turnos_por_dia,
+            regenerar_red=regenerar_red,
+        )
+    except Exception as exc:
+        logger.exception("Error inesperado en editar_propuesta_elementos")
+        return {"status": "error", "error_code": "proposal_error", "message": str(exc)}
+
+
+@mcp.tool()
+@_trace_mcp_tool
+def volcar_propuesta_ms_project(
+    propuesta_id: str | None = None,
+    tarea_resumen_padre_id: int | None = None,
+    predecesora_id: int | None = None,
+    tipo_vinculo: str = "FC",
+    retardo_dias: float = 0.0,
+    fecha_inicio: str | None = None,
+    permitir_cobertura_parcial: bool = True,
+    confirmado: bool = False,
+) -> dict[str, Any]:
+    """Vuelca una propuesta revisada de Elementos de Ejecución en Microsoft Project (HITL).
+
+    Con ``confirmado=False`` devuelve vista previa sin modificar el archivo ``.mpp``.
+    Solo con ``confirmado=True`` inserta la jerarquía WBS, duraciones, costes, vínculos
+    y trazabilidad ``[CBS_TRACE:{...}]`` en MS Project.
+
+    Args:
+        propuesta_id: Identificador de la propuesta (omite para usar la activa).
+        tarea_resumen_padre_id: ID opcional de tarea resumen padre en MS Project.
+        predecesora_id: ID opcional de tarea predecesora del bloque completo.
+        tipo_vinculo: Tipo de vínculo (``FC``, ``CC``, ``FF``, ``CF``).
+        retardo_dias: Retardo o adelanto global en días laborables.
+        fecha_inicio: Fecha ISO opcional de arranque del bloque.
+        permitir_cobertura_parcial: Si False bloquea el volcado si cobertura < 99.95%.
+        confirmado: False para vista previa HITL; True para volcar en MS Project.
+    """
+    store = get_proposal_store()
+    prop = store.get_proposal_snapshot(propuesta_id)
+    if prop is None:
+        return {
+            "status": "error",
+            "error_code": "proposal_not_found",
+            "message": (
+                f"No existe la propuesta {propuesta_id!r}."
+                if propuesta_id
+                else "No hay ninguna propuesta activa. Usa primero proponer_elementos_ejecucion."
+            ),
+        }
+
+    plan = prop.get("plan") or {}
+    cfg = prop.get("config") or {}
+    coverage = float(plan.get("cobertura_presupuestaria_pct") or 0.0)
+    if not permitir_cobertura_parcial and coverage < 99.95:
+        return {
+            "status": "error",
+            "error_code": "incomplete_budget_coverage",
+            "message": (
+                f"Volcado bloqueado: cobertura presupuestaria {coverage:.2f}% (< 99.95%). "
+                "Reasigna las partidas pendientes o usa permitir_cobertura_parcial=True."
+            ),
+        }
+
+    try:
+        _eng_link, spa_link = normalize_link_type(tipo_vinculo)
+        wbs_nodes = [
+            WbsImportNodeInput(
+                code=node.get("code"),
+                name=node["name"],
+                task_type=node["task_type"],
+                relative_level=int(node["relative_level"]),
+                duration_days=float(node.get("duration_days") or 0.0),
+                cost=node.get("cost"),
+                notes=node.get("notes"),
+                predecessor_codes=list(node.get("predecessor_codes") or []),
+            )
+            for node in plan.get("nodos_wbs", [])
+        ]
+        (
+            validated_nodes,
+            _validated_eng_link,
+            validated_spa_link,
+            validated_lag,
+            validated_start_date,
+            validated_parent_id,
+            validated_pred_id,
+        ) = validate_wbs_tree_import_request(
+            nodes=wbs_nodes,
+            tarea_resumen_padre_id=tarea_resumen_padre_id,
+            predecesora_id=predecesora_id,
+            tipo_vinculo=spa_link,
+            retardo_dias=retardo_dias,
+            fecha_inicio=fecha_inicio,
+        )
+    except MSProjectAdapterError as exc:
+        return exc.to_error_dict()
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "error_code": "invalid_task_parameters",
+            "message": str(exc),
+        }
+
+    pid = prop["propuesta_id"]
+    ver = prop.get("version", 1)
+    if not confirmado:
+        elementos_all = list(plan.get("elementos", []))
+        cov_warn = (
+            f" AVISO: cobertura parcial ({coverage:.2f}%)."
+            if coverage < 99.95
+            else ""
+        )
+        proposed_action: dict[str, Any] = {
+            "operation": "dump_editable_proposal_to_ms_project",
+            "tool_name": "volcar_propuesta_ms_project",
+            "propuesta_id": pid,
+            "version": ver,
+            "fuente": plan.get("fuente"),
+            "origen_identificador": plan.get("origen_identificador"),
+            "criterio_condensacion": cfg.get("criterio_condensacion"),
+            "modo_red": cfg.get("modo_red"),
+            "total_partidas_alcance_origen": plan.get("total_partidas_alcance_origen"),
+            "total_elementos_ejecucion": plan.get("total_elementos_ejecucion"),
+            "ratio_condensacion": plan.get("ratio_condensacion"),
+            "total_nodos_wbs": plan.get("total_nodos_wbs"),
+            "total_resumenes": plan.get("total_resumenes"),
+            "total_hitos": plan.get("total_hitos"),
+            "bac_total_con_ci": plan.get("bac_total_con_ci"),
+            "cobertura_presupuestaria_pct": coverage,
+            "duracion_estimada_red_dias": plan.get("duracion_estimada_red_dias"),
+            "tipo_vinculo": validated_spa_link,
+            "retardo_dias": validated_lag,
+            "tarea_resumen_padre_id": validated_parent_id,
+            "predecesora_id": validated_pred_id,
+            "fecha_inicio": validated_start_date,
+            "elementos_vista_previa": elementos_all[:50],
+            "vista_previa_truncada": len(elementos_all) > 50,
+        }
+        if coverage < 99.95:
+            proposed_action["aviso_cobertura"] = (
+                f"Cobertura parcial ({coverage:.2f}%): existen partidas sin asignar."
+            )
+        return {
+            "status": "pending_confirmation",
+            "requires_user_confirmation": True,
+            "proposed_action": proposed_action,
+            "message": (
+                f"Confirmación requerida antes de modificar Microsoft Project: se volcará la "
+                f"propuesta {pid} (v{ver}) con {plan.get('total_elementos_ejecucion')} Elemento(s) de "
+                f"Ejecución ({plan.get('total_partidas_alcance_origen')} partidas, ratio "
+                f"{plan.get('ratio_condensacion')}x), BAC {round(float(plan.get('bac_total_con_ci') or 0.0), 2)} EUR "
+                f"(cobertura {coverage}%) y duración estimada {plan.get('duracion_estimada_red_dias')} días.{cov_warn}"
+            ),
+            "next_step": (
+                "Solicita confirmación al usuario y vuelve a invocar "
+                "volcar_propuesta_ms_project con confirmado=True."
+            ),
+        }
+
+    try:
+        adapter = get_project_adapter()
+        eff_vincular_seq = bool(
+            cfg.get("vincular_elementos_secuencialmente", True)
+            and str(cfg.get("modo_red") or "auto").strip().lower() != "ninguna"
+        )
+        result = adapter.import_wbs_tree(
+            nodes=validated_nodes,
+            tarea_resumen_padre_id=validated_parent_id,
+            predecesora_id=validated_pred_id,
+            vincular_secuencialmente=eff_vincular_seq,
+            tipo_vinculo=validated_spa_link,
+            retardo_dias=validated_lag,
+            fecha_inicio=validated_start_date,
+        )
+        payload = result.model_dump(mode="json")
+        meta = {
+            "propuesta_id": pid,
+            "version": ver,
+            "fuente": plan.get("fuente"),
+            "origen_identificador": plan.get("origen_identificador"),
+            "criterio_condensacion": cfg.get("criterio_condensacion"),
+            "modo_red": cfg.get("modo_red"),
+            "total_partidas_alcance_origen": plan.get("total_partidas_alcance_origen"),
+            "total_elementos_ejecucion": plan.get("total_elementos_ejecucion"),
+            "ratio_condensacion": plan.get("ratio_condensacion"),
+            "bac_total_con_ci": plan.get("bac_total_con_ci"),
+            "cobertura_presupuestaria_pct": coverage,
+            "duracion_estimada_red_dias": plan.get("duracion_estimada_red_dias"),
+        }
+        payload["cbs_condensation_plan"] = meta
+        payload["propuesta_volcada"] = meta
+        store.record_dump_result(
+            pid,
+            {
+                "root_task_id": payload.get("root_task_id"),
+                "operational_tasks_created": payload.get("operational_tasks_created"),
+                "summary_tasks_created": payload.get("summary_tasks_created"),
+                "milestones_created": payload.get("milestones_created"),
+            },
+        )
+        return payload
+    except MSProjectAdapterError as exc:
+        logger.warning("Error controlado de MS Project en volcar_propuesta_ms_project: %s", exc.message)
+        return exc.to_error_dict()
+    except Exception as exc:
+        logger.exception("Error inesperado en volcar_propuesta_ms_project")
         return {
             "status": "error",
             "error_code": "unexpected_msproject_error",

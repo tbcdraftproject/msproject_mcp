@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +39,7 @@ from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from msproject_mcp import configure_stderr_logging
+from msproject_mcp.bc3_parser import parse_bc3_file
 from msproject_mcp.gemini_client import (
     DEFAULT_GEMINI_MODEL,
     ContextCacheManager,
@@ -197,6 +200,28 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "tipo_vinculo": "FC",
         "produccion_diaria_eur": 5000.0,
         "num_equipos": 1.0,
+        "confirmado": False,
+    },
+    "proponer_elementos_ejecucion": {
+        "hoja": "PBL ",
+        "criterio_condensacion": "subcapitulos_y_lotes",
+        "modo_red": "constructiva",
+        "aplicar_criterio_ingenieril": True,
+        "relacion_interna": "paralelo",
+        "produccion_diaria_eur": 5000.0,
+    },
+    "consultar_propuesta_elementos": {
+        "limite": 50,
+        "solo_cuestionables": False,
+    },
+    "editar_propuesta_elementos": {
+        "accion": "renombrar",
+        "codigo_elemento": "EE-01",
+        "nuevo_nombre": "Nuevo nombre del elemento",
+    },
+    "volcar_propuesta_ms_project": {
+        "tipo_vinculo": "FC",
+        "permitir_cobertura_parcial": True,
         "confirmado": False,
     },
 }
@@ -842,6 +867,193 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     .pill-ok { color: var(--ok); font-weight: 600; }
     .pill-err { color: var(--err); font-weight: 600; }
     .pill-warn { color: var(--warn); font-weight: 600; }
+
+    /* Vista Propuesta BC3 -> EE */
+    #proposalView {
+      display: none;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    #proposalView.active { display: flex; }
+    .prop-toolbar {
+      padding: 10px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      font-size: 0.82rem;
+    }
+    .prop-toolbar label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--muted);
+    }
+    .prop-toolbar input[type="number"] {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 0.82rem;
+      width: 72px;
+    }
+    .prop-kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+      padding: 10px 16px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .kpi-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+    }
+    .kpi-label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-val { font-size: 1rem; font-weight: 700; margin-top: 2px; color: var(--text); }
+    .prop-alerts {
+      padding: 8px 16px;
+      background: #271f0f;
+      border-bottom: 1px solid #78350f;
+      font-size: 0.81rem;
+      color: #fde68a;
+    }
+    .prop-alerts.hidden { display: none; }
+    .prop-alerts ul { margin: 6px 0 0; padding-left: 18px; max-height: 110px; overflow-y: auto; }
+    .prop-status-bar {
+      padding: 6px 16px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.8rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .prop-workspace {
+      display: grid;
+      grid-template-columns: minmax(420px, 1.3fr) minmax(340px, 1fr);
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .prop-table-pane {
+      overflow: auto;
+      border-right: 1px solid var(--border);
+      padding: 10px 14px;
+    }
+    .prop-detail-pane {
+      overflow: auto;
+      padding: 12px 16px;
+      background: var(--panel-alt);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    table.prop-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.79rem;
+    }
+    table.prop-table th, table.prop-table td {
+      border-bottom: 1px solid var(--border);
+      padding: 6px 6px;
+      text-align: left;
+      vertical-align: middle;
+    }
+    table.prop-table th {
+      position: sticky;
+      top: 0;
+      background: var(--panel);
+      color: var(--muted);
+      font-weight: 600;
+      z-index: 1;
+    }
+    table.prop-table tr.selected-row { background: #1e3a5f; }
+    table.prop-table tr.alert-row { border-left: 3px solid var(--warn); }
+    .alert-pill {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 0.68rem;
+      background: #78350f;
+      color: #fde68a;
+      margin-left: 3px;
+    }
+    .mini-btn {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 3px 7px;
+      font-size: 0.74rem;
+      cursor: pointer;
+    }
+    .mini-btn:hover { border-color: var(--accent); }
+    .mini-btn.danger { background: #7f1d1d; border-color: #991b1b; color: #fee2e2; }
+    .prop-form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      font-size: 0.8rem;
+    }
+    .prop-form-grid label {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      color: var(--muted);
+    }
+    .prop-form-grid input, .prop-form-grid select, .prop-form-grid textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 7px;
+      font-size: 0.8rem;
+      width: 100%;
+    }
+    .prop-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .prop-box h3, .prop-box h4 { margin: 0 0 6px; font-size: 0.86rem; color: var(--accent); }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      max-width: 680px;
+      width: 100%;
+      max-height: 88vh;
+      overflow: auto;
+      padding: 18px;
+    }
+    .modal-card h3 { margin: 0 0 8px; font-size: 1rem; color: #fde68a; }
+    .modal-card pre { max-height: 220px; overflow: auto; background: var(--panel-alt); padding: 8px; border-radius: 6px; font-size: 0.76rem; }
+    @media (max-width: 980px) {
+      .prop-workspace { grid-template-columns: 1fr; }
+      .prop-table-pane { border-right: none; border-bottom: 1px solid var(--border); max-height: 46vh; }
+    }
     @media (max-width: 820px) {
       #inspectorView.active { grid-template-columns: 1fr; }
       aside { border-right: none; border-bottom: 1px solid var(--border); }
@@ -854,6 +1066,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <h1>MSProject_Gemini_Bridge</h1>
       <div class="tabs">
         <button id="tabChatBtn" class="tab-btn active" onclick="switchTab('chat')">💬 Chat en Lenguaje Natural</button>
+        <button id="tabProposalBtn" class="tab-btn" onclick="switchTab('proposal')">📋 Propuesta BC3 → EE</button>
         <button id="tabInspectorBtn" class="tab-btn" onclick="switchTab('inspector')">🛠️ Inspector Técnico MCP</button>
       </div>
     </div>
@@ -899,6 +1112,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button class="chip-btn" onclick="useSuggestion('Crea el recurso Retroexcavadora CAT a 65 EUR/h en el grupo Maquinaria y asígnalo a la tarea 3 con 1 unidad.')">🛠️ Crear y asignar equipo</button>
       <button class="chip-btn" onclick="useSuggestion('Explora los capítulos del presupuesto Excel BC3 y vuelca el subcapítulo 01.02 Demoliciones de la hoja PBL a Microsoft Project manteniendo su estructura e hito final.')">📥 Volcar capítulo BC3 → Project</button>
       <button class="chip-btn" onclick="useSuggestion('Condensa el capítulo 02.02.01 (Puente sobre el río Dílar) de la hoja PBL en Elementos de Ejecución por subcapítulos con cálculo paralelo (max) y muestra primero la vista previa.')">🧱 Condensar CBS → Elementos de Ejecución</button>
+      <button class="chip-btn" onclick="useSuggestion('Crea una propuesta editable de Elementos de Ejecución desde el presupuesto actual (criterio subcapitulos_y_lotes, red constructiva) y muéstrame las observaciones cuestionables para revisarla antes de volcar a MS Project.')">📋 Proponer y revisar EE editables</button>
     </div>
 
     <div id="chatMessages" class="chat-messages">
@@ -916,6 +1130,124 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button id="sendBtn" class="primary" onclick="sendChatMessage()">Enviar</button>
     </div>
   </section>
+
+  <section id="proposalView">
+    <div class="prop-toolbar">
+      <input id="bc3FileInput" type="file" accept=".bc3,.BC3" style="display:none" onchange="uploadBc3File(event)" />
+      <button class="secondary" onclick="document.getElementById('bc3FileInput').click()">📂 Subir .bc3</button>
+      <input id="propRutaBc3" type="text" placeholder="Ruta .bc3 (vacío = Excel)" style="width:220px;" />
+      <input id="propHoja" type="text" value="PBL " placeholder="Hoja Excel" style="width:90px;" title="Hoja Excel si no se indica .bc3" />
+      <input id="propCapitulo" type="text" placeholder="Cap. opcional" style="width:90px;" title="Ej: 02.02.01" />
+      <select id="propCriterio" title="Criterio de condensación">
+        <option value="subcapitulos_y_lotes" selected>subcapitulos_y_lotes</option>
+        <option value="subcapitulos">subcapitulos</option>
+        <option value="lotes_subcontrata">lotes_subcontrata</option>
+        <option value="sistemas_constructivos">sistemas_constructivos</option>
+        <option value="zonificacion">zonificacion</option>
+      </select>
+      <select id="propModoRed" title="Modo de red">
+        <option value="constructiva" selected>constructiva</option>
+        <option value="secuencial">secuencial</option>
+        <option value="ninguna">ninguna</option>
+      </select>
+      <label>Líneas <input id="propObjLineas" type="number" min="5" placeholder="auto" /></label>
+      <label>Plazo (m) <input id="propPlazoMeses" type="number" min="1" step="0.5" placeholder="auto" /></label>
+      <label title="Hamacas LOE, banco de rendimientos y cuadrillas automáticas"><input id="propCriterioIng" type="checkbox" checked /> Ing.</label>
+      <button class="primary" onclick="generateProposal()">⚡ Generar Propuesta</button>
+      <span style="flex:1;"></span>
+      <select id="propSelect" onchange="selectActiveProposal(this.value)" title="Propuesta activa" style="min-width:130px;"></select>
+      <button class="secondary" onclick="refreshProposalList(true)" title="Actualizar">🔄</button>
+      <button id="propUndoBtn" class="secondary" onclick="undoProposalEdit()" disabled title="Deshacer último cambio">↩️ Deshacer</button>
+    </div>
+
+    <div class="prop-kpis">
+      <div class="kpi-card"><div class="kpi-label">Propuesta / Versión</div><div id="kpiPropId" class="kpi-val">—</div></div>
+      <div class="kpi-card"><div class="kpi-label">Partidas → EE (Ratio)</div><div id="kpiRatio" class="kpi-val">—</div></div>
+      <div class="kpi-card"><div class="kpi-label">BAC c/CI · Cobertura</div><div id="kpiBac" class="kpi-val">—</div></div>
+      <div class="kpi-card"><div class="kpi-label">Plazo Red</div><div id="kpiDur" class="kpi-val">—</div></div>
+      <div class="kpi-card"><div class="kpi-label">Cuestionamientos</div><div id="kpiAlerts" class="kpi-val">—</div></div>
+    </div>
+
+    <div id="propAlertsBanner" class="prop-alerts hidden">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong id="propAlertsTitle">Observaciones cuestionables</strong>
+        <button class="mini-btn" onclick="togglePropAlertsBody()">Mostrar / ocultar</button>
+      </div>
+      <div id="propAlertsBody"></div>
+    </div>
+
+    <div class="prop-toolbar" style="background:var(--panel-alt);">
+      <input id="propFilterText" type="text" placeholder="Filtrar código, nombre o partida..." style="width:200px;" oninput="renderProposalTable()" />
+      <select id="propFilterCap" onchange="applyProposalServerFilter()" style="min-width:110px;">
+        <option value="">Todos los cap.</option>
+      </select>
+      <label><input id="propFilterOnlyAlerts" type="checkbox" onchange="renderProposalTable()" /> Solo cuestionables</label>
+      <button class="secondary" onclick="mergeSelectedElements()">🔗 Fusionar seleccionados</button>
+      <button class="secondary" onclick="promptCreateElement()">➕ Nuevo EE</button>
+      <button class="secondary" onclick="regenerateProposalNetwork()">🕸️ Regenerar Red</button>
+      <span style="flex:1;"></span>
+      <button class="approve" onclick="openDumpProposalModal()">🚀 Volcar a MS Project...</button>
+    </div>
+
+    <div class="prop-status-bar">
+      <span id="propStatusMsg" style="color:var(--muted);">Sube un archivo .bc3 o pulsa "Generar Propuesta" sobre la hoja Excel actual.</span>
+      <span id="propPaginationInfo" style="color:var(--muted);"></span>
+    </div>
+
+    <div class="prop-workspace">
+      <div class="prop-table-pane">
+        <table class="prop-table">
+          <thead>
+            <tr>
+              <th style="width:26px;"><input id="propCheckAll" type="checkbox" onchange="toggleAllProposalRows(this.checked)" /></th>
+              <th>Código</th>
+              <th>Cap.</th>
+              <th>Nombre</th>
+              <th>Part.</th>
+              <th>Rel.</th>
+              <th>Dur (d)</th>
+              <th>BAC (EUR)</th>
+              <th>Pred.</th>
+              <th>Acciones</th>
+            </tr>
+          </thead>
+          <tbody id="propTableBody">
+            <tr><td colspan="10" style="color:var(--muted);padding:18px;text-align:center;">Sin propuesta cargada todavía.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="propDetailPane" class="prop-detail-pane">
+        <div class="prop-box">
+          <h3>Detalle y edición del Elemento</h3>
+          <p style="margin:0;color:var(--muted);font-size:0.82rem;">Pulsa <strong>🔎 Detalle</strong> en una fila para inspeccionar su justificación ingenieril, contrafactual MAX vs SUM y editar partidas o cuadrillas.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="dumpModal" class="modal-backdrop">
+    <div class="modal-card">
+      <h3>Confirmación HITL: Volcar propuesta a Microsoft Project</h3>
+      <p id="dumpPreviewSummary" style="font-size:0.86rem;color:#fef3c7;margin:0 0 10px;"></p>
+      <div class="prop-form-grid" style="margin-bottom:10px;">
+        <label>Fecha inicio (ISO opcional)<input id="dumpFechaInicio" type="text" placeholder="Ej: 2027-01-11" /></label>
+        <label>Tarea resumen padre ID<input id="dumpParentId" type="number" placeholder="Raíz" /></label>
+        <label>Predecesora ID global<input id="dumpPredId" type="number" placeholder="Ninguna" /></label>
+        <label>Tipo vínculo global<select id="dumpTipoVinculo"><option value="FC">FC</option><option value="CC">CC</option><option value="FF">FF</option><option value="CF">CF</option></select></label>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <button class="secondary" onclick="refreshDumpPreview()">🔄 Recalcular vista previa</button>
+        <button id="confirmDumpBtn" class="approve" onclick="confirmDumpProposal()" disabled>✅ Confirmar y Volcar en Microsoft Project</button>
+        <button class="danger" onclick="closeDumpProposalModal()">Cancelar</button>
+      </div>
+      <details>
+        <summary style="cursor:pointer;color:var(--accent);font-size:0.8rem;">Ver JSON técnico de vista previa</summary>
+        <pre id="dumpPreviewJson">{}</pre>
+      </details>
+      <div id="dumpResultMsg" style="margin-top:10px;font-size:0.84rem;"></div>
+    </div>
+  </div>
 
   <section id="inspectorView">
     <aside>
@@ -964,19 +1296,19 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
 
     function switchTab(tab) {
       const chatView = document.getElementById("chatView");
+      const propView = document.getElementById("proposalView");
       const inspView = document.getElementById("inspectorView");
       const tabChatBtn = document.getElementById("tabChatBtn");
+      const tabPropBtn = document.getElementById("tabProposalBtn");
       const tabInspBtn = document.getElementById("tabInspectorBtn");
-      if (tab === "chat") {
-        chatView.style.display = "flex";
-        inspView.classList.remove("active");
-        tabChatBtn.classList.add("active");
-        tabInspBtn.classList.remove("active");
-      } else {
-        chatView.style.display = "none";
-        inspView.classList.add("active");
-        tabChatBtn.classList.remove("active");
-        tabInspBtn.classList.add("active");
+      chatView.style.display = tab === "chat" ? "flex" : "none";
+      propView.classList.toggle("active", tab === "proposal");
+      inspView.classList.toggle("active", tab === "inspector");
+      tabChatBtn.classList.toggle("active", tab === "chat");
+      tabPropBtn.classList.toggle("active", tab === "proposal");
+      tabInspBtn.classList.toggle("active", tab === "inspector");
+      if (tab === "proposal") {
+        refreshProposalList(false);
       }
     }
 
@@ -985,7 +1317,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     function renderSimpleMarkdown(text) {
@@ -1224,11 +1557,12 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           } else if (typeof out.links_processed === "number") {
             summaryText = `Vínculos procesados en MS Project: ${out.links_processed} operación(es)`;
           } else if (typeof out.operational_tasks_created === "number") {
-            const cond = out.cbs_condensation_plan;
+            const cond = out.cbs_condensation_plan || out.propuesta_volcada;
             const ratioTxt = cond
               ? ` | Condensación: ${cond.total_partidas_alcance_origen} partidas → ${cond.total_elementos_ejecucion} EE (${cond.ratio_condensacion}x)`
               : "";
-            summaryText = `Volcado CBS/WBS completado en MS Project (ID ${out.root_task_id}): ${out.root_name || ""} [${out.summary_tasks_created ?? 0} resumen(es), ${out.operational_tasks_created} operativa(s), ${out.milestones_created ?? 0} hito(s)]${ratioTxt}`;
+            const propTxt = cond && cond.propuesta_id ? ` [Propuesta ${cond.propuesta_id} v${cond.version || 1}]` : "";
+            summaryText = `Volcado CBS/WBS completado en MS Project (ID ${out.root_task_id}): ${out.root_name || ""} [${out.summary_tasks_created ?? 0} resumen(es), ${out.operational_tasks_created} operativa(s), ${out.milestones_created ?? 0} hito(s)]${ratioTxt}${propTxt}`;
           } else if (Array.isArray(out.assignments) || Array.isArray(out.resources)) {
             const resNew = out.resources_created_count ?? 0;
             const asgNew = out.assignments_created_count ?? 0;
@@ -1668,6 +2002,704 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    /* === Flujo Interactivo: Propuesta BC3 -> Elementos de Ejecución === */
+    let propState = {
+      activeId: null,
+      summary: null,
+      elements: [],
+      selectedCode: null,
+      selectedDetail: null,
+      checkedCodes: new Set(),
+      alertsOpen: true,
+    };
+
+    function setPropStatus(msg, kind) {
+      const el = document.getElementById("propStatusMsg");
+      if (!el) return;
+      el.textContent = msg;
+      el.style.color = kind === "err" ? "#f87171" : (kind === "ok" ? "#4ade80" : (kind === "warn" ? "#fde68a" : "#94a3b8"));
+    }
+
+    async function callMcpTool(name, args) {
+      const res = await fetch("/api/call-tool", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, arguments: args || {} }),
+      });
+      const payload = await res.json();
+      if (payload.status !== "ok") {
+        return { status: "error", message: payload.message || "Error HTTP llamando a tool MCP." };
+      }
+      return payload.output !== undefined ? payload.output : payload;
+    }
+
+    async function uploadBc3File(ev) {
+      const file = ev && ev.target && ev.target.files ? ev.target.files[0] : null;
+      if (!file) return;
+      setPropStatus(`Subiendo y validando ${file.name}...`, "info");
+      try {
+        const res = await fetch(`/api/propuesta/upload-bc3?filename=${encodeURIComponent(file.name)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream", "X-Filename": file.name },
+          body: file,
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          setPropStatus(`Error subiendo .bc3: ${data.message || "archivo inválido"}`, "err");
+          return;
+        }
+        document.getElementById("propRutaBc3").value = data.ruta_bc3;
+        setPropStatus(`BC3 validado: ${data.source_name} (${data.total_capitulos} cap., ${data.total_partidas} partidas, ${Number(data.total_con_ci || 0).toLocaleString("es-ES", { minimumFractionDigits: 2 })} EUR c/CI). Pulsa "Generar Propuesta".`, "ok");
+      } catch (err) {
+        setPropStatus(`Error de red subiendo .bc3: ${String(err)}`, "err");
+      } finally {
+        ev.target.value = "";
+      }
+    }
+
+    async function generateProposal() {
+      const rutaBc3 = document.getElementById("propRutaBc3").value.trim();
+      const hoja = document.getElementById("propHoja").value.trim();
+      const cap = document.getElementById("propCapitulo").value.trim();
+      const crit = document.getElementById("propCriterio").value;
+      const modoRed = document.getElementById("propModoRed").value;
+      const objLineasRaw = document.getElementById("propObjLineas").value.trim();
+      const plazoRaw = document.getElementById("propPlazoMeses").value.trim();
+      const ing = document.getElementById("propCriterioIng").checked;
+
+      const args = {
+        criterio_condensacion: crit,
+        modo_red: modoRed,
+        aplicar_criterio_ingenieril: ing,
+      };
+      if (rutaBc3) args.ruta_bc3 = rutaBc3;
+      else if (hoja) args.hoja = hoja;
+      if (cap) args.codigo_capitulo = cap;
+      if (objLineasRaw) args.objetivo_lineas = parseInt(objLineasRaw, 10);
+      if (plazoRaw) args.plazo_objetivo_meses = parseFloat(plazoRaw);
+
+      setPropStatus("Generando propuesta determinista en formualizer...", "info");
+      const out = await callMcpTool("proponer_elementos_ejecucion", args);
+      if (out.status !== "ok") {
+        setPropStatus(`Error generando propuesta: ${out.message || out.mensaje || JSON.stringify(out)}`, "err");
+        return;
+      }
+      propState.activeId = out.propuesta_id;
+      propState.selectedCode = null;
+      propState.selectedDetail = null;
+      propState.checkedCodes.clear();
+      setPropStatus(`Propuesta ${out.propuesta_id} v${out.version} generada (${out.total_elementos_ejecucion} EE, ${out.cobertura_presupuestaria_pct}% cobertura).`, "ok");
+      await refreshProposalList(false, out.propuesta_id);
+      await loadProposalSummary(out.propuesta_id);
+    }
+
+    async function refreshProposalList(reloadActive, forceId) {
+      const out = await callMcpTool("consultar_propuesta_elementos", { listar_propuestas: true });
+      if (out.status !== "ok") {
+        return;
+      }
+      const sel = document.getElementById("propSelect");
+      sel.innerHTML = "";
+      const list = Array.isArray(out.propuestas) ? out.propuestas : [];
+      if (list.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "(Sin propuestas)";
+        sel.appendChild(opt);
+        return;
+      }
+      const targetId = forceId || propState.activeId || out.propuesta_activa_id || list[list.length - 1].propuesta_id;
+      for (const p of list) {
+        const opt = document.createElement("option");
+        opt.value = p.propuesta_id;
+        opt.textContent = `${p.propuesta_id} (v${p.version} · ${p.total_elementos_ejecucion} EE)`;
+        if (p.propuesta_id === targetId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      propState.activeId = targetId;
+      if (reloadActive || !propState.summary || propState.summary.propuesta_id !== targetId) {
+        await loadProposalSummary(targetId);
+      }
+    }
+
+    async function selectActiveProposal(pid) {
+      if (!pid) return;
+      propState.activeId = pid;
+      propState.selectedCode = null;
+      propState.selectedDetail = null;
+      propState.checkedCodes.clear();
+      await loadProposalSummary(pid);
+    }
+
+    async function applyProposalServerFilter() {
+      if (!propState.activeId) return;
+      await loadProposalSummary(propState.activeId);
+    }
+
+    async function loadProposalSummary(pid) {
+      const cap = document.getElementById("propFilterCap").value || null;
+      const args = { propuesta_id: pid, limite: 500 };
+      if (cap) args.capitulo = cap;
+      const out = await callMcpTool("consultar_propuesta_elementos", args);
+      if (out.status !== "ok") {
+        setPropStatus(`Error consultando propuesta: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      applyProposalSummary(out);
+    }
+
+    function applyProposalSummary(out) {
+      propState.summary = out;
+      propState.activeId = out.propuesta_id;
+      propState.elements = Array.isArray(out.elementos_vista_previa) ? out.elementos_vista_previa : [];
+      document.getElementById("kpiPropId").textContent = `${out.propuesta_id} · v${out.version}`;
+      document.getElementById("kpiRatio").textContent = `${out.total_partidas_alcance_origen} → ${out.total_elementos_ejecucion} (${out.ratio_condensacion}x)`;
+      const cov = Number(out.cobertura_presupuestaria_pct ?? 0);
+      const bacStr = Number(out.bac_total_con_ci || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 });
+      const kpiBac = document.getElementById("kpiBac");
+      kpiBac.textContent = `${bacStr} € · ${cov.toFixed(1)}%`;
+      kpiBac.style.color = cov >= 99.9 ? "#4ade80" : "#fbbf24";
+      document.getElementById("kpiDur").textContent = `${out.duracion_estimada_red_dias} d (${out.duracion_estimada_meses} m)`;
+      document.getElementById("kpiAlerts").textContent = `${out.total_observaciones_cuestionables ?? 0} alerta(s) · ${out.partidas_sin_asignar_count ?? 0} s/a`;
+      document.getElementById("propUndoBtn").disabled = !out.puede_deshacer;
+      document.getElementById("propPaginationInfo").textContent = `Mostrando ${propState.elements.length} de ${out.total_filtrados ?? propState.elements.length} EE`;
+
+      const selCap = document.getElementById("propFilterCap");
+      const prevCap = selCap.value;
+      const caps = Array.isArray(out.capitulos_disponibles) ? out.capitulos_disponibles : [];
+      selCap.innerHTML = "<option value=''>Todos los cap.</option>";
+      for (const c of caps) {
+        const opt = document.createElement("option");
+        opt.value = c;
+        opt.textContent = c;
+        if (c === prevCap) opt.selected = true;
+        selCap.appendChild(opt);
+      }
+
+      renderProposalAlerts(out);
+      renderProposalTable();
+    }
+
+    function togglePropAlertsBody() {
+      propState.alertsOpen = !propState.alertsOpen;
+      document.getElementById("propAlertsBody").style.display = propState.alertsOpen ? "block" : "none";
+    }
+
+    function renderProposalAlerts(out) {
+      const banner = document.getElementById("propAlertsBanner");
+      const title = document.getElementById("propAlertsTitle");
+      const body = document.getElementById("propAlertsBody");
+      const obs = Array.isArray(out.observaciones_cuestionables) ? out.observaciones_cuestionables : [];
+      const unas = Array.isArray(out.partidas_sin_asignar_vista_previa) ? out.partidas_sin_asignar_vista_previa : [];
+      if (obs.length === 0 && unas.length === 0) {
+        banner.classList.add("hidden");
+        return;
+      }
+      banner.classList.remove("hidden");
+      title.textContent = `Cuestionamientos detectados (${out.total_observaciones_cuestionables ?? obs.length}) · Partidas sin asignar (${out.partidas_sin_asignar_count ?? unas.length})`;
+      let html = "<ul>";
+      for (const o of obs.slice(0, 12)) {
+        const btn = o.codigo_elemento
+          ? ` <button class='mini-btn' onclick="inspectElement('${escapeHtml(o.codigo_elemento)}')">Ver</button> <button class='mini-btn' onclick="questionElementInChat('${escapeHtml(o.codigo_elemento)}')">💬 Cuestionar</button>`
+          : "";
+        html += `<li><strong>[${escapeHtml(o.severidad || "info")}]</strong> ${escapeHtml(o.mensaje || "")}${btn}</li>`;
+      }
+      if (unas.length > 0) {
+        html += `<li><strong>Partidas pendientes:</strong> ${unas.slice(0, 6).map(u => `${escapeHtml(u.codigo)} (#${u.orden}, ${Math.round((u.factor_pendiente || 0) * 100)}%)`).join(", ")}${unas.length > 6 ? "…" : ""}</li>`;
+      }
+      html += "</ul>";
+      body.innerHTML = html;
+      body.style.display = propState.alertsOpen ? "block" : "none";
+    }
+
+    function toggleAllProposalRows(checked) {
+      propState.checkedCodes.clear();
+      if (checked) {
+        for (const el of getFilteredProposalElements()) {
+          propState.checkedCodes.add(el.codigo_elemento);
+        }
+      }
+      renderProposalTable();
+    }
+
+    function toggleProposalRow(code, checked) {
+      if (checked) propState.checkedCodes.add(code);
+      else propState.checkedCodes.delete(code);
+    }
+
+    function getFilteredProposalElements() {
+      const q = (document.getElementById("propFilterText").value || "").trim().toLowerCase();
+      const onlyAlerts = document.getElementById("propFilterOnlyAlerts").checked;
+      return propState.elements.filter(el => {
+        if (onlyAlerts && (!el.alertas || el.alertas.length === 0)) return false;
+        if (!q) return true;
+        const hay = `${el.codigo_elemento || ""} ${el.nombre_tarea || ""} ${el.subcontrata_o_lote || ""} ${el.partida_conductora_codigo || ""}`.toLowerCase();
+        return hay.includes(q);
+      });
+    }
+
+    function renderProposalTable() {
+      const tbody = document.getElementById("propTableBody");
+      const rows = getFilteredProposalElements();
+      if (rows.length === 0) {
+        tbody.innerHTML = "<tr><td colspan='10' style='color:var(--muted);padding:16px;text-align:center;'>No hay elementos que coincidan con el filtro.</td></tr>";
+        return;
+      }
+      let html = "";
+      for (const el of rows) {
+        const c = el.codigo_elemento || "";
+        const cEsc = escapeHtml(c);
+        const isSel = propState.selectedCode === c;
+        const hasAlert = Array.isArray(el.alertas) && el.alertas.length > 0;
+        const cls = (isSel ? "selected-row " : "") + (hasAlert ? "alert-row" : "");
+        const chk = propState.checkedCodes.has(c) ? "checked" : "";
+        const relLbl = el.relacion_interna === "secuencial" ? "SUM" : "MAX";
+        const alertsHtml = hasAlert ? `<span class='alert-pill'>${el.alertas.length}</span>` : "";
+        const preds = (el.predecesoras_internas || []).join(", ");
+        html += `<tr class='${cls}'>
+          <td><input type='checkbox' ${chk} onchange="toggleProposalRow('${cEsc}', this.checked)" /></td>
+          <td><strong>${cEsc}</strong>${alertsHtml}</td>
+          <td>${escapeHtml(el.capitulo_origen_wbs || el.capitulo_padre_wbs || "")}</td>
+          <td>${escapeHtml(el.nombre_tarea || "")}</td>
+          <td>${el.num_partidas_condensadas ?? 0}<br/><span style='color:var(--muted);font-size:0.7rem;'>${escapeHtml(el.partida_conductora_codigo || "")}</span></td>
+          <td>${relLbl}</td>
+          <td>${el.duracion_dias ?? 0}</td>
+          <td>${Number(el.bac_coste_con_ci || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })}</td>
+          <td style='font-size:0.72rem;color:var(--muted);max-width:110px;word-break:break-word;'>${escapeHtml(preds)}</td>
+          <td style='white-space:nowrap;'>
+            <button class='mini-btn' onclick="inspectElement('${cEsc}')" title='Inspeccionar y editar'>🔎</button>
+            <button class='mini-btn' onclick="questionElementInChat('${cEsc}')" title='Cuestionar en Chat Gemini'>💬</button>
+            <button class='mini-btn danger' onclick="deleteProposalElement('${cEsc}')" title='Eliminar EE'>🗑️</button>
+          </td>
+        </tr>`;
+      }
+      tbody.innerHTML = html;
+    }
+
+    async function inspectElement(code) {
+      if (!propState.activeId) return;
+      propState.selectedCode = code;
+      renderProposalTable();
+      const out = await callMcpTool("consultar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        codigo_elemento: code,
+      });
+      if (out.status !== "ok") {
+        setPropStatus(`Error inspeccionando ${code}: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      propState.selectedDetail = out;
+      renderElementDetailPane(out);
+    }
+
+    function renderElementDetailPane(data) {
+      const pane = document.getElementById("propDetailPane");
+      const el = data.elemento || {};
+      const ov = data.overrides_usuario || {};
+      const just = data.justificacion_ingenieril || {};
+      const code = el.codigo_elemento || "";
+      const cEsc = escapeHtml(code);
+      const dets = Array.isArray(el.partidas_detalle) ? el.partidas_detalle : [];
+      const otherOptions = propState.elements
+        .filter(x => x.codigo_elemento !== code)
+        .map(x => `<option value='${escapeHtml(x.codigo_elemento)}'>${escapeHtml(x.codigo_elemento)} — ${escapeHtml((x.nombre_tarea || "").slice(0, 36))}</option>`)
+        .join("");
+
+      const predsStr = (el.predecesoras_internas || []).join(", ");
+      const succsStr = (just.sucesoras_internas || []).join(", ") || "Ninguna";
+      const asigsByOrd = {};
+      for (const a of (ov.asignaciones_partidas || [])) {
+        if (a.orden != null) asigsByOrd[String(a.orden)] = a;
+      }
+
+      let partRows = "";
+      for (const d of dets) {
+        const ordVal = d.orden_origen != null ? String(d.orden_origen) : "";
+        const asigOv = ordVal ? asigsByOrd[ordVal] : null;
+        const rVal = asigOv && asigOv.rendimiento != null ? asigOv.rendimiento : "";
+        const eVal = asigOv && asigOv.num_equipos != null ? asigOv.num_equipos : "";
+        const keyTok = ordVal ? `#${ordVal}` : d.codigo;
+        partRows += `<tr>
+          <td><input type='checkbox' class='part-chk' data-orden='${escapeHtml(ordVal)}' data-code='${escapeHtml(d.codigo)}' /></td>
+          <td><strong>${escapeHtml(d.codigo)}</strong><br/><span style='color:var(--muted);font-size:0.68rem;'>#${escapeHtml(ordVal)} · ${escapeHtml(d.unidad || "")}</span></td>
+          <td style='font-size:0.74rem;'>${escapeHtml((d.resumen || "").slice(0, 56))}</td>
+          <td>${Math.round((d.factor_asignado || 1) * 100)}%</td>
+          <td>${d.duracion_individual_dias ?? 0}d<br/><span style='color:var(--muted);font-size:0.68rem;'>${escapeHtml(d.modo_duracion_componente || "")}</span></td>
+          <td><input type='number' step='0.1' class='part-rend' data-key='${escapeHtml(keyTok)}' value='${rVal}' placeholder='${d.rendimiento_aplicado ?? ""}' style='width:58px;' /></td>
+          <td><input type='number' step='0.5' class='part-eq' data-key='${escapeHtml(keyTok)}' value='${eVal}' placeholder='${d.num_equipos ?? 1}' style='width:48px;' /></td>
+        </tr>`;
+      }
+
+      pane.innerHTML = `
+        <div class='prop-box'>
+          <div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>
+            <h3>${cEsc} · ${escapeHtml(el.nombre_tarea || "")}</h3>
+            <button class='mini-btn' onclick="questionElementInChat('${cEsc}')">💬 Cuestionar en Chat</button>
+          </div>
+          <p style='font-size:0.79rem;color:#cbd5e1;margin:4px 0;'>${escapeHtml(just.justificacion_texto || "")}</p>
+          <p style='font-size:0.75rem;color:var(--muted);margin:2px 0 0;'>
+            Contrafactual → <strong>Paralelo (MAX):</strong> ${just.duracion_si_paralelo_dias ?? 0}d ·
+            <strong>Secuencial (SUM):</strong> ${just.duracion_si_secuencial_dias ?? 0}d ·
+            <strong>Sucesoras:</strong> ${escapeHtml(succsStr)}
+          </p>
+        </div>
+
+        <div class='prop-box'>
+          <h4>Editar Elemento de Ejecución</h4>
+          <div class='prop-form-grid'>
+            <label style='grid-column:1 / -1;'>Nombre tarea<input id='editElName' type='text' value='${escapeHtml(el.nombre_tarea || "")}' /></label>
+            <label>Relación interna
+              <select id='editElRel'>
+                <option value='paralelo' ${el.relacion_interna === "paralelo" ? "selected" : ""}>paralelo (MAX)</option>
+                <option value='secuencial' ${el.relacion_interna === "secuencial" ? "selected" : ""}>secuencial (SUM)</option>
+              </select>
+            </label>
+            <label>Predecesoras (comas)<input id='editElPreds' type='text' value='${escapeHtml(predsStr)}' placeholder='EE-01:FC, EE-02:CC+3d' /></label>
+            <label>Equipos EE (override)<input id='editElEq' type='number' step='0.5' value='${ov.num_equipos ?? ""}' placeholder='auto' /></label>
+            <label>Duración fija (d)<input id='editElFixDur' type='number' step='0.5' value='${ov.duracion_fija_dias ?? ""}' placeholder='calculada' /></label>
+            <label style='grid-column:1 / -1;'>Notas de usuario (se vuelcan a MS Project)<input id='editElNotes' type='text' value='${escapeHtml(ov.notas_usuario || "")}' /></label>
+          </div>
+          <div style='margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;'>
+            <button class='primary' onclick="saveElementEdits('${cEsc}')">Guardar cambios EE</button>
+            <button class='secondary' onclick="clearFixedDuration('${cEsc}')">Quitar duración fija</button>
+          </div>
+        </div>
+
+        <div class='prop-box'>
+          <h4>Dividir Elemento (${cEsc})</h4>
+          <div style='display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:0.78rem;'>
+            <input id='splitNewName' type='text' placeholder='Nombre parte 2' style='flex:1;min-width:130px;' />
+            <input id='splitFactor' type='number' step='0.05' min='0.05' max='0.95' value='0.5' style='width:62px;' title='Fracción si no marcas partidas' />
+            <select id='splitLink'>
+              <option value='FC'>FC</option>
+              <option value='CC'>CC</option>
+              <option value='paralelo'>paralelo</option>
+            </select>
+            <button class='secondary' onclick="splitCurrentElement('${cEsc}')">✂️ Dividir</button>
+          </div>
+          <div style='color:var(--muted);font-size:0.72rem;margin-top:4px;'>Si marcas partidas abajo, divide por selección; si no, divide proporcionalmente por el factor.</div>
+        </div>
+
+        <div class='prop-box'>
+          <h4>Partidas asignadas (${dets.length})</h4>
+          <div style='display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;font-size:0.78rem;'>
+            <select id='moveTargetSel' style='max-width:210px;'>${otherOptions || "<option value=''>Sin destino</option>"}</select>
+            <input id='moveFactorInput' type='number' step='0.05' min='0.05' max='1' placeholder='100%' style='width:64px;' title='Factor (0..1), vacío = todo' />
+            <button class='secondary' onclick="moveCheckedPartidas('${cEsc}')">Mover marcadas</button>
+            <button class='primary' onclick="applyPartidaOverrides('${cEsc}')">Aplicar rend./eq.</button>
+          </div>
+          <div style='max-height:240px;overflow:auto;'>
+            <table class='prop-table'>
+              <thead><tr><th></th><th>Código</th><th>Resumen</th><th>Fac.</th><th>Dur.</th><th>Rend.</th><th>Eq.</th></tr></thead>
+              <tbody>${partRows}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    async function saveElementEdits(code) {
+      const args = {
+        propuesta_id: propState.activeId,
+        accion: "modificar_elemento",
+        codigo_elemento: code,
+        nuevo_nombre: document.getElementById("editElName").value.trim(),
+        relacion_interna: document.getElementById("editElRel").value,
+        predecesoras_internas: document.getElementById("editElPreds").value.split(",").map(x => x.trim()).filter(Boolean),
+        notas_usuario: document.getElementById("editElNotes").value.trim(),
+      };
+      const eqRaw = document.getElementById("editElEq").value.trim();
+      const fixRaw = document.getElementById("editElFixDur").value.trim();
+      if (eqRaw) args.num_equipos = parseFloat(eqRaw);
+      if (fixRaw) args.duracion_fija_dias = parseFloat(fixRaw);
+      const out = await callMcpTool("editar_propuesta_elementos", args);
+      if (out.status !== "ok") {
+        setPropStatus(`Error editando ${code}: ${out.message || out.mensaje || JSON.stringify(out)}`, "err");
+        return;
+      }
+      setPropStatus(`Guardado ${code}: ${(out.cambio_aplicado && out.cambio_aplicado.operaciones || []).join(" | ")}`, "ok");
+      await loadProposalSummary(propState.activeId);
+      await inspectElement(code);
+    }
+
+    async function clearFixedDuration(code) {
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "modificar_elemento",
+        codigo_elemento: code,
+        limpiar_duracion_fija: true,
+      });
+      if (out.status !== "ok") {
+        setPropStatus(`Error: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      await loadProposalSummary(propState.activeId);
+      await inspectElement(code);
+    }
+
+    async function splitCurrentElement(code) {
+      const checked = Array.from(document.querySelectorAll(".part-chk:checked"));
+      const ordenes = checked.map(c => parseInt(c.dataset.orden, 10)).filter(n => !Number.isNaN(n));
+      const newName = document.getElementById("splitNewName").value.trim();
+      const linkType = document.getElementById("splitLink").value;
+      const args = {
+        propuesta_id: propState.activeId,
+        accion: "dividir",
+        codigo_elemento: code,
+        vinculo_division: linkType,
+      };
+      if (newName) args.nuevo_nombre = newName;
+      if (ordenes.length > 0) {
+        args.ordenes_partidas = ordenes;
+      } else {
+        args.factor_division = parseFloat(document.getElementById("splitFactor").value || "0.5");
+      }
+      const out = await callMcpTool("editar_propuesta_elementos", args);
+      if (out.status !== "ok") {
+        setPropStatus(`Error dividiendo ${code}: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      setPropStatus(`División aplicada: ${(out.cambio_aplicado && out.cambio_aplicado.operaciones || []).join(" | ")}`, "ok");
+      await loadProposalSummary(propState.activeId);
+      await inspectElement(code);
+    }
+
+    async function moveCheckedPartidas(srcCode) {
+      const destCode = document.getElementById("moveTargetSel").value;
+      if (!destCode) {
+        setPropStatus("Selecciona un Elemento de Ejecución destino.", "warn");
+        return;
+      }
+      const checked = Array.from(document.querySelectorAll(".part-chk:checked"));
+      const ordenes = checked.map(c => parseInt(c.dataset.orden, 10)).filter(n => !Number.isNaN(n));
+      const codes = ordenes.length === 0 ? checked.map(c => c.dataset.code).filter(Boolean) : [];
+      if (ordenes.length === 0 && codes.length === 0) {
+        setPropStatus("Marca al menos una partida para mover.", "warn");
+        return;
+      }
+      const args = {
+        propuesta_id: propState.activeId,
+        accion: "mover_partidas",
+        origen_codigo_elemento: srcCode,
+        destino_codigo_elemento: destCode,
+      };
+      if (ordenes.length > 0) args.ordenes_partidas = ordenes;
+      else args.codigos_partidas = codes;
+      const facRaw = document.getElementById("moveFactorInput").value.trim();
+      if (facRaw) args.factor = parseFloat(facRaw);
+      const out = await callMcpTool("editar_propuesta_elementos", args);
+      if (out.status !== "ok") {
+        setPropStatus(`Error moviendo partidas: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      setPropStatus(`Partidas movidas: ${(out.cambio_aplicado && out.cambio_aplicado.operaciones || []).join(" | ")}`, "ok");
+      await loadProposalSummary(propState.activeId);
+      const stillExists = propState.elements.some(e => e.codigo_elemento === srcCode);
+      if (stillExists) await inspectElement(srcCode);
+      else await inspectElement(destCode);
+    }
+
+    async function applyPartidaOverrides(code) {
+      const rends = {};
+      const eqs = {};
+      document.querySelectorAll(".part-rend").forEach(inp => {
+        const v = inp.value.trim();
+        if (v) rends[inp.dataset.key] = parseFloat(v);
+      });
+      document.querySelectorAll(".part-eq").forEach(inp => {
+        const v = inp.value.trim();
+        if (v) eqs[inp.dataset.key] = parseFloat(v);
+      });
+      if (Object.keys(rends).length === 0 && Object.keys(eqs).length === 0) {
+        setPropStatus("Introduce al menos un rendimiento o número de equipos.", "warn");
+        return;
+      }
+      const args = {
+        propuesta_id: propState.activeId,
+        accion: "ajustar_partidas",
+        codigo_elemento: code,
+      };
+      if (Object.keys(rends).length > 0) args.rendimientos_por_partida = rends;
+      if (Object.keys(eqs).length > 0) args.equipos_por_partida = eqs;
+      const out = await callMcpTool("editar_propuesta_elementos", args);
+      if (out.status !== "ok") {
+        setPropStatus(`Error ajustando partidas: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      setPropStatus(`Ajustes aplicados en ${code}.`, "ok");
+      await loadProposalSummary(propState.activeId);
+      await inspectElement(code);
+    }
+
+    async function mergeSelectedElements() {
+      const codes = Array.from(propState.checkedCodes);
+      if (codes.length < 2) {
+        setPropStatus("Marca al menos 2 Elementos de Ejecución para fusionar.", "warn");
+        return;
+      }
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "fusionar",
+        codigos_elementos: codes,
+      });
+      if (out.status !== "ok") {
+        setPropStatus(`Error fusionando: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      propState.checkedCodes.clear();
+      setPropStatus(`Fusión completada: ${(out.cambio_aplicado && out.cambio_aplicado.operaciones || []).join(" | ")}`, "ok");
+      await loadProposalSummary(propState.activeId);
+    }
+
+    async function deleteProposalElement(code) {
+      if (!confirm(`¿Eliminar el Elemento de Ejecución ${code} de la propuesta? Sus partidas pasarán a "sin asignar" (puedes deshacer).`)) return;
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "eliminar_elemento",
+        codigo_elemento: code,
+      });
+      if (out.status !== "ok") {
+        setPropStatus(`Error eliminando ${code}: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      propState.checkedCodes.delete(code);
+      if (propState.selectedCode === code) {
+        propState.selectedCode = null;
+        document.getElementById("propDetailPane").innerHTML = "<div class='prop-box'><h3>Elemento eliminado</h3><p style='color:var(--muted);font-size:0.82rem;margin:0;'>Usa 'Deshacer' o reasigna sus partidas pendientes.</p></div>";
+      }
+      setPropStatus(`Eliminado ${code}. Cobertura actual: ${out.cobertura_presupuestaria_pct}%.`, "warn");
+      await loadProposalSummary(propState.activeId);
+    }
+
+    async function promptCreateElement() {
+      if (!propState.activeId) return;
+      const name = prompt("Nombre del nuevo Elemento de Ejecución:");
+      if (!name || !name.trim()) return;
+      const codesRaw = prompt("Códigos de partidas o #orden separados por comas (ej: P001, #5):");
+      if (!codesRaw || !codesRaw.trim()) return;
+      const tokens = codesRaw.split(",").map(x => x.trim()).filter(Boolean);
+      const ordenes = [];
+      const codigos = [];
+      for (const t of tokens) {
+        if (t.startsWith("#") && /^\d+$/.test(t.slice(1))) ordenes.push(parseInt(t.slice(1), 10));
+        else codigos.push(t);
+      }
+      const args = {
+        propuesta_id: propState.activeId,
+        accion: "crear_elemento",
+        nuevo_nombre: name.trim(),
+      };
+      if (ordenes.length > 0) args.ordenes_partidas = ordenes;
+      if (codigos.length > 0) args.codigos_partidas = codigos;
+      const out = await callMcpTool("editar_propuesta_elementos", args);
+      if (out.status !== "ok") {
+        setPropStatus(`Error creando EE: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      setPropStatus(`Nuevo EE creado: ${(out.cambio_aplicado && out.cambio_aplicado.operaciones || []).join(" | ")}`, "ok");
+      await loadProposalSummary(propState.activeId);
+    }
+
+    async function regenerateProposalNetwork() {
+      if (!propState.activeId) return;
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "ajustar_parametros",
+        modo_red: document.getElementById("propModoRed").value,
+        regenerar_red: true,
+      });
+      if (out.status !== "ok") {
+        setPropStatus(`Error regenerando red: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      setPropStatus(`Red regenerada (${out.duracion_estimada_red_dias} d).`, "ok");
+      await loadProposalSummary(propState.activeId);
+    }
+
+    async function undoProposalEdit() {
+      if (!propState.activeId) return;
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "deshacer",
+      });
+      if (out.status !== "ok") {
+        setPropStatus(`Error al deshacer: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      setPropStatus(`Cambio deshecho (ahora v${out.version}).`, "ok");
+      await loadProposalSummary(propState.activeId);
+      if (propState.selectedCode && propState.elements.some(e => e.codigo_elemento === propState.selectedCode)) {
+        await inspectElement(propState.selectedCode);
+      }
+    }
+
+    function questionElementInChat(code) {
+      const pid = propState.activeId || "";
+      switchTab("chat");
+      useSuggestion(`Revisa y cuestiona el Elemento de Ejecución ${code} de la propuesta ${pid}: explícame por qué tiene esa duración, qué partida la gobierna, qué pasaría en paralelo vs secuencial y proponme mejoras si ves algo mejorable.`);
+    }
+
+    function buildDumpArgs(confirmado) {
+      const args = {
+        propuesta_id: propState.activeId,
+        tipo_vinculo: document.getElementById("dumpTipoVinculo").value,
+        permitir_cobertura_parcial: true,
+        confirmado: Boolean(confirmado),
+      };
+      const fi = document.getElementById("dumpFechaInicio").value.trim();
+      const pid = document.getElementById("dumpParentId").value.trim();
+      const pred = document.getElementById("dumpPredId").value.trim();
+      if (fi) args.fecha_inicio = fi;
+      if (pid) args.tarea_resumen_padre_id = parseInt(pid, 10);
+      if (pred) args.predecesora_id = parseInt(pred, 10);
+      return args;
+    }
+
+    async function openDumpProposalModal() {
+      if (!propState.activeId) {
+        setPropStatus("Genera primero una propuesta antes de volcar a MS Project.", "warn");
+        return;
+      }
+      document.getElementById("dumpResultMsg").innerHTML = "";
+      document.getElementById("dumpModal").classList.add("open");
+      await refreshDumpPreview();
+    }
+
+    function closeDumpProposalModal() {
+      document.getElementById("dumpModal").classList.remove("open");
+    }
+
+    async function refreshDumpPreview() {
+      const btn = document.getElementById("confirmDumpBtn");
+      const sumEl = document.getElementById("dumpPreviewSummary");
+      const pre = document.getElementById("dumpPreviewJson");
+      btn.disabled = true;
+      sumEl.textContent = "Calculando vista previa HITL...";
+      const out = await callMcpTool("volcar_propuesta_ms_project", buildDumpArgs(false));
+      pre.textContent = JSON.stringify(out, null, 2);
+      if (out.status === "pending_confirmation") {
+        sumEl.textContent = out.message || "Vista previa lista.";
+        btn.disabled = false;
+      } else {
+        sumEl.textContent = `Error en vista previa: ${out.message || JSON.stringify(out)}`;
+      }
+    }
+
+    async function confirmDumpProposal() {
+      const btn = document.getElementById("confirmDumpBtn");
+      const resEl = document.getElementById("dumpResultMsg");
+      btn.disabled = true;
+      resEl.innerHTML = "<span style='color:#fde68a;'>Volcando propuesta en Microsoft Project...</span>";
+      const out = await callMcpTool("volcar_propuesta_ms_project", buildDumpArgs(true));
+      if (out.status === "ok") {
+        resEl.innerHTML = `<strong style='color:#4ade80;'>Volcado completado (ID raíz ${out.root_task_id}): ${out.summary_tasks_created ?? 0} resúmenes, ${out.operational_tasks_created ?? 0} operativas, ${out.milestones_created ?? 0} hitos.</strong>`;
+        await loadProposalSummary(propState.activeId);
+      } else {
+        resEl.innerHTML = `<strong style='color:#f87171;'>Error al volcar: ${escapeHtml(out.message || JSON.stringify(out))}</strong>`;
+        btn.disabled = false;
+      }
+    }
+
     loadConfig();
     loadSchema();
   </script>
@@ -1680,9 +2712,11 @@ def create_inspector_app(
     server_env: dict[str, str] | None = None,
     orchestrator_factory: Callable[[str], Any] | None = None,
     dotenv_path: Path | None = None,
+    bc3_upload_dir: Path | None = None,
 ) -> Starlette:
     """Crea la aplicación ASGI de Chat en lenguaje natural + Inspector Técnico MCP."""
     target_env_file = dotenv_path or _DEFAULT_DOTENV_PATH
+    target_bc3_dir = bc3_upload_dir or (_REPO_ROOT / "data" / "bc3_imports")
     quota_controller = GeminiQuotaController()
     cache_manager = ContextCacheManager()
     chat_sessions: dict[str, list[Any]] = {}
@@ -2162,6 +3196,76 @@ def create_inspector_app(
                 status_code=500,
             )
 
+    async def api_upload_bc3(request: Request) -> JSONResponse:
+        ct = (request.headers.get("content-type") or "").lower()
+        raw_filename = (
+            request.query_params.get("filename")
+            or request.headers.get("x-filename")
+            or "presupuesto.bc3"
+        )
+        raw_bytes = b""
+        try:
+            if "application/json" in ct:
+                body = await request.json()
+                if not isinstance(body, dict):
+                    return JSONResponse(
+                        {"status": "error", "message": "Se esperaba un objeto JSON."},
+                        status_code=400,
+                    )
+                if isinstance(body.get("filename"), str) and body["filename"].strip():
+                    raw_filename = body["filename"].strip()
+                b64 = body.get("content_base64")
+                if not isinstance(b64, str) or not b64.strip():
+                    return JSONResponse(
+                        {"status": "error", "message": "Falta 'content_base64'."},
+                        status_code=400,
+                    )
+                raw_bytes = base64.b64decode(b64.strip(), validate=True)
+            else:
+                raw_bytes = await request.body()
+        except Exception as exc:
+            return JSONResponse(
+                {"status": "error", "message": f"Error leyendo archivo subido: {exc}"},
+                status_code=400,
+            )
+
+        if not raw_bytes:
+            return JSONResponse(
+                {"status": "error", "message": "El archivo .bc3 está vacío."},
+                status_code=400,
+            )
+
+        base_name = Path(str(raw_filename)).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", base_name).strip("._") or "presupuesto.bc3"
+        if not safe_name.lower().endswith(".bc3"):
+            safe_name += ".bc3"
+
+        target_bc3_dir.mkdir(parents=True, exist_ok=True)
+        saved_path = (target_bc3_dir / safe_name).resolve()
+        saved_path.write_bytes(raw_bytes)
+        try:
+            doc = parse_bc3_file(saved_path)
+        except Exception as exc:
+            with suppress(OSError):
+                saved_path.unlink()
+            return JSONResponse(
+                {"status": "error", "error_code": "bc3_parse_error", "message": str(exc)},
+                status_code=400,
+            )
+
+        return JSONResponse(
+            {
+                "status": "ok",
+                "ruta_bc3": str(saved_path),
+                "source_name": doc.source_name,
+                "root_title": doc.root_title,
+                "total_capitulos": doc.total_capitulos,
+                "total_partidas": doc.total_partidas,
+                "total_con_ci": doc.total_con_ci,
+                "zonas_detectadas": doc.zonas_detectadas,
+            }
+        )
+
     routes = [
         Route("/", endpoint=index, methods=["GET"]),
         Route("/api/config", endpoint=api_config, methods=["GET"]),
@@ -2170,6 +3274,7 @@ def create_inspector_app(
         Route("/api/chat/stream", endpoint=api_chat_stream, methods=["POST"]),
         Route("/api/chat/confirm", endpoint=api_chat_confirm, methods=["POST"]),
         Route("/api/chat/reset", endpoint=api_chat_reset, methods=["POST"]),
+        Route("/api/propuesta/upload-bc3", endpoint=api_upload_bc3, methods=["POST"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),
         Route("/api/call-tool", endpoint=api_call_tool, methods=["POST"]),
         Route("/api/read-resource", endpoint=api_read_resource, methods=["POST"]),
