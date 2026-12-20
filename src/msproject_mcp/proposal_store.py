@@ -11,18 +11,28 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import threading
 import unicodedata
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from msproject_mcp import configure_stderr_logging
 from msproject_mcp.bc3_parser import BC3Document, parse_bc3_file
 from msproject_mcp.cbs_wbs_condenser import condensar_cbs_a_elementos_ejecucion
+from msproject_mcp.engineering_rules import (
+    AuditTask,
+    _grade,
+    _is_loe_name,
+    build_schedule_quality_audit_report,
+)
 from msproject_mcp.excel_engine import ExcelCalculationEngine
-from msproject_mcp.project_adapter import normalize_link_type
+from msproject_mcp.project_adapter import (
+    normalize_link_type,
+    parse_wbs_predecessor_spec,
+)
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.proposal_store")
 
@@ -1936,3 +1946,773 @@ class ProposalStore:
                 ),
             }
             return summary
+
+    def _validate_ops_on_prop(
+        self,
+        prop: dict[str, Any],
+        operaciones: list[dict[str, Any]],
+    ) -> tuple[bool, list[str], str]:
+        """Valida en seco un lote de operaciones sobre una copia de la propuesta."""
+        if not isinstance(operaciones, list) or not operaciones:
+            return False, [], "La lista de operaciones debe ser no vacía."
+        cand_cfg = copy.deepcopy(prop.get("config") or {})
+        cand_specs = copy.deepcopy(prop.get("elementos_spec") or [])
+        descriptions: list[str] = []
+        for idx, raw_op in enumerate(operaciones):
+            if not isinstance(raw_op, dict):
+                return False, [], f"Operación #{idx + 1} inválida (no es un objeto)."
+            accion = str(raw_op.get("accion") or "").strip().lower()
+            if not accion:
+                return False, [], f"Operación #{idx + 1} sin campo 'accion'."
+            if accion == "deshacer":
+                return False, [], "No se permite sugerir 'deshacer'."
+            try:
+                desc, _regen = self._apply_single_op(raw_op, cand_specs, cand_cfg, prop)
+                descriptions.append(desc)
+            except Exception as exc:
+                return False, [], str(exc)
+
+        if not cand_specs:
+            return False, [], "Las operaciones dejarían la propuesta sin Elementos de Ejecución."
+
+        # Verificar que las predecesoras modificadas existan entre los elementos resultantes
+        valid_codes_low = {
+            str(sp.get("codigo_elemento") or "").strip().lower() for sp in cand_specs
+        }
+        for raw_op in operaciones:
+            if str(raw_op.get("accion") or "").strip().lower() in ("renombrar", "modificar_elemento"):
+                preds = raw_op.get("predecesoras_internas")
+                if isinstance(preds, list):
+                    for p_raw in preds:
+                        t_code, _suf = _parse_pred_token(str(p_raw))
+                        if t_code and t_code.lower() not in valid_codes_low:
+                            return (
+                                False,
+                                [],
+                                f"La predecesora sugerida {t_code!r} no existe en la propuesta.",
+                            )
+
+        # Verificar que no haya sobreasignación > 100% si no está permitida
+        if not bool(cand_cfg.get("permitir_exceso_medicion", False)):
+            factor_by_key: dict[tuple[Any, ...], float] = {}
+            for sp in cand_specs:
+                for asig in sp.get("asignaciones_partidas") or []:
+                    k = _asig_key(asig)
+                    factor_by_key[k] = factor_by_key.get(k, 0.0) + float(
+                        asig.get("factor", 1.0)
+                    )
+            for k, total_fac in factor_by_key.items():
+                if total_fac > 1.0005:
+                    return (
+                        False,
+                        [],
+                        f"Sobreasignación presupuestaria detectada ({total_fac * 100:.1f}%) en {k}.",
+                    )
+
+        return True, descriptions, ""
+
+    def validate_suggested_operations(
+        self,
+        propuesta_id: str | None,
+        operaciones: list[dict[str, Any]],
+    ) -> tuple[bool, str]:
+        """Valida si una lista de operaciones sugeridas es aplicable sin error."""
+        with self._lock:
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return False, "Propuesta no encontrada."
+            ok, _descs, reason = self._validate_ops_on_prop(prop, operaciones)
+            return ok, reason
+
+    def _build_audit_tasks_from_proposal(
+        self,
+        prop: dict[str, Any],
+    ) -> tuple[list[AuditTask], dict[str, dict[str, Any]]]:
+        """Proyecta ``nodos_wbs`` a ``AuditTask`` con pase CPM hacia delante y hacia atrás."""
+        plan = prop.get("plan") or {}
+        cfg = prop.get("config") or {}
+        nodos_wbs = plan.get("nodos_wbs") or []
+        elementos = plan.get("elementos") or []
+        el_by_code = {str(e.get("codigo_elemento") or ""): e for e in elementos}
+
+        default_type_en = str(cfg.get("tipo_vinculo_en") or "FS").upper()
+        if default_type_en not in ("FS", "SS", "FF", "SF"):
+            default_type_en = "FS"
+        default_lag = float(cfg.get("retardo_dias") or 0.0)
+        seq_link = bool(cfg.get("vincular_elementos_secuencialmente", True)) and (
+            str(cfg.get("modo_red") or "constructiva").lower() != "ninguna"
+        )
+
+        id_by_code: dict[str, int] = {}
+        node_by_id: dict[int, dict[str, Any]] = {}
+        leaf_ids: list[int] = []
+        normal_ids: list[int] = []
+        for idx, node in enumerate(nodos_wbs, start=1):
+            code = str(node.get("code") or f"N-{idx}")
+            id_by_code[code] = idx
+            node_by_id[idx] = node
+            ttype = str(node.get("task_type") or "normal").lower()
+            if ttype != "resumen":
+                leaf_ids.append(idx)
+                if ttype == "normal":
+                    normal_ids.append(idx)
+
+        leaf_id_set = set(leaf_ids)
+        has_explicit_normal_preds = any(
+            bool(node_by_id[nid].get("predecessor_codes")) for nid in normal_ids
+        )
+
+        pred_edges: dict[int, list[tuple[int, str, float]]] = {nid: [] for nid in leaf_ids}
+        succ_edges: dict[int, list[tuple[int, str, float]]] = {nid: [] for nid in leaf_ids}
+
+        for nid in leaf_ids:
+            node = node_by_id[nid]
+            for raw_p in node.get("predecessor_codes") or []:
+                t_code, ltype, lag = parse_wbs_predecessor_spec(
+                    str(raw_p),
+                    known_codes=id_by_code,
+                    default_type_en=default_type_en,  # type: ignore[arg-type]
+                    default_lag_days=default_lag,
+                )
+                pid = id_by_code.get(t_code)
+                if pid is not None and pid != nid and pid in leaf_id_set:
+                    edge = (pid, ltype, float(lag))
+                    if edge not in pred_edges[nid]:
+                        pred_edges[nid].append(edge)
+                        succ_edges[pid].append((nid, ltype, float(lag)))
+
+        if not has_explicit_normal_preds and seq_link and len(normal_ids) > 1:
+            for prev_id, curr_id in zip(normal_ids, normal_ids[1:]):
+                edge = (prev_id, default_type_en, default_lag)
+                if edge not in pred_edges[curr_id]:
+                    pred_edges[curr_id].append(edge)
+                    succ_edges[prev_id].append((curr_id, default_type_en, default_lag))
+
+        # Si hay hito de cierre sin predecesoras explícitas y sí red secuencial, enlazar sumideros
+        for nid in leaf_ids:
+            node = node_by_id[nid]
+            if str(node.get("task_type") or "").lower() == "hito" and not pred_edges[nid] and seq_link:
+                sinks = [
+                    x for x in normal_ids if not any(s in leaf_id_set for s, _, _ in succ_edges[x])
+                ]
+                if not sinks and normal_ids:
+                    sinks = [normal_ids[-1]]
+                for sk in sinks:
+                    if sk != nid:
+                        pred_edges[nid].append((sk, "FS", 0.0))
+                        succ_edges[sk].append((nid, "FS", 0.0))
+
+        # Pase CPM hacia delante (tolerante a ciclos)
+        dur_by_id = {
+            nid: max(0.0, float(node_by_id[nid].get("duration_days") or 0.0))
+            for nid in leaf_ids
+        }
+        es_map: dict[int, float] = {}
+        ef_map: dict[int, float] = {}
+        topo_order: list[int] = []
+        remaining = list(leaf_ids)
+        guard = len(remaining) * 2 + 5
+        while remaining and guard > 0:
+            guard -= 1
+            progressed = False
+            next_rem: list[int] = []
+            for nid in remaining:
+                edges = pred_edges[nid]
+                if all(pid in ef_map for pid, _, _ in edges):
+                    if not edges:
+                        es = 0.0
+                    else:
+                        cands: list[float] = []
+                        for pid, ltype, lag in edges:
+                            if ltype == "FS":
+                                cands.append(ef_map[pid] + lag)
+                            elif ltype == "SS":
+                                cands.append(es_map[pid] + lag)
+                            elif ltype == "FF":
+                                cands.append(ef_map[pid] + lag - dur_by_id[nid])
+                            else:
+                                cands.append(es_map[pid] + lag - dur_by_id[nid])
+                        es = max(0.0, max(cands))
+                    es_map[nid] = es
+                    ef_map[nid] = es + dur_by_id[nid]
+                    topo_order.append(nid)
+                    progressed = True
+                else:
+                    next_rem.append(nid)
+            remaining = next_rem
+            if not progressed:
+                break
+        for nid in remaining:
+            es_map[nid] = 0.0
+            ef_map[nid] = dur_by_id[nid]
+            topo_order.append(nid)
+
+        t_end = max(ef_map.values(), default=0.0)
+        lf_map: dict[int, float] = {nid: t_end for nid in leaf_ids}
+        ls_map: dict[int, float] = {nid: t_end - dur_by_id[nid] for nid in leaf_ids}
+        for nid in reversed(topo_order):
+            dur_u = dur_by_id[nid]
+            succs = succ_edges[nid]
+            if succs:
+                cand_lfs: list[float] = []
+                for sid, ltype, lag in succs:
+                    if ltype == "FS":
+                        cand_lfs.append(ls_map[sid] - lag)
+                    elif ltype == "SS":
+                        cand_lfs.append((ls_map[sid] - lag) + dur_u)
+                    elif ltype == "FF":
+                        cand_lfs.append(lf_map[sid] - lag)
+                    else:
+                        cand_lfs.append((lf_map[sid] - lag) + dur_u)
+                lf_map[nid] = min(t_end, min(cand_lfs))
+            else:
+                lf_map[nid] = t_end
+            ls_map[nid] = lf_map[nid] - dur_u
+
+        dm = max(1.0, float(cfg.get("dias_laborables_mes") or 22.0))
+        scale = 30.4 / dm
+        base_dt = date(2027, 1, 11)
+        tasks: list[AuditTask] = []
+        cpm_by_code: dict[str, dict[str, Any]] = {}
+
+        for idx, node in enumerate(nodos_wbs, start=1):
+            code = str(node.get("code") or f"N-{idx}")
+            ttype = str(node.get("task_type") or "normal").lower()
+            is_summary = ttype == "resumen"
+            is_milestone = ttype == "hito"
+            outline_level = int(node.get("relative_level") or 0) + 1
+            dur_val = float(node.get("duration_days") or 0.0)
+            cost_val = float(node.get("cost") or 0.0)
+            notes_val = str(node.get("notes") or "")
+
+            if is_summary:
+                tasks.append(
+                    AuditTask(
+                        task_id=idx,
+                        name=str(node.get("name") or code),
+                        wbs=code,
+                        outline_level=outline_level,
+                        is_summary=True,
+                        is_milestone=False,
+                        duration_days=0.0,
+                        cost=cost_val,
+                        notes=notes_val,
+                    )
+                )
+                continue
+
+            es_u = es_map.get(idx, 0.0)
+            ef_u = ef_map.get(idx, dur_val)
+            slack = round(ls_map.get(idx, es_u) - es_u, 2)
+            critical = abs(slack) <= 0.01
+            start_dt = base_dt + timedelta(days=int(round(es_u * scale)))
+            if is_milestone:
+                finish_dt = start_dt
+            else:
+                span_cal = max(1, int(round(max(dur_val, 0.5) * scale)))
+                finish_dt = start_dt + timedelta(days=max(0, span_cal - 1))
+
+            pred_tokens: list[str] = []
+            for pid, ltype, lag in pred_edges.get(idx, []):
+                if abs(lag) < 1e-6:
+                    pred_tokens.append(f"{pid}{ltype}")
+                else:
+                    pred_tokens.append(f"{pid}{ltype}{lag:+g}d")
+
+            tasks.append(
+                AuditTask(
+                    task_id=idx,
+                    name=str(node.get("name") or code),
+                    wbs=code,
+                    outline_level=outline_level,
+                    is_summary=False,
+                    is_milestone=is_milestone,
+                    duration_days=dur_val,
+                    cost=cost_val,
+                    start=start_dt.isoformat(),
+                    finish=finish_dt.isoformat(),
+                    predecessors=",".join(pred_tokens),
+                    critical_flag=critical,
+                    total_slack_days=slack,
+                    notes=notes_val,
+                )
+            )
+            if not is_milestone and code in el_by_code:
+                cpm_by_code[code] = {
+                    "es_dias": round(es_u, 2),
+                    "ef_dias": round(ef_u, 2),
+                    "holgura_total_dias": slack,
+                    "critica": critical,
+                    "inicio_estimado": start_dt.isoformat(),
+                    "fin_estimado": finish_dt.isoformat(),
+                }
+
+        return tasks, cpm_by_code
+
+    def _generate_deterministic_suggestions(
+        self,
+        prop: dict[str, Any],
+        report: Any,
+        unassigned: list[dict[str, Any]],
+        d_max: float,
+    ) -> list[dict[str, Any]]:
+        plan = prop.get("plan") or {}
+        cfg = prop.get("config") or {}
+        specs = prop.get("elementos_spec") or []
+        spec_by_code = {str(s.get("codigo_elemento") or ""): s for s in specs}
+        elementos = plan.get("elementos") or []
+        bac_total = float(plan.get("bac_total_con_ci") or 0.0)
+        dias_curado = max(1, int(round(float(cfg.get("dias_curado_hormigon") or 7.0))))
+
+        raw_candidates: list[dict[str, Any]] = []
+        seq_id = 0
+
+        def _next_sug_id(prefix: str) -> str:
+            nonlocal seq_id
+            seq_id += 1
+            return f"{prefix}-{seq_id:02d}"
+
+        # 1. Recuperar partidas sin asignar
+        if unassigned:
+            ordenes = [int(u["orden"]) for u in unassigned if u.get("orden") is not None]
+            codigos = [
+                str(u["codigo"])
+                for u in unassigned
+                if u.get("orden") is None and u.get("codigo")
+            ]
+            pend_cost = round(sum(float(u.get("coste_pendiente_con_ci") or 0.0) for u in unassigned), 2)
+            unassigned_caps = {
+                str(u.get("capitulo_origen") or "").strip()
+                for u in unassigned
+                if u.get("capitulo_origen")
+            }
+            dest_code: str | None = None
+            if len(unassigned_caps) == 1:
+                only_cap = next(iter(unassigned_caps))
+                match_sp = next(
+                    (
+                        s
+                        for s in specs
+                        if str(s.get("capitulo_origen_wbs") or "").strip() == only_cap
+                        or str(s.get("capitulo_padre_wbs") or "").strip() == only_cap
+                    ),
+                    None,
+                )
+                if match_sp is not None:
+                    dest_code = str(match_sp["codigo_elemento"])
+
+            if dest_code:
+                op: dict[str, Any] = {
+                    "accion": "mover_partidas",
+                    "destino_codigo_elemento": dest_code,
+                }
+                if ordenes:
+                    op["ordenes_partidas"] = ordenes
+                else:
+                    op["codigos_partidas"] = codigos
+                raw_candidates.append(
+                    {
+                        "id": _next_sug_id("DET-COB"),
+                        "origen": "motor_determinista",
+                        "severidad": "alta",
+                        "categoria": "cobertura",
+                        "titulo": f"Reasignar {len(unassigned)} partida(s) pendiente(s) a {dest_code}",
+                        "motivo": (
+                            f"Quedan {len(unassigned)} partida(s) sin asignar ({pend_cost:,.2f} EUR c/CI). "
+                            f"Todas pertenecen al mismo capítulo que {dest_code}."
+                        ),
+                        "impacto_estimado": "Restaura cobertura presupuestaria al 100%.",
+                        "codigos_afectados": [dest_code],
+                        "operaciones": [op],
+                    }
+                )
+            elif ordenes or codigos:
+                op_create: dict[str, Any] = {
+                    "accion": "crear_elemento",
+                    "nuevo_nombre": "Partidas pendientes recuperadas",
+                    "extraer_de_existentes": False,
+                }
+                if ordenes:
+                    op_create["ordenes_partidas"] = ordenes
+                else:
+                    op_create["codigos_partidas"] = codigos
+                raw_candidates.append(
+                    {
+                        "id": _next_sug_id("DET-COB"),
+                        "origen": "motor_determinista",
+                        "severidad": "alta",
+                        "categoria": "cobertura",
+                        "titulo": f"Agrupar {len(unassigned)} partida(s) pendiente(s) en un nuevo EE",
+                        "motivo": (
+                            f"Hay {len(unassigned)} partida(s) sin asignar ({pend_cost:,.2f} EUR c/CI) "
+                            "tras ediciones previas o eliminaciones."
+                        ),
+                        "impacto_estimado": "Restaura cobertura presupuestaria al 100%.",
+                        "codigos_afectados": [],
+                        "operaciones": [op_create],
+                    }
+                )
+
+        # 2. Duración elevada (> d_max, excluye LOE y duración fija)
+        split_suggested: set[str] = set()
+        long_els = sorted(
+            [
+                e
+                for e in elementos
+                if float(e.get("duracion_dias") or 0.0) > d_max
+                and not _is_loe_name(str(e.get("nombre_tarea") or ""))
+            ],
+            key=lambda x: float(x.get("duracion_dias") or 0.0),
+            reverse=True,
+        )
+        for el in long_els[:4]:
+            code = str(el.get("codigo_elemento") or "")
+            sp = spec_by_code.get(code) or {}
+            if sp.get("duracion_fija_dias") is not None:
+                continue
+            dets = el.get("partidas_detalle") or []
+            gov_code = el.get("partida_conductora_codigo")
+            gov_det = next((d for d in dets if d.get("codigo") == gov_code), None)
+            if gov_det and str(gov_det.get("modo_duracion_componente") or "").startswith("loe_hamaca"):
+                continue
+            dur = float(el.get("duracion_dias") or 0.0)
+            cur_eq = max(
+                float(sp.get("num_equipos") or 0.0),
+                float((gov_det or {}).get("num_equipos") or 1.0),
+            )
+            if cur_eq < 4.0:
+                target_eq = min(
+                    6,
+                    max(int(math.ceil(cur_eq)) + 1, int(math.ceil((dur * cur_eq) / max(1.0, d_max)))),
+                )
+                est_dur = round((dur * cur_eq) / target_eq, 1)
+                raw_candidates.append(
+                    {
+                        "id": _next_sug_id("DET-DUR"),
+                        "origen": "motor_determinista",
+                        "severidad": "media",
+                        "categoria": "duracion",
+                        "titulo": f"Reforzar cuadrillas en {code} ({cur_eq:g} → {target_eq})",
+                        "motivo": (
+                            f"{code} dura {dur:g} d (> {d_max:g} d umbral DCMA-08). "
+                            f"Subir a {target_eq} cuadrilla(s) reduce el tajo sin fragmentar la EDT."
+                        ),
+                        "impacto_estimado": f"Duración estimada {dur:g} d → ~{est_dur:g} d.",
+                        "codigos_afectados": [code],
+                        "operaciones": [
+                            {
+                                "accion": "modificar_elemento",
+                                "codigo_elemento": code,
+                                "num_equipos": float(target_eq),
+                            }
+                        ],
+                    }
+                )
+            else:
+                split_suggested.add(code)
+                raw_candidates.append(
+                    {
+                        "id": _next_sug_id("DET-DIV"),
+                        "origen": "motor_determinista",
+                        "severidad": "media",
+                        "categoria": "duracion",
+                        "titulo": f"Dividir {code} en 2 frentes solapados (CC)",
+                        "motivo": (
+                            f"{code} dura {dur:g} d (> {d_max:g} d) ya con {cur_eq:g} cuadrilla(s)."
+                        ),
+                        "impacto_estimado": "Mejora el control de avance y reduce el tamaño de tajo (~50%).",
+                        "codigos_afectados": [code],
+                        "operaciones": [
+                            {
+                                "accion": "dividir",
+                                "codigo_elemento": code,
+                                "factor_division": 0.5,
+                                "vinculo_division": "CC",
+                                "nuevo_nombre": f"{el.get('nombre_tarea') or code} (Frente 2)",
+                            }
+                        ],
+                    }
+                )
+
+        # 3. Concentración excesiva de coste (>15% BAC y >=2 partidas)
+        if len(elementos) >= 4 and bac_total > 0:
+            conc_els = sorted(
+                [
+                    e
+                    for e in elementos
+                    if str(e.get("codigo_elemento") or "") not in split_suggested
+                    and float(e.get("bac_coste_con_ci") or 0.0) > 0.15 * bac_total
+                    and int(e.get("num_partidas_condensadas") or 0) >= 2
+                ],
+                key=lambda x: float(x.get("bac_coste_con_ci") or 0.0),
+                reverse=True,
+            )
+            for el in conc_els[:2]:
+                code = str(el.get("codigo_elemento") or "")
+                bac = float(el.get("bac_coste_con_ci") or 0.0)
+                pct = round(100.0 * bac / bac_total, 1)
+                split_suggested.add(code)
+                raw_candidates.append(
+                    {
+                        "id": _next_sug_id("DET-BAC"),
+                        "origen": "motor_determinista",
+                        "severidad": "media",
+                        "categoria": "coste",
+                        "titulo": f"Dividir {code} ({pct}% del BAC total)",
+                        "motivo": (
+                            f"{code} concentra {bac:,.2f} EUR ({pct}% del presupuesto) en "
+                            f"{el.get('num_partidas_condensadas')} partidas."
+                        ),
+                        "impacto_estimado": "Reduce el peso por tarea a la mitad para certificaciones y EVM.",
+                        "codigos_afectados": [code],
+                        "operaciones": [
+                            {
+                                "accion": "dividir",
+                                "codigo_elemento": code,
+                                "factor_division": 0.5,
+                                "vinculo_division": "CC",
+                                "nuevo_nombre": f"{el.get('nombre_tarea') or code} (Parte 2)",
+                            }
+                        ],
+                    }
+                )
+
+        # 4. Curado de hormigón sin lag
+        el_by_code = {str(e.get("codigo_elemento") or ""): e for e in elementos}
+        for el in elementos:
+            s_code = str(el.get("codigo_elemento") or "")
+            s_name_n = _norm_txt(el.get("nombre_tarea"))
+            if not any(k in s_name_n for k in ("tablero", "descimbr", "carga", "pretens")):
+                continue
+            sp = spec_by_code.get(s_code)
+            if not sp:
+                continue
+            cur_preds = list(sp.get("predecesoras_internas") or [])
+            updated_preds: list[str] = []
+            changed_pair: str | None = None
+            for p_raw in cur_preds:
+                p_code, p_suf = _parse_pred_token(p_raw)
+                p_el = el_by_code.get(p_code)
+                if p_el is not None:
+                    p_name_n = _norm_txt(p_el.get("nombre_tarea"))
+                    p_dur = float(p_el.get("duracion_dias") or 0.0)
+                    _tc, ltype, lag = parse_wbs_predecessor_spec(
+                        str(p_raw), known_codes=el_by_code, default_type_en="FS", default_lag_days=0.0
+                    )
+                    if "hormig" in p_name_n and p_dur < 7.0 and ltype == "FS" and lag <= 0.0:
+                        updated_preds.append(f"{p_code}:FC+{dias_curado}d")
+                        changed_pair = f"{p_code} → {s_code}"
+                        continue
+                updated_preds.append(p_raw)
+            if changed_pair:
+                raw_candidates.append(
+                    {
+                        "id": _next_sug_id("DET-CUR"),
+                        "origen": "motor_determinista",
+                        "severidad": "media",
+                        "categoria": "ingenieria",
+                        "titulo": f"Añadir curado FC+{dias_curado}d entre {changed_pair}",
+                        "motivo": (
+                            f"El hormigón precedente dura menos de 7 días y enlaza FC+0d con {s_code}."
+                        ),
+                        "impacto_estimado": f"Garantiza {dias_curado} días mínimos de curado antes de carga/descimbrado.",
+                        "codigos_afectados": [s_code],
+                        "operaciones": [
+                            {
+                                "accion": "modificar_elemento",
+                                "codigo_elemento": s_code,
+                                "predecesoras_internas": updated_preds,
+                            }
+                        ],
+                    }
+                )
+
+        # 5. Micro-elementos agrupables dentro del mismo capítulo
+        if len(elementos) >= 6 and bac_total > 0:
+            micro_by_cap: dict[str, list[dict[str, Any]]] = {}
+            for el in elementos:
+                dur = float(el.get("duracion_dias") or 0.0)
+                bac = float(el.get("bac_coste_con_ci") or 0.0)
+                cap_k = str(el.get("capitulo_origen_wbs") or el.get("capitulo_padre_wbs") or "").strip()
+                if (
+                    cap_k
+                    and dur <= 1.5
+                    and bac <= 0.015 * bac_total
+                    and not _is_loe_name(str(el.get("nombre_tarea") or ""))
+                ):
+                    micro_by_cap.setdefault(cap_k, []).append(el)
+            for cap_k, group in sorted(micro_by_cap.items()):
+                if len(group) < 2:
+                    continue
+                if len(raw_candidates) >= 12:
+                    break
+                batch = group[:4]
+                codes_merge = [str(e["codigo_elemento"]) for e in batch]
+                raw_candidates.append(
+                    {
+                        "id": _next_sug_id("DET-FUS"),
+                        "origen": "motor_determinista",
+                        "severidad": "baja",
+                        "categoria": "simplificacion",
+                        "titulo": f"Fusionar {len(batch)} micro-EEs del capítulo {cap_k}",
+                        "motivo": (
+                            f"Los elementos {', '.join(codes_merge)} duran <= 1.5 d y suman < 1.5% del BAC cada uno."
+                        ),
+                        "impacto_estimado": f"Reduce {len(batch) - 1} línea(s) de ruido en el Gantt.",
+                        "codigos_afectados": codes_merge,
+                        "operaciones": [
+                            {
+                                "accion": "fusionar",
+                                "codigos_elementos": codes_merge,
+                                "nuevo_nombre": f"[{cap_k}] Trabajos menores agrupados",
+                            }
+                        ],
+                    }
+                )
+
+        # 6. Finales abiertos (DCMA-01a / DCMA-01b)
+        open_ends = [
+            ind
+            for ind in report.indicadores_dcma
+            if ind.id in ("DCMA-01a", "DCMA-01b") and not ind.cumple
+        ]
+        if open_ends:
+            modo_red = str(cfg.get("modo_red") or "constructiva")
+            if modo_red == "ninguna":
+                modo_red = "constructiva"
+            raw_candidates.append(
+                {
+                    "id": _next_sug_id("DET-RED"),
+                    "origen": "motor_determinista",
+                    "severidad": "alta",
+                    "categoria": "logica_red",
+                    "titulo": f"Regenerar red de precedencias ({modo_red})",
+                    "motivo": (
+                        "Se detectaron tareas hoja sin predecesora o sucesora "
+                        f"({', '.join(i.id for i in open_ends)} incumplidos)."
+                    ),
+                    "impacto_estimado": "Cierra extremos abiertos y recalcula ruta crítica CPM.",
+                    "codigos_afectados": [],
+                    "operaciones": [
+                        {
+                            "accion": "ajustar_parametros",
+                            "modo_red": modo_red,
+                            "regenerar_red": True,
+                        }
+                    ],
+                }
+            )
+
+        # Filtrar en seco para garantizar 100% ejecutabilidad en 1 clic
+        validated: list[dict[str, Any]] = []
+        for cand in raw_candidates:
+            ok, _descs, reason = self._validate_ops_on_prop(prop, cand["operaciones"])
+            if ok:
+                validated.append(cand)
+            else:
+                logger.debug("Sugerencia determinista descartada (%s): %s", cand["id"], reason)
+        return validated
+
+    def auditar_propuesta(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        duracion_maxima_dias: float | None = None,
+        holgura_maxima_dias: float = 44.0,
+    ) -> dict[str, Any]:
+        """Ejecuta auditoría DCMA-14 + reglas constructivas + sugerencias 1 clic pre-volcado."""
+        with self._lock:
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta {propuesta_id!r}."
+                        if propuesta_id
+                        else "No hay ninguna propuesta activa. Usa primero proponer_elementos_ejecucion."
+                    ),
+                }
+
+            plan = prop.get("plan") or {}
+            cfg = prop.get("config") or {}
+            eff_dmax = float(
+                duracion_maxima_dias
+                if duracion_maxima_dias is not None
+                else (cfg.get("duracion_maxima_tajo_dias") or 44.0)
+            )
+            tasks, cpm_by_code = self._build_audit_tasks_from_proposal(prop)
+            report = build_schedule_quality_audit_report(
+                project_name=str(plan.get("origen_identificador") or prop["propuesta_id"]),
+                tasks=tasks,
+                duracion_maxima_dias=eff_dmax,
+                holgura_maxima_dias=float(holgura_maxima_dias),
+                incluir_reglas_constructivas=True,
+            )
+
+            obs, unassigned = self._compute_diagnostics(prop)
+            cobertura_pct = float(plan.get("cobertura_presupuestaria_pct") or 0.0)
+            score = float(report.indice_calidad_global)
+            hallazgos = [f.model_dump(mode="json") for f in report.hallazgos_ingenieriles]
+            recomendaciones = list(report.recomendaciones_prioritarias)
+
+            if unassigned and cobertura_pct < 99.9:
+                pend_cost = round(
+                    sum(float(u.get("coste_pendiente_con_ci") or 0.0) for u in unassigned), 2
+                )
+                hallazgos.insert(
+                    0,
+                    {
+                        "codigo": "COBERTURA_PRESUPUESTARIA_INCOMPLETA",
+                        "severidad": "alta",
+                        "descripcion": (
+                            f"Cobertura al {cobertura_pct:.2f}%: faltan {len(unassigned)} "
+                            f"partida(s) por asignar ({pend_cost:,.2f} EUR c/CI)."
+                        ),
+                        "ejemplos": [
+                            f"#{u['orden']} {u['codigo']}" if u.get("orden") else str(u.get("codigo"))
+                            for u in unassigned[:10]
+                        ],
+                    },
+                )
+                penalty = min(25.0, round((100.0 - cobertura_pct) * 0.5, 1))
+                score = round(max(0.0, score - penalty), 1)
+                recomendaciones.insert(
+                    0,
+                    f"COBERTURA_PRESUPUESTARIA_INCOMPLETA: {len(unassigned)} partida(s) pendientes ({pend_cost:,.2f} EUR c/CI).",
+                )
+
+            sugerencias = self._generate_deterministic_suggestions(prop, report, unassigned, eff_dmax)
+            critical_codes = [c for c, info in cpm_by_code.items() if info.get("critica")]
+            sup = plan.get("supuestos_ingenieriles") or {}
+            ratio_pico = sup.get("ratio_pico_promedio")
+            if ratio_pico is None:
+                ratio_pico = ((report.resumen_metricas or {}).get("flujo_caja") or {}).get(
+                    "pico_sobre_promedio"
+                )
+
+            return {
+                "status": "ok",
+                "propuesta_id": prop["propuesta_id"],
+                "version": prop.get("version", 1),
+                "origen_identificador": plan.get("origen_identificador"),
+                "indice_calidad_global": score,
+                "calificacion": _grade(score),
+                "duracion_estimada_red_dias": plan.get("duracion_estimada_red_dias"),
+                "total_elementos_ejecucion": plan.get("total_elementos_ejecucion"),
+                "bac_total_con_ci": plan.get("bac_total_con_ci"),
+                "cobertura_presupuestaria_pct": cobertura_pct,
+                "partidas_sin_asignar_count": len(unassigned),
+                "elementos_criticos_count": len(critical_codes),
+                "elementos_criticos": critical_codes[:20],
+                "ratio_pico_promedio": ratio_pico,
+                "cpm_resumen": cpm_by_code,
+                "resumen_metricas": report.resumen_metricas,
+                "indicadores_dcma": [i.model_dump(mode="json") for i in report.indicadores_dcma],
+                "hallazgos_ingenieriles": hallazgos,
+                "observaciones_cuestionables": obs[:40],
+                "recomendaciones_prioritarias": recomendaciones[:10],
+                "sugerencias_aplicables": sugerencias,
+                "puede_deshacer": bool(self._undo_stacks.get(prop["propuesta_id"])),
+            }
+

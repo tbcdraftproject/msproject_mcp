@@ -325,9 +325,9 @@ async def test_server_mcp_tools_emit_stderr_verbose_traces_without_polluting_std
     sample_com_app: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Las 23 @mcp.tool() preservan su esquema FastMCP y trazan solo a stderr."""
+    """Las 25 @mcp.tool() preservan su esquema FastMCP y trazan solo a stderr."""
     tools = await server.mcp.list_tools()
-    assert len(tools) == 23
+    assert len(tools) == 25
 
     stderr_buf = io.StringIO()
     temp_handler = logging.StreamHandler(stderr_buf)

@@ -27,13 +27,14 @@ import threading
 import time
 import webbrowser
 import zipfile
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
 import uvicorn
+from google import genai
 from google.genai import types
 from mcp import ClientSession
 from starlette.applications import Starlette
@@ -42,14 +43,21 @@ from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from msproject_mcp import configure_stderr_logging
+from msproject_mcp import server as mcp_server
 from msproject_mcp.bc3_parser import parse_bc3_file
+from msproject_mcp.diagnostics import collect_environment_diagnostics
 from msproject_mcp.gemini_client import (
     DEFAULT_GEMINI_MODEL,
+    FALLBACK_GEMINI_MODELS,
+    OVERLOAD_FAIL_FAST_ATTEMPTS,
     ContextCacheManager,
     GeminiQuotaController,
+    ModelOverloadedError,
     MSProjectGeminiOrchestrator,
+    _is_model_not_found,
     create_in_process_mcp_session,
     format_exception_message,
+    resolve_thinking_config,
 )
 
 try:
@@ -227,6 +235,10 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "permitir_cobertura_parcial": True,
         "confirmado": False,
     },
+    "auditar_propuesta_elementos": {
+        "holgura_maxima_dias": 44.0,
+    },
+    "diagnosticar_entorno_ms_project": {},
 }
 
 
@@ -1052,7 +1064,107 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       padding: 18px;
     }
     .modal-card h3 { margin: 0 0 8px; font-size: 1rem; color: #fde68a; }
+    .modal-card.wide { max-width: 900px; }
     .modal-card pre { max-height: 220px; overflow: auto; background: var(--panel-alt); padding: 8px; border-radius: 6px; font-size: 0.76rem; }
+    .diag-summary {
+      padding: 10px 12px;
+      border-radius: 8px;
+      margin-bottom: 12px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .diag-summary.ok { background: #052e16; border: 1px solid #16a34a; color: #bbf7d0; }
+    .diag-summary.warn { background: #451a03; border: 1px solid #d97706; color: #fde68a; }
+    .diag-summary.error { background: #450a0a; border: 1px solid #dc2626; color: #fecaca; }
+    .diag-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+    .diag-card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--muted);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.82rem;
+    }
+    .diag-card.ok { border-left-color: var(--ok); }
+    .diag-card.warn { border-left-color: var(--warn); }
+    .diag-card.error { border-left-color: var(--err); }
+    .diag-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .diag-solution {
+      margin-top: 6px;
+      padding: 6px 9px;
+      background: #172554;
+      border: 1px solid #1d4ed8;
+      border-radius: 6px;
+      color: #dbeafe;
+      font-size: 0.78rem;
+    }
+    .audit-kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .audit-kpi {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .audit-kpi .kpi-label { font-size: 0.71rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .audit-kpi .kpi-val { font-size: 1rem; font-weight: 700; margin-top: 2px; }
+    .audit-dictamen {
+      background: var(--panel-alt);
+      border: 1px solid #4c1d95;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      font-size: 0.83rem;
+      line-height: 1.45;
+    }
+    .audit-pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .audit-pill.alta, .audit-pill.error { background: #7f1d1d; color: #fecaca; }
+    .audit-pill.media, .audit-pill.warn { background: #78350f; color: #fde68a; }
+    .audit-pill.baja { background: #1e3a8a; color: #bfdbfe; }
+    .audit-pill.ia { background: #5b21b6; color: #ede9fe; }
+    .audit-pill.det { background: #0f766e; color: #ccfbf1; }
+    .audit-pill.ok { background: #14532d; color: #bbf7d0; }
+    .sug-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+    .sug-card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-left: 4px solid #7c3aed;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.81rem;
+    }
+    .sug-card.alta { border-left-color: var(--err); }
+    .sug-card.media { border-left-color: var(--warn); }
+    .sug-card.baja { border-left-color: var(--accent); }
+    .sug-head { display: flex; align-items: flex-start; gap: 8px; justify-content: space-between; flex-wrap: wrap; }
+    .sug-ops { margin-top: 6px; padding: 5px 8px; background: var(--bg); border-radius: 5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; color: #93c5fd; word-break: break-word; }
+    .audit-apply-banner {
+      padding: 8px 11px;
+      border-radius: 7px;
+      margin-bottom: 10px;
+      font-size: 0.82rem;
+    }
+    .audit-apply-banner.ok { background: #052e16; border: 1px solid #16a34a; color: #bbf7d0; }
+    .audit-apply-banner.err { background: #450a0a; border: 1px solid #dc2626; color: #fecaca; }
+    table.dcma-table { width: 100%; border-collapse: collapse; font-size: 0.76rem; margin-top: 6px; }
+    table.dcma-table th, table.dcma-table td { border-bottom: 1px solid var(--border); padding: 5px 7px; text-align: left; vertical-align: top; }
+    table.dcma-table th { color: var(--muted); font-weight: 600; }
     @media (max-width: 980px) {
       .prop-workspace { grid-template-columns: 1fr; }
       .prop-table-pane { border-right: none; border-bottom: 1px solid var(--border); max-height: 46vh; }
@@ -1085,6 +1197,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         <input type="checkbox" id="verboseToggle" checked />
         <span>🔊 Verborrear LLM</span>
       </label>
+      <button id="diagHeaderBtn" class="secondary" onclick="openDiagnosticsModal()" title="Comprobar conexión COM con MS Project, clave Gemini, Excel y .bc3">🩺 Diagnóstico</button>
       <button class="secondary" onclick="toggleConfigBanner()">🔑 Clave API</button>
       <button class="secondary" onclick="resetChat()">Nueva conversación</button>
       <span id="serverBadge" class="badge">MCP: conectando...</span>
@@ -1188,6 +1301,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button class="secondary" onclick="mergeSelectedElements()">🔗 Fusionar seleccionados</button>
       <button class="secondary" onclick="promptCreateElement()">➕ Nuevo EE</button>
       <button class="secondary" onclick="regenerateProposalNetwork()">🕸️ Regenerar Red</button>
+      <button id="auditPropBtn" class="primary" style="background:#7c3aed;" onclick="openProposalAuditModal()" title="Ejecutar auditoría DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic">🤖 Auditar propuesta</button>
       <span style="flex:1;"></span>
       <button class="approve" onclick="openDumpProposalModal()">🚀 Volcar a MS Project...</button>
     </div>
@@ -1249,6 +1363,49 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         <pre id="dumpPreviewJson">{}</pre>
       </details>
       <div id="dumpResultMsg" style="margin-top:10px;font-size:0.84rem;"></div>
+    </div>
+  </div>
+
+  <div id="diagModal" class="modal-backdrop">
+    <div class="modal-card">
+      <h3 style="color:var(--accent);">🩺 Diagnóstico de entorno Windows y runtime</h3>
+      <div id="diagSummaryBox" class="diag-summary warn">Comprobando entorno...</div>
+      <div id="diagChecksList" class="diag-list"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button class="primary" onclick="runEnvironmentDiagnostics()">🔄 Volver a comprobar</button>
+        <button class="secondary" onclick="copyDiagnosticsReport()">📋 Copiar diagnóstico</button>
+        <span id="diagCopyStatus" style="font-size:0.78rem;color:var(--muted);"></span>
+        <span style="flex:1;"></span>
+        <button class="danger" onclick="closeDiagnosticsModal()">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="auditModal" class="modal-backdrop">
+    <div class="modal-card wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 style="margin:0;color:#ddd6fe;">🤖 Auditoría automática de propuesta (DCMA-14 + IA)</h3>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <label style="font-size:0.8rem;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="auditUseAiChk" type="checkbox" checked /> Incluir crítica con IA Gemini
+          </label>
+          <button class="secondary" onclick="runProposalAudit()">🔄 Re-auditar</button>
+          <button id="auditUndoBtn" class="secondary" onclick="undoFromAuditModal()" disabled>↩️ Deshacer último cambio</button>
+          <button class="danger" onclick="closeProposalAuditModal()">Cerrar</button>
+        </div>
+      </div>
+      <div id="auditApplyResult" class="audit-apply-banner ok" style="display:none;"></div>
+      <div id="auditKpisBox" class="audit-kpis"></div>
+      <div id="auditDictamenBox" class="audit-dictamen">Pulsa "Re-auditar" para analizar la propuesta activa.</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 8px;">
+        <strong id="auditSugHeader" style="font-size:0.88rem;color:#e2e8f0;">⚡ Cambios sugeridos aplicables en 1 clic</strong>
+        <button id="auditApplySelectedBtn" class="approve" onclick="applySelectedAuditSuggestions()" disabled>✅ Aplicar seleccionadas</button>
+      </div>
+      <div id="auditSuggestionsList" class="sug-list"></div>
+      <details style="margin-top:8px;">
+        <summary style="cursor:pointer;color:var(--accent);font-size:0.82rem;">Ver indicadores DCMA-14 y hallazgos constructivos</summary>
+        <div id="auditDcmaDetails" style="margin-top:8px;"></div>
+      </details>
     </div>
   </div>
 
@@ -2729,6 +2886,333 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    let lastDiagReport = null;
+    const auditState = {
+      data: null,
+      suggestions: [],
+      selectedIds: new Set(),
+    };
+
+    function diagIcon(estado) {
+      if (estado === "ok") return "✅";
+      if (estado === "error") return "❌";
+      return "⚠️";
+    }
+
+    async function openDiagnosticsModal() {
+      document.getElementById("diagCopyStatus").textContent = "";
+      document.getElementById("diagModal").classList.add("open");
+      await runEnvironmentDiagnostics();
+    }
+
+    function closeDiagnosticsModal() {
+      document.getElementById("diagModal").classList.remove("open");
+    }
+
+    async function runEnvironmentDiagnostics() {
+      const box = document.getElementById("diagSummaryBox");
+      const list = document.getElementById("diagChecksList");
+      box.className = "diag-summary warn";
+      box.textContent = "Comprobando MS Project COM, Gemini API, Excel, .bc3 y Python...";
+      list.innerHTML = "";
+      try {
+        const res = await fetch("/api/diagnostics");
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          box.className = "diag-summary error";
+          box.textContent = `Error ejecutando diagnóstico: ${data.message || res.statusText}`;
+          return;
+        }
+        lastDiagReport = data;
+        const gState = data.estado_global || "warn";
+        box.className = `diag-summary ${gState}`;
+        box.innerHTML = `<span>${diagIcon(gState)} ${escapeHtml(data.resumen || "Diagnóstico completado.")}</span><span style="font-size:0.75rem;font-weight:400;">${escapeHtml(data.plataforma || "")} · Python ${escapeHtml(data.python_version || "")}</span>`;
+        const checks = Array.isArray(data.checks) ? data.checks : [];
+        let html = "";
+        for (const ch of checks) {
+          const st = ch.estado || "warn";
+          const solHtml = ch.solucion
+            ? `<div class="diag-solution">💡 <strong>Solución:</strong> ${escapeHtml(ch.solucion)}</div>`
+            : "";
+          html += `<div class="diag-card ${escapeHtml(st)}">
+            <div class="diag-card-head">
+              <strong>${diagIcon(st)} ${escapeHtml(ch.titulo || ch.id || "")}</strong>
+              <span class="audit-pill ${escapeHtml(st)}">${escapeHtml(st)}</span>
+            </div>
+            <div style="color:#cbd5e1;">${escapeHtml(ch.detalle || "")}</div>
+            ${solHtml}
+          </div>`;
+        }
+        list.innerHTML = html || "<div style='color:var(--muted);'>Sin resultados.</div>";
+      } catch (err) {
+        box.className = "diag-summary error";
+        box.textContent = `Error de red al diagnosticar: ${err.message || err}`;
+      }
+    }
+
+    async function copyDiagnosticsReport() {
+      const st = document.getElementById("diagCopyStatus");
+      if (!lastDiagReport) {
+        st.textContent = "Primero ejecuta el diagnóstico.";
+        return;
+      }
+      const txt = JSON.stringify(lastDiagReport, null, 2);
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = txt;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        st.textContent = "Informe JSON copiado al portapapeles.";
+      } catch (err) {
+        st.textContent = `No se pudo copiar: ${err.message || err}`;
+      }
+    }
+
+    function showAuditBanner(msg, kind) {
+      const el = document.getElementById("auditApplyResult");
+      el.className = `audit-apply-banner ${kind === "err" ? "err" : "ok"}`;
+      el.textContent = msg;
+      el.style.display = "block";
+    }
+
+    async function openProposalAuditModal() {
+      if (!propState.activeId) {
+        setPropStatus("Genera primero una propuesta antes de auditar.", "warn");
+        return;
+      }
+      document.getElementById("auditApplyResult").style.display = "none";
+      document.getElementById("auditModal").classList.add("open");
+      await runProposalAudit();
+    }
+
+    function closeProposalAuditModal() {
+      document.getElementById("auditModal").classList.remove("open");
+    }
+
+    async function runProposalAudit() {
+      if (!propState.activeId) return;
+      const useAi = Boolean(document.getElementById("auditUseAiChk").checked);
+      const model = document.getElementById("modelSelect").value;
+      const dictEl = document.getElementById("auditDictamenBox");
+      const kpiEl = document.getElementById("auditKpisBox");
+      const listEl = document.getElementById("auditSuggestionsList");
+      const applySelBtn = document.getElementById("auditApplySelectedBtn");
+      dictEl.innerHTML = useAi
+        ? "Analizando red DCMA-14, CPM, Curva S y consultando dictamen ingenieril con Gemini..."
+        : "Analizando red DCMA-14, CPM y Curva S de forma determinista...";
+      kpiEl.innerHTML = "";
+      listEl.innerHTML = "";
+      applySelBtn.disabled = true;
+
+      try {
+        const res = await fetch("/api/propuesta/auditar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            propuesta_id: propState.activeId,
+            usar_ia: useAi,
+            model: model,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          dictEl.innerHTML = `<span style="color:#fca5a5;">Error auditando propuesta: ${escapeHtml(data.message || res.statusText)}</span>`;
+          return;
+        }
+        renderProposalAuditResult(data);
+      } catch (err) {
+        dictEl.innerHTML = `<span style="color:#fca5a5;">Error de red: ${escapeHtml(err.message || String(err))}</span>`;
+      }
+    }
+
+    function renderProposalAuditResult(data) {
+      auditState.data = data;
+      auditState.suggestions = Array.isArray(data.sugerencias_aplicables) ? data.sugerencias_aplicables : [];
+      auditState.selectedIds = new Set(
+        auditState.suggestions
+          .filter(s => s.severidad === "alta" || s.severidad === "media")
+          .map(s => s.id)
+      );
+
+      document.getElementById("auditUndoBtn").disabled = !data.puede_deshacer;
+      const score = Number(data.indice_calidad_global || 0);
+      const scoreColor = score >= 85 ? "#4ade80" : (score >= 65 ? "#fbbf24" : "#f87171");
+      document.getElementById("auditKpisBox").innerHTML = `
+        <div class="audit-kpi"><div class="kpi-label">Índice Calidad DCMA-14</div><div class="kpi-val" style="color:${scoreColor};">${score} / 100 · ${escapeHtml(data.calificacion || "")}</div></div>
+        <div class="audit-kpi"><div class="kpi-label">Plazo Red · EEs Críticos</div><div class="kpi-val">${data.duracion_estimada_red_dias ?? 0} d · ${data.elementos_criticos_count ?? 0} críticos</div></div>
+        <div class="audit-kpi"><div class="kpi-label">Cobertura BAC</div><div class="kpi-val">${data.cobertura_presupuestaria_pct ?? 0}% (${data.partidas_sin_asignar_count ?? 0} pend.)</div></div>
+        <div class="audit-kpi"><div class="kpi-label">Ratio Pico/Prom. Curva S</div><div class="kpi-val">${data.ratio_pico_promedio != null ? data.ratio_pico_promedio + "×" : "—"}</div></div>
+      `;
+
+      const dict = data.dictamen_ia || {};
+      const srcBadge = dict.fuente === "ia_gemini"
+        ? `<span class="audit-pill ia">🤖 IA Gemini (${escapeHtml(dict.modelo_usado || "")})</span>`
+        : `<span class="audit-pill det">⚙️ Motor Determinista</span>`;
+      const warnHtml = data.aviso_ia
+        ? `<div style="margin-top:6px;padding:5px 8px;border-radius:6px;background:#451a03;color:#fde68a;font-size:0.78rem;">ℹ️ ${escapeHtml(data.aviso_ia)}</div>`
+        : "";
+      const strengths = Array.isArray(dict.puntos_fuertes) && dict.puntos_fuertes.length
+        ? `<div style="margin-top:6px;"><strong style="color:#86efac;">Puntos fuertes:</strong> ${dict.puntos_fuertes.map(x => escapeHtml(x)).join(" · ")}</div>`
+        : "";
+      const risks = Array.isArray(dict.riesgos_clave) && dict.riesgos_clave.length
+        ? `<div style="margin-top:4px;"><strong style="color:#fca5a5;">Riesgos clave:</strong> ${dict.riesgos_clave.map(x => escapeHtml(x)).join(" · ")}</div>`
+        : "";
+      const discHtml = data.sugerencias_ia_descartadas
+        ? `<div style="margin-top:4px;font-size:0.73rem;color:var(--muted);">(${data.sugerencias_ia_descartadas} sugerencia(s) IA descartada(s) por validación determinista de códigos/reglas.)</div>`
+        : "";
+      document.getElementById("auditDictamenBox").innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;">
+          <strong>Dictamen de Ingeniería · ${escapeHtml(data.propuesta_id || "")} v${data.version ?? 1}</strong>
+          ${srcBadge}
+        </div>
+        <div>${escapeHtml(dict.resumen_ejecutivo || "")}</div>
+        ${strengths}${risks}${warnHtml}${discHtml}
+      `;
+
+      renderAuditSuggestions();
+      renderAuditDcmaDetails(data);
+    }
+
+    function renderAuditSuggestions() {
+      const listEl = document.getElementById("auditSuggestionsList");
+      const hdrEl = document.getElementById("auditSugHeader");
+      const sugs = auditState.suggestions;
+      hdrEl.textContent = `⚡ Cambios sugeridos aplicables en 1 clic (${sugs.length})`;
+      if (!sugs.length) {
+        listEl.innerHTML = `<div class="diag-card ok">✅ No se detectan ajustes automáticos pendientes. La propuesta está lista para revisar y volcar.</div>`;
+        document.getElementById("auditApplySelectedBtn").disabled = true;
+        return;
+      }
+      let html = "";
+      sugs.forEach((s, idx) => {
+        const sev = s.severidad || "media";
+        const isIa = s.origen === "ia_gemini";
+        const srcTag = isIa
+          ? `<span class="audit-pill ia">🤖 IA</span>`
+          : `<span class="audit-pill det">⚙️ Regla</span>`;
+        const checked = auditState.selectedIds.has(s.id) ? "checked" : "";
+        const opsPreview = JSON.stringify(s.operaciones || []);
+        html += `<div class="sug-card ${escapeHtml(sev)}">
+          <div class="sug-head">
+            <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;flex:1;min-width:220px;">
+              <input type="checkbox" ${checked} onchange="toggleAuditSuggestion('${escapeHtml(s.id)}', this.checked)" style="margin-top:3px;" />
+              <div>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:2px;">
+                  <strong>${escapeHtml(s.titulo || "Sugerencia")}</strong>
+                  <span class="audit-pill ${escapeHtml(sev)}">${escapeHtml(sev)}</span>
+                  ${srcTag}
+                </div>
+                <div style="color:#cbd5e1;">${escapeHtml(s.motivo || "")}</div>
+                ${s.impacto_estimado ? `<div style="color:#86efac;font-size:0.76rem;margin-top:2px;">Impacto: ${escapeHtml(s.impacto_estimado)}</div>` : ""}
+              </div>
+            </label>
+            <button class="primary" style="padding:6px 11px;font-size:0.78rem;white-space:nowrap;" onclick="applyAuditSuggestionAt(${idx})">⚡ Aplicar en 1 clic</button>
+          </div>
+          <div class="sug-ops">${escapeHtml(opsPreview)}</div>
+        </div>`;
+      });
+      listEl.innerHTML = html;
+      updateApplySelectedBtn();
+    }
+
+    function toggleAuditSuggestion(id, checked) {
+      if (checked) auditState.selectedIds.add(id);
+      else auditState.selectedIds.delete(id);
+      updateApplySelectedBtn();
+    }
+
+    function updateApplySelectedBtn() {
+      const btn = document.getElementById("auditApplySelectedBtn");
+      const n = auditState.selectedIds.size;
+      btn.disabled = n === 0;
+      btn.textContent = n > 0 ? `✅ Aplicar seleccionadas (${n})` : "✅ Aplicar seleccionadas";
+    }
+
+    function renderAuditDcmaDetails(data) {
+      const box = document.getElementById("auditDcmaDetails");
+      const inds = Array.isArray(data.indicadores_dcma) ? data.indicadores_dcma : [];
+      const findings = Array.isArray(data.hallazgos_ingenieriles) ? data.hallazgos_ingenieriles : [];
+      let fHtml = "";
+      if (findings.length) {
+        fHtml = "<div style='margin-bottom:8px;'><strong>Hallazgos constructivos / presupuestarios:</strong>";
+        for (const f of findings) {
+          fHtml += `<div style="margin-top:4px;font-size:0.77rem;"><span class="audit-pill ${escapeHtml(f.severidad || "media")}">${escapeHtml(f.severidad || "")}</span> <strong>${escapeHtml(f.codigo || "")}</strong>: ${escapeHtml(f.descripcion || "")}</div>`;
+        }
+        fHtml += "</div>";
+      }
+      let rows = "";
+      for (const ind of inds) {
+        const icon = ind.cumple ? "✅" : "⚠️";
+        const unit = ind.unidad === "%" ? "%" : ` ${escapeHtml(ind.unidad || "")}`;
+        rows += `<tr>
+          <td><strong>${escapeHtml(ind.id || "")}</strong></td>
+          <td>${escapeHtml(ind.nombre || "")}</td>
+          <td>${icon} ${ind.valor}${unit}</td>
+          <td>${ind.umbral}${unit}</td>
+          <td>${ind.tareas_afectadas ?? 0}</td>
+        </tr>`;
+      }
+      box.innerHTML = `${fHtml}<table class="dcma-table"><thead><tr><th>ID</th><th>Indicador</th><th>Valor</th><th>Umbral</th><th>Afectadas</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    async function applyAuditOperations(ops, label) {
+      if (!propState.activeId || !Array.isArray(ops) || !ops.length) return;
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        operaciones: ops,
+      });
+      if (out.status !== "ok") {
+        showAuditBanner(`No se pudo aplicar (${label}): ${out.message || out.mensaje || JSON.stringify(out)}`, "err");
+        return;
+      }
+      const ch = out.cambio_aplicado || {};
+      const deltaDur = ch.delta_duracion_dias != null ? `${ch.delta_duracion_dias >= 0 ? "+" : ""}${ch.delta_duracion_dias} d` : "—";
+      const deltaEl = ch.delta_elementos != null ? `${ch.delta_elementos >= 0 ? "+" : ""}${ch.delta_elementos} EE` : "—";
+      showAuditBanner(
+        `Aplicado: ${label} (ahora v${out.version} | Δ duración: ${deltaDur} | Δ elementos: ${deltaEl} | cobertura: ${out.cobertura_presupuestaria_pct}%). Puedes revertirlo con '↩️ Deshacer último cambio'.`,
+        "ok"
+      );
+      await loadProposalSummary(propState.activeId);
+      await runProposalAudit();
+    }
+
+    async function applyAuditSuggestionAt(idx) {
+      const sug = auditState.suggestions[idx];
+      if (!sug) return;
+      await applyAuditOperations(sug.operaciones || [], sug.titulo || sug.id);
+    }
+
+    async function applySelectedAuditSuggestions() {
+      const chosen = auditState.suggestions.filter(s => auditState.selectedIds.has(s.id));
+      if (!chosen.length) return;
+      const mergedOps = [];
+      for (const s of chosen) {
+        for (const op of (s.operaciones || [])) mergedOps.push(op);
+      }
+      await applyAuditOperations(mergedOps, `${chosen.length} sugerencia(s) seleccionada(s)`);
+    }
+
+    async function undoFromAuditModal() {
+      if (!propState.activeId) return;
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "deshacer",
+      });
+      if (out.status !== "ok") {
+        showAuditBanner(`Error al deshacer: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      showAuditBanner(`Cambio deshecho (ahora v${out.version}).`, "ok");
+      await loadProposalSummary(propState.activeId);
+      await runProposalAudit();
+    }
+
     loadConfig();
     loadSchema();
   </script>
@@ -2742,6 +3226,7 @@ def create_inspector_app(
     orchestrator_factory: Callable[[str], Any] | None = None,
     dotenv_path: Path | None = None,
     bc3_upload_dir: Path | None = None,
+    ai_proposal_auditor: Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] | None = None,
 ) -> Starlette:
     """Crea la aplicación ASGI de Chat en lenguaje natural + Inspector Técnico MCP."""
     target_env_file = dotenv_path or _DEFAULT_DOTENV_PATH
@@ -3327,15 +3812,358 @@ def create_inspector_app(
             }
         )
 
+    def _parse_ai_json_payload(raw_text: str) -> dict[str, Any]:
+        cleaned = str(raw_text or "").strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+            cleaned = cleaned.strip()
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            obj = json.loads(cleaned[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        raise ValueError("La respuesta de IA no contiene un objeto JSON válido.")
+
+    def _build_ai_audit_dossier(
+        prop_snap: dict[str, Any],
+        det_audit: dict[str, Any],
+    ) -> dict[str, Any]:
+        plan = prop_snap.get("plan") or {}
+        all_els = plan.get("elementos") or []
+        crit_set = set(det_audit.get("elementos_criticos") or [])
+        cpm_map = det_audit.get("cpm_resumen") or {}
+
+        sorted_els = sorted(
+            all_els,
+            key=lambda e: (
+                0 if e.get("codigo_elemento") in crit_set else 1,
+                -float(e.get("duracion_dias") or 0.0),
+                -float(e.get("bac_coste_con_ci") or 0.0),
+            ),
+        )
+        sample_els = [
+            {
+                "codigo_elemento": e.get("codigo_elemento"),
+                "nombre_tarea": str(e.get("nombre_tarea") or "")[:72],
+                "duracion_dias": e.get("duracion_dias"),
+                "bac_coste_con_ci": e.get("bac_coste_con_ci"),
+                "relacion_interna": e.get("relacion_interna"),
+                "num_partidas": e.get("num_partidas_condensadas"),
+                "predecesoras_internas": list(e.get("predecesoras_internas") or [])[:6],
+                "critica": bool((cpm_map.get(str(e.get("codigo_elemento") or "")) or {}).get("critica")),
+                "holgura_dias": (cpm_map.get(str(e.get("codigo_elemento") or "")) or {}).get("holgura_total_dias"),
+            }
+            for e in sorted_els[:80]
+        ]
+        top15 = sample_els[:15]
+        dcma_failed = [
+            i for i in (det_audit.get("indicadores_dcma") or []) if not i.get("cumple")
+        ]
+        return {
+            "propuesta_id": det_audit.get("propuesta_id"),
+            "version": det_audit.get("version"),
+            "origen": det_audit.get("origen_identificador"),
+            "kpis": {
+                "indice_calidad_global": det_audit.get("indice_calidad_global"),
+                "calificacion": det_audit.get("calificacion"),
+                "duracion_estimada_red_dias": det_audit.get("duracion_estimada_red_dias"),
+                "total_elementos_ejecucion": det_audit.get("total_elementos_ejecucion"),
+                "bac_total_con_ci": det_audit.get("bac_total_con_ci"),
+                "cobertura_presupuestaria_pct": det_audit.get("cobertura_presupuestaria_pct"),
+                "partidas_sin_asignar_count": det_audit.get("partidas_sin_asignar_count"),
+                "ratio_pico_promedio": det_audit.get("ratio_pico_promedio"),
+            },
+            "dcma_incumplidos": dcma_failed,
+            "hallazgos_ingenieriles": det_audit.get("hallazgos_ingenieriles") or [],
+            "observaciones_cuestionables": (det_audit.get("observaciones_cuestionables") or [])[:20],
+            "top_15_elementos": top15,
+            "elementos_disponibles": sample_els,
+            "sugerencias_deterministas_existentes": [
+                {
+                    "titulo": s.get("titulo"),
+                    "operaciones": s.get("operaciones"),
+                }
+                for s in (det_audit.get("sugerencias_aplicables") or [])
+            ],
+        }
+
+    def _build_default_dictamen(det_audit: dict[str, Any]) -> dict[str, Any]:
+        score = float(det_audit.get("indice_calidad_global") or 0.0)
+        grade = str(det_audit.get("calificacion") or "")
+        n_find = len(det_audit.get("hallazgos_ingenieriles") or [])
+        n_sug = len(det_audit.get("sugerencias_aplicables") or [])
+        cob = float(det_audit.get("cobertura_presupuestaria_pct") or 0.0)
+        dur = det_audit.get("duracion_estimada_red_dias")
+        strengths: list[str] = []
+        risks: list[str] = []
+        if cob >= 99.95:
+            strengths.append("Cobertura presupuestaria completa (100% BAC)")
+        else:
+            risks.append(f"Cobertura parcial ({cob:.2f}%): existen partidas sin asignar")
+        if score >= 85:
+            strengths.append(f"Calidad DCMA-14 destacada ({score}/100)")
+        elif score < 65:
+            risks.append(f"Calidad DCMA-14 baja ({score}/100)")
+        for f in (det_audit.get("hallazgos_ingenieriles") or [])[:3]:
+            risks.append(f"{f.get('codigo')}: {f.get('descripcion')}")
+        return {
+            "fuente": "motor_determinista",
+            "modelo_usado": None,
+            "resumen_ejecutivo": (
+                f"Evaluación determinista completada: {score}/100 ({grade}), plazo estimado "
+                f"{dur} d, {n_find} hallazgo(s) y {n_sug} cambio(s) sugerido(s) aplicable(s) en 1 clic."
+            ),
+            "puntos_fuertes": strengths,
+            "riesgos_clave": risks,
+        }
+
+    async def _invoke_gemini_proposal_audit(
+        dossier: dict[str, Any],
+        requested_model: str,
+        api_key: str,
+    ) -> tuple[dict[str, Any], str]:
+        prompt = (
+            "Eres un ingeniero jefe de planificación de obra civil (PMBOK, DCMA-14, EVM). "
+            "Revisa la siguiente propuesta de Elementos de Ejecución (JSON) antes de volcarla "
+            "a Microsoft Project y devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown) "
+            "con la estructura exacta:\n"
+            "{\n"
+            '  "resumen_ejecutivo": "diagnóstico breve en español (máx 3 frases)",\n'
+            '  "puntos_fuertes": ["..."],\n'
+            '  "riesgos_clave": ["..."],\n'
+            '  "sugerencias_ia": [\n'
+            "    {\n"
+            '      "severidad": "alta|media|baja",\n'
+            '      "titulo": "título breve accionable",\n'
+            '      "motivo": "justificación técnica concisa",\n'
+            '      "impacto_estimado": "efecto esperado en plazo/coste/DCMA",\n'
+            '      "operaciones": [{"accion": "modificar_elemento|dividir|fusionar|ajustar_parametros", ...}]\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+            "REGLAS ESTRICTAS:\n"
+            "- Usa únicamente 'codigo_elemento' que existan en 'elementos_disponibles'.\n"
+            "- No inventes códigos ni dupliques exactamente 'sugerencias_deterministas_existentes'.\n"
+            "- Máximo 5 sugerencias IA concretas y ejecutables.\n"
+            "- Para 'modificar_elemento' usa campos válidos: codigo_elemento, num_equipos, "
+            "relacion_interna ('paralelo'|'secuencial'), predecesoras_internas, nuevo_nombre, notas_usuario.\n"
+            "- Para 'dividir' usa: codigo_elemento, factor_division (0<f<1), vinculo_division ('FC'|'CC'|'paralelo'), nuevo_nombre.\n"
+            "- Para 'fusionar' usa: codigos_elementos (lista >=2), nuevo_nombre.\n"
+            "- Para 'ajustar_parametros' usa: modo_red, plazo_objetivo_meses, regenerar_red.\n\n"
+            f"PROPUESTA:\n{json.dumps(dossier, ensure_ascii=False)}"
+        )
+
+        client = genai.Client(api_key=api_key)
+        candidates = [requested_model]
+        for fb in FALLBACK_GEMINI_MODELS:
+            if fb not in candidates:
+                candidates.append(fb)
+
+        last_exc: BaseException | None = None
+        for cand_model in candidates:
+            try:
+                cfg_kwargs: dict[str, Any] = {"response_mime_type": "application/json"}
+                t_cfg = resolve_thinking_config(cand_model)
+                if t_cfg is not None:
+                    cfg_kwargs["thinking_config"] = t_cfg
+                config = types.GenerateContentConfig(**cfg_kwargs)
+
+                async def _call(m: str = cand_model, c: types.GenerateContentConfig = config) -> Any:
+                    return await client.aio.models.generate_content(
+                        model=m,
+                        contents=prompt,
+                        config=c,
+                    )
+
+                resp = await quota_controller.execute_with_retry(
+                    _call,
+                    estimated_tokens=max(1024, len(prompt) // 4),
+                    overload_fail_fast=OVERLOAD_FAIL_FAST_ATTEMPTS,
+                )
+                raw_txt = getattr(resp, "text", None) or ""
+                if not raw_txt and getattr(resp, "candidates", None):
+                    parts = getattr(getattr(resp.candidates[0], "content", None), "parts", None) or []
+                    raw_txt = "\n".join(str(getattr(p, "text", "")) for p in parts if getattr(p, "text", None))
+                parsed = _parse_ai_json_payload(raw_txt)
+                return parsed, cand_model
+            except ModelOverloadedError as exc:
+                last_exc = exc.original
+                logger.warning("Auditoría IA: modelo %s sobrecargado; probando fallback.", cand_model)
+                continue
+            except Exception as exc:
+                last_exc = exc
+                if _is_model_not_found(exc):
+                    logger.warning("Auditoría IA: modelo %s no disponible; probando fallback.", cand_model)
+                    continue
+                raise
+        raise last_exc or RuntimeError("Ningún modelo Gemini respondió a la auditoría.")
+
+    async def api_diagnostics(_request: Request) -> JSONResponse:
+        try:
+            report = await asyncio.to_thread(
+                collect_environment_diagnostics,
+                server_env=server_env,
+                dotenv_path=target_env_file,
+                bc3_upload_dir=target_bc3_dir,
+                proposals_dir=_REPO_ROOT / "data" / "propuestas",
+                project_adapter=mcp_server._project_adapter,
+            )
+            return JSONResponse(report)
+        except Exception as exc:
+            logger.exception("Error ejecutando diagnóstico de entorno")
+            return JSONResponse(
+                {"status": "error", "message": format_exception_message(exc)},
+                status_code=500,
+            )
+
+    async def api_audit_proposal(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"status": "error", "message": "Se esperaba un objeto JSON."},
+                status_code=400,
+            )
+
+        propuesta_id = str(body.get("propuesta_id") or "").strip() or None
+        usar_ia = bool(body.get("usar_ia", True))
+        req_model = str(body.get("model") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+        store = mcp_server.get_proposal_store()
+        det_audit = await asyncio.to_thread(
+            store.auditar_propuesta,
+            propuesta_id=propuesta_id,
+        )
+        if det_audit.get("status") != "ok":
+            status_code = 404 if det_audit.get("error_code") == "proposal_not_found" else 400
+            return JSONResponse(det_audit, status_code=status_code)
+
+        pid = str(det_audit["propuesta_id"])
+        dictamen = _build_default_dictamen(det_audit)
+        aviso_ia: str | None = None
+        descartadas = 0
+        merged_suggestions = list(det_audit.get("sugerencias_aplicables") or [])
+        seen_ops_sigs = {
+            json.dumps(s.get("operaciones") or [], sort_keys=True, ensure_ascii=False)
+            for s in merged_suggestions
+        }
+
+        if usar_ia:
+            api_key = _current_api_key()
+            if ai_proposal_auditor is None and not api_key:
+                aviso_ia = (
+                    "No hay GEMINI_API_KEY configurada: se muestra únicamente la auditoría "
+                    "y las sugerencias deterministas (DCMA-14 + reglas ingenieriles)."
+                )
+            else:
+                prop_snap = store.get_proposal_snapshot(pid) or {}
+                dossier = _build_ai_audit_dossier(prop_snap, det_audit)
+                try:
+                    if ai_proposal_auditor is not None:
+                        ai_raw = await ai_proposal_auditor(dossier, req_model)
+                        model_used = str(ai_raw.get("modelo_usado") or req_model)
+                    else:
+                        ai_raw, model_used = await _invoke_gemini_proposal_audit(
+                            dossier, req_model, api_key
+                        )
+
+                    if not isinstance(ai_raw, dict):
+                        raise ValueError("Respuesta de auditoría IA inesperada (no es JSON objeto).")
+
+                    dictamen = {
+                        "fuente": "ia_gemini",
+                        "modelo_usado": model_used,
+                        "resumen_ejecutivo": str(
+                            ai_raw.get("resumen_ejecutivo") or dictamen["resumen_ejecutivo"]
+                        ).strip(),
+                        "puntos_fuertes": [
+                            str(x).strip()
+                            for x in (ai_raw.get("puntos_fuertes") or [])
+                            if str(x).strip()
+                        ][:6],
+                        "riesgos_clave": [
+                            str(x).strip()
+                            for x in (ai_raw.get("riesgos_clave") or [])
+                            if str(x).strip()
+                        ][:6],
+                    }
+
+                    ia_idx = 0
+                    for raw_sug in (ai_raw.get("sugerencias_ia") or [])[:8]:
+                        if not isinstance(raw_sug, dict):
+                            descartadas += 1
+                            continue
+                        ops = raw_sug.get("operaciones")
+                        if not isinstance(ops, list) or not ops:
+                            descartadas += 1
+                            continue
+                        ok, reason = store.validate_suggested_operations(pid, ops)
+                        if not ok:
+                            descartadas += 1
+                            logger.info(
+                                "Sugerencia IA descartada en %s: %s", pid, reason
+                            )
+                            continue
+                        sig = json.dumps(ops, sort_keys=True, ensure_ascii=False)
+                        if sig in seen_ops_sigs:
+                            continue
+                        seen_ops_sigs.add(sig)
+                        ia_idx += 1
+                        sev = str(raw_sug.get("severidad") or "media").strip().lower()
+                        if sev not in ("alta", "media", "baja"):
+                            sev = "media"
+                        merged_suggestions.append(
+                            {
+                                "id": f"IA-{ia_idx:02d}",
+                                "origen": "ia_gemini",
+                                "severidad": sev,
+                                "categoria": "ia",
+                                "titulo": str(raw_sug.get("titulo") or f"Sugerencia IA #{ia_idx}").strip(),
+                                "motivo": str(raw_sug.get("motivo") or "").strip(),
+                                "impacto_estimado": str(raw_sug.get("impacto_estimado") or "").strip(),
+                                "codigos_afectados": [
+                                    str(op.get("codigo_elemento"))
+                                    for op in ops
+                                    if isinstance(op, dict) and op.get("codigo_elemento")
+                                ],
+                                "operaciones": ops,
+                            }
+                        )
+                except Exception as exc:
+                    logger.warning("Fallo consultando dictamen IA para %s: %s", pid, exc)
+                    aviso_ia = (
+                        "No se pudo completar el dictamen con IA Gemini; se muestra la "
+                        f"auditoría determinista completa. ({format_exception_message(exc)})"
+                    )
+
+        payload = dict(det_audit)
+        payload["dictamen_ia"] = dictamen
+        payload["aviso_ia"] = aviso_ia
+        payload["sugerencias_aplicables"] = merged_suggestions
+        payload["sugerencias_ia_descartadas"] = descartadas
+        return JSONResponse(payload)
+
     routes = [
         Route("/", endpoint=index, methods=["GET"]),
         Route("/api/config", endpoint=api_config, methods=["GET"]),
         Route("/api/config/api-key", endpoint=api_save_api_key, methods=["POST"]),
+        Route("/api/diagnostics", endpoint=api_diagnostics, methods=["GET"]),
         Route("/api/chat", endpoint=api_chat, methods=["POST"]),
         Route("/api/chat/stream", endpoint=api_chat_stream, methods=["POST"]),
         Route("/api/chat/confirm", endpoint=api_chat_confirm, methods=["POST"]),
         Route("/api/chat/reset", endpoint=api_chat_reset, methods=["POST"]),
         Route("/api/propuesta/upload-bc3", endpoint=api_upload_bc3, methods=["POST"]),
+        Route("/api/propuesta/auditar", endpoint=api_audit_proposal, methods=["POST"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),
         Route("/api/call-tool", endpoint=api_call_tool, methods=["POST"]),
         Route("/api/read-resource", endpoint=api_read_resource, methods=["POST"]),

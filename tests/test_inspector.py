@@ -48,6 +48,8 @@ async def test_native_inspector_serves_html_and_executes_mcp_calls(
             "consultar_propuesta_elementos",
             "editar_propuesta_elementos",
             "volcar_propuesta_ms_project",
+            "auditar_propuesta_elementos",
+            "diagnosticar_entorno_ms_project",
             "condensar_elementos_ejecucion_ms_project",
             "importar_capitulo_excel_a_ms_project",
             "crear_tarea_ms_project",

@@ -29,6 +29,7 @@ from msproject_mcp import (
 )
 from msproject_mcp.bc3_parser import buscar_en_documento_bc3, parse_bc3_file
 from msproject_mcp.cbs_wbs_condenser import condensar_cbs_a_elementos_ejecucion
+from msproject_mcp.diagnostics import collect_environment_diagnostics
 from msproject_mcp.excel_engine import ExcelCalculationEngine
 from msproject_mcp.proposal_store import ProposalStore
 from msproject_mcp.project_adapter import (
@@ -1459,6 +1460,71 @@ def volcar_propuesta_ms_project(
         return {
             "status": "error",
             "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+@_trace_mcp_tool
+def auditar_propuesta_elementos(
+    propuesta_id: str | None = None,
+    duracion_maxima_dias: float | None = None,
+    holgura_maxima_dias: float = 44.0,
+) -> dict[str, Any]:
+    """Audita una propuesta editable BC3/Excel → EE antes de volcarla a Microsoft Project.
+
+    Ejecuta evaluación DCMA-14, pase CPM de holguras, reglas constructivas, cobertura
+    presupuestaria y genera sugerencias deterministas aplicables en 1 clic.
+
+    Args:
+        propuesta_id: Identificador de la propuesta (omite para usar la activa).
+        duracion_maxima_dias: Umbral máximo de duración por tajo en días laborables (DCMA-08).
+        holgura_maxima_dias: Umbral máximo de holgura total en días laborables (DCMA-06).
+
+    Returns:
+        Diccionario JSON con ``indice_calidad_global``, ``calificacion``,
+        ``indicadores_dcma``, ``hallazgos_ingenieriles``, ``cpm_resumen`` y
+        ``sugerencias_aplicables`` listas para ``editar_propuesta_elementos``.
+    """
+    try:
+        return get_proposal_store().auditar_propuesta(
+            propuesta_id=propuesta_id,
+            duracion_maxima_dias=duracion_maxima_dias,
+            holgura_maxima_dias=holgura_maxima_dias,
+        )
+    except Exception as exc:
+        logger.exception("Error inesperado en auditar_propuesta_elementos")
+        return {
+            "status": "error",
+            "error_code": "proposal_audit_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+@_trace_mcp_tool
+def diagnosticar_entorno_ms_project() -> dict[str, Any]:
+    """Diagnostica de forma pasiva la conexión COM, Gemini API, Excel, .bc3 y entorno Python.
+
+    No abre instancias ocultas de Microsoft Project ni modifica archivos del usuario;
+    detecta conflictos de privilegios Windows (``0x80080005``) y sugiere remedios.
+
+    Returns:
+        Diccionario JSON con ``estado_global`` (``ok``/``warn``/``error``),
+        ``resumen`` y la lista detallada de ``checks`` con soluciones accionables.
+    """
+    try:
+        return collect_environment_diagnostics(
+            project_adapter=_project_adapter,
+            dotenv_path=_REPO_ROOT / ".env",
+            bc3_upload_dir=_REPO_ROOT / "data" / "bc3_imports",
+            proposals_dir=_REPO_ROOT / "data" / "propuestas",
+        )
+    except Exception as exc:
+        logger.exception("Error inesperado en diagnosticar_entorno_ms_project")
+        return {
+            "status": "error",
+            "error_code": "diagnostics_error",
             "message": str(exc),
         }
 

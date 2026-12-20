@@ -21,7 +21,8 @@ msproject_mcp/
 │   ├── excel_engine.py      # Motor en memoria con formualizer (cálculo y captura de errores)
 │   ├── bc3_parser.py        # Parser nativo FIEBDC-3 (.bc3) con APU, ~M y formualizer
 │   ├── cbs_wbs_condenser.py # Condensación CBS -> Elementos de Ejecución (formualizer)
-│   ├── proposal_store.py    # Almacén de propuestas editables BC3/Excel -> EE (deshacer y alertas)
+│   ├── proposal_store.py    # Almacén de propuestas editables BC3/Excel -> EE (auditoría, deshacer y alertas)
+│   ├── diagnostics.py       # Diagnóstico pasivo de entorno Windows (COM MS Project, Gemini, Excel, .bc3)
 │   ├── engineering_rules.py # Criterio ingenieril (LOE, banco rendimientos, DCMA-14)
 │   ├── analytics.py         # Modelos Curva S mensual, carga de recursos y exportadores xlsx/csv/md
 │   ├── project_adapter.py   # ProjectAdapterProtocol, DesktopCOMAdapter (pywin32) y ProjectOnlineCSOMAdapter
@@ -64,6 +65,8 @@ El repositorio incluye el presupuesto real en `data/216_2023.CON_PRESUPUESTO_Con
 | Tool | `consultar_propuesta_elementos(propuesta_id=None, listar_propuestas=False, codigo_elemento=None, ...)` | Lista propuestas, filtra EEs, consulta partidas sin asignar o muestra el detalle de un EE con justificación ingenieril y contrafactuales `MAX` vs `SUM`. |
 | Tool | `editar_propuesta_elementos(propuesta_id=None, accion=None, operaciones=None, ...)` | Edita atómicamente la propuesta (renombrar, mover partidas, fusionar, dividir, crear, eliminar, ajustar rendimientos/equipos/red, deshacer) con rollback ante errores. |
 | Tool | `volcar_propuesta_ms_project(propuesta_id=None, ..., confirmado=False)` | Vuelca la propuesta revisada a MS Project tras vista previa HITL (`confirmado=False` → `confirmado=True`). |
+| Tool | `auditar_propuesta_elementos(propuesta_id=None, duracion_maxima_dias=None, holgura_maxima_dias=44.0)` | Audita la propuesta pre-volcado (DCMA-14, pase CPM de holguras, cobertura BAC, Curva S) y devuelve `sugerencias_aplicables` validadas para aplicar en 1 clic. |
+| Tool | `diagnosticar_entorno_ms_project()` | Comprueba de forma pasiva la conexión COM con MS Project (incluyendo conflictos de privilegios `0x80080005`), clave Gemini, Excel/`formualizer`, `.bc3` y entorno Python. |
 | Tool | `condensar_elementos_ejecucion_ms_project(hoja=None, ruta_bc3=None, codigo_capitulo=None, ..., criterio_condensacion="subcapitulos", ..., confirmado=False)` | Transforma partidas CBS (Excel o `.bc3`) en Elementos de Ejecución ($E_k$) por subcapítulos, lotes de subcontrata, zonificación o sistemas constructivos con cálculo $D(E_k)$ en `formualizer` (`max`/`sum`), guarda anti-1:1 (>15), trazabilidad `[CBS_TRACE:{...}]` en `Task.Notes` y compuerta HITL (`confirmado=False`). |
 | Tool | `importar_capitulo_excel_a_ms_project(hoja=None, codigo_capitulo=None, nombre_capitulo=None, codigos_partidas=None, modo_desglose=None, conservar_subcapitulos=True, ..., confirmado=False)` | Puente Excel BC3 → MS Project: condensa por defecto en subcapítulos (`solo_capitulos`) o importa selecciones acotadas (`<= 15` partidas), bloqueando volcados 1:1 masivos (Regla 1), protegido por Human-in-the-Loop (`confirmado=False`). |
 | Tool | `crear_tarea_ms_project(nombre, duracion_dias=None, predecesora_id=None, confirmado=False, coste=None, tipo_tarea="normal", ...)` | Añade una tarea normal, tarea resumen o hito al `ActiveProject` (incluyendo anidamiento en `tarea_resumen_padre_id`, `subtareas` o `subtareas_existentes_ids`). Con `confirmado=False` **no modifica el plan** y exige confirmación explícita (Human-in-the-Loop). |
@@ -147,8 +150,9 @@ Abre una ventana de escritorio propia en Windows haciendo **doble clic** en `Ini
 
 *(O en Linux/macOS / `uv`: `uv run msproject-chat`)*. Incluye:
 - Pestaña **💬 Chat en Lenguaje Natural** con Google Gemini (`gemini-3.6-flash` / `gemini-3.8-flash` / `gemini-3.5-flash-lite` / `gemini-2.5-flash-lite`), configuración en 1 clic de `GEMINI_API_KEY` guardada en `.env`, acciones rápidas, historial continuo y confirmación interactiva Human-in-the-Loop antes de modificar Microsoft Project.
-- Pestaña **📋 Propuesta BC3 → EE** para subir un `.bc3` (o elegir hoja Excel), revisar alertas y contrafactuales `MAX`/`SUM`, editar Elementos de Ejecución con deshacer y volcar con confirmación HITL.
-- Pestaña **🛠️ Inspector Técnico MCP** con las 23 herramientas y 7 recursos.
+- Botón **🩺 Diagnóstico** en cabecera para comprobar en 1 clic MS Project COM (incluyendo conflicto de privilegios Administrador `0x80080005`), clave Gemini, Excel/`formualizer`, `.bc3` y Python.
+- Pestaña **📋 Propuesta BC3 → EE** para subir un `.bc3` (o elegir hoja Excel), revisar alertas y contrafactuales `MAX`/`SUM`, lanzar **🤖 Auditar propuesta** (DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic), editar Elementos de Ejecución con deshacer y volcar con confirmación HITL.
+- Pestaña **🛠️ Inspector Técnico MCP** con las 25 herramientas y 7 recursos.
 
 ### 3. Modo CLI en Consola (`gemini_client`)
 
