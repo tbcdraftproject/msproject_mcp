@@ -779,6 +779,8 @@ def parse_bc3_file(
 ) -> BC3Document:
     """Lee un fichero ``.bc3`` desde disco (o ``MSPROJECT_BC3_PATH``) y devuelve ``BC3Document``."""
     raw_path = path if path is not None else os.environ.get("MSPROJECT_BC3_PATH")
+    if isinstance(raw_path, str):
+        raw_path = raw_path.strip().strip('"').strip("'")
     if not raw_path:
         raise FileNotFoundError(
             "No se especificó ruta de archivo .bc3 ni está definida la variable MSPROJECT_BC3_PATH."

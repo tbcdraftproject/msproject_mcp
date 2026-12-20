@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -369,12 +372,47 @@ async def test_inspector_bc3_upload_and_stdio_proposal_roundtrip(
         )
         assert up_bad.status_code == 400
 
-        # 2. Roundtrip /api/call-tool con proponer + consultar
+        # Zip con .bc3 de nombre Unicode (sin cabecera X-Filename)
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Proyecto – Estación.bc3", bc3_bytes)
+        up_zip = await client.post(
+            f"/api/propuesta/upload-bc3?filename={quote('paquete – obra.zip')}",
+            content=zip_buf.getvalue(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert up_zip.status_code == 200
+        zip_payload = up_zip.json()
+        assert zip_payload["status"] == "ok"
+        assert zip_payload["total_partidas"] == 6
+        assert zip_payload["ruta_bc3"].endswith(".bc3")
+
+        # Zip sin ningún .bc3 -> 400
+        bad_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_zip_buf, "w") as zf:
+            zf.writestr("notas.txt", b"sin presupuesto")
+        up_bad_zip = await client.post(
+            "/api/propuesta/upload-bc3?filename=solo_txt.zip",
+            content=bad_zip_buf.getvalue(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert up_bad_zip.status_code == 400
+
+        # Wrapper .bc3.txt -> normalizado a .bc3
+        up_txt = await client.post(
+            "/api/propuesta/upload-bc3?filename=renombrado.bc3.txt",
+            content=bc3_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert up_txt.status_code == 200
+        assert Path(up_txt.json()["ruta_bc3"]).name == "renombrado.bc3"
+
+        # 2. Roundtrip /api/call-tool con proponer (incluyendo ruta entre comillas estilo Windows)
         prop_res = await client.post(
             "/api/call-tool",
             json={
                 "name": "proponer_elementos_ejecucion",
-                "arguments": {"ruta_bc3": ruta_saved, "criterio_condensacion": "subcapitulos"},
+                "arguments": {"ruta_bc3": f'"{ruta_saved}"', "criterio_condensacion": "subcapitulos"},
             },
         )
         assert prop_res.status_code == 200

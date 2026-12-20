@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import base64
 import inspect
+import io
 import json
 import os
 import re
@@ -25,10 +26,12 @@ import sys
 import threading
 import time
 import webbrowser
+import zipfile
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import uvicorn
 from google.genai import types
@@ -1133,9 +1136,9 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
 
   <section id="proposalView">
     <div class="prop-toolbar">
-      <input id="bc3FileInput" type="file" accept=".bc3,.BC3" style="display:none" onchange="uploadBc3File(event)" />
-      <button class="secondary" onclick="document.getElementById('bc3FileInput').click()">📂 Subir .bc3</button>
-      <input id="propRutaBc3" type="text" placeholder="Ruta .bc3 (vacío = Excel)" style="width:220px;" />
+      <input id="bc3FileInput" type="file" accept=".bc3,.BC3,.zip,.txt" style="position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none;" onchange="uploadBc3File(event)" />
+      <label for="bc3FileInput" class="secondary" style="display:inline-flex;align-items:center;cursor:pointer;margin:0;color:var(--text);">📂 Subir .bc3 / .zip</label>
+      <input id="propRutaBc3" type="text" placeholder="Ruta local .bc3 o arrastra aquí el archivo" style="width:240px;" />
       <input id="propHoja" type="text" value="PBL " placeholder="Hoja Excel" style="width:90px;" title="Hoja Excel si no se indica .bc3" />
       <input id="propCapitulo" type="text" placeholder="Cap. opcional" style="width:90px;" title="Ej: 02.02.01" />
       <select id="propCriterio" title="Criterio de condensación">
@@ -2033,32 +2036,58 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       return payload.output !== undefined ? payload.output : payload;
     }
 
-    async function uploadBc3File(ev) {
-      const file = ev && ev.target && ev.target.files ? ev.target.files[0] : null;
+    async function uploadBc3FileObject(file) {
       if (!file) return;
       setPropStatus(`Subiendo y validando ${file.name}...`, "info");
       try {
+        const buf = await file.arrayBuffer();
         const res = await fetch(`/api/propuesta/upload-bc3?filename=${encodeURIComponent(file.name)}`, {
           method: "POST",
-          headers: { "Content-Type": "application/octet-stream", "X-Filename": file.name },
-          body: file,
+          headers: { "Content-Type": "application/octet-stream" },
+          body: buf,
         });
         const data = await res.json();
         if (!res.ok || data.status !== "ok") {
-          setPropStatus(`Error subiendo .bc3: ${data.message || "archivo inválido"}`, "err");
+          setPropStatus(`Error subiendo archivo: ${data.message || "archivo inválido"}`, "err");
           return;
         }
         document.getElementById("propRutaBc3").value = data.ruta_bc3;
         setPropStatus(`BC3 validado: ${data.source_name} (${data.total_capitulos} cap., ${data.total_partidas} partidas, ${Number(data.total_con_ci || 0).toLocaleString("es-ES", { minimumFractionDigits: 2 })} EUR c/CI). Pulsa "Generar Propuesta".`, "ok");
       } catch (err) {
         setPropStatus(`Error de red subiendo .bc3: ${String(err)}`, "err");
+      }
+    }
+
+    async function uploadBc3File(ev) {
+      const file = ev && ev.target && ev.target.files ? ev.target.files[0] : null;
+      if (!file) return;
+      try {
+        await uploadBc3FileObject(file);
       } finally {
         ev.target.value = "";
       }
     }
 
+    (function wireProposalDragAndDrop() {
+      const pv = document.getElementById("proposalView");
+      if (!pv) return;
+      pv.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        pv.style.outline = "2px dashed #38bdf8";
+      });
+      pv.addEventListener("dragleave", (ev) => {
+        if (ev.target === pv) pv.style.outline = "";
+      });
+      pv.addEventListener("drop", async (ev) => {
+        ev.preventDefault();
+        pv.style.outline = "";
+        const file = ev.dataTransfer && ev.dataTransfer.files ? ev.dataTransfer.files[0] : null;
+        if (file) await uploadBc3FileObject(file);
+      });
+    })();
+
     async function generateProposal() {
-      const rutaBc3 = document.getElementById("propRutaBc3").value.trim();
+      const rutaBc3 = document.getElementById("propRutaBc3").value.trim().replace(/^["']+|["']+$/g, "");
       const hoja = document.getElementById("propHoja").value.trim();
       const cap = document.getElementById("propCapitulo").value.trim();
       const crit = document.getElementById("propCriterio").value;
@@ -3235,7 +3264,39 @@ def create_inspector_app(
                 status_code=400,
             )
 
+        raw_filename = unquote(str(raw_filename))
+
+        # Soportar archivos .zip que contengan un .bc3 en su interior
+        if raw_bytes[:4] == b"PK\x03\x04" and zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                    bc3_members = [
+                        info
+                        for info in zf.infolist()
+                        if not info.is_dir()
+                        and "__MACOSX/" not in info.filename
+                        and info.filename.lower().endswith(".bc3")
+                    ]
+                    if not bc3_members:
+                        return JSONResponse(
+                            {
+                                "status": "error",
+                                "message": "El archivo .zip no contiene ningún fichero .bc3.",
+                            },
+                            status_code=400,
+                        )
+                    target_member = bc3_members[0]
+                    raw_bytes = zf.read(target_member)
+                    raw_filename = Path(target_member.filename).name
+            except Exception as exc:
+                return JSONResponse(
+                    {"status": "error", "message": f"Error abriendo archivo .zip: {exc}"},
+                    status_code=400,
+                )
+
         base_name = Path(str(raw_filename)).name
+        if base_name.lower().endswith(".bc3.txt"):
+            base_name = base_name[:-4]
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", base_name).strip("._") or "presupuesto.bc3"
         if not safe_name.lower().endswith(".bc3"):
             safe_name += ".bc3"

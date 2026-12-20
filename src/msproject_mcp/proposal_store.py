@@ -838,7 +838,9 @@ class ProposalStore:
         eng_link, spa_link = normalize_link_type(tipo_vinculo)
         resolved_bc3: str | None = None
         if ruta_bc3:
-            resolved_bc3 = str(Path(ruta_bc3).expanduser().resolve())
+            clean_bc3 = str(ruta_bc3).strip().strip('"').strip("'")
+            if clean_bc3:
+                resolved_bc3 = str(Path(clean_bc3).expanduser().resolve())
 
         cfg: dict[str, Any] = {
             "ruta_bc3": resolved_bc3,
