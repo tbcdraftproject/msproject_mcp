@@ -752,6 +752,33 @@ def _format_project_date(value: Any) -> str | None:
     return text
 
 
+def _to_com_date(raw: Any) -> Any:
+    """Convierte una fecha ISO a ``pywintypes.Time`` / ``datetime`` para MS Project COM.
+
+    Evita errores de locale como ``-2146827187`` ('La fecha escrita no se admite para este campo')
+    que ocurren al asignar cadenas ISO (p. ej. ``'2027-08-03T00:00:00'``) en MS Project en español.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        dt = raw.replace(tzinfo=None)
+    elif isinstance(raw, date):
+        dt = datetime(raw.year, raw.month, raw.day, 8, 0)
+    else:
+        parsed = parse_project_datetime(raw)
+        if parsed is None:
+            return raw
+        dt = parsed.replace(tzinfo=None)
+    if dt.hour == 0 and dt.minute == 0 and dt.second == 0 and dt.microsecond == 0:
+        dt = dt.replace(hour=8, minute=0)
+    try:
+        import pywintypes  # type: ignore[import-not-found]
+
+        return pywintypes.Time(dt)
+    except ImportError:
+        return dt
+
+
 def _is_com_exception(exc: Exception, com_error_cls: type[BaseException] | None) -> bool:
     if com_error_cls is not None and isinstance(exc, com_error_cls):
         return True
@@ -2352,7 +2379,7 @@ class DesktopCOMAdapter:
                 if req.effective_type == "hito":
                     new_task.Milestone = True
                 if req.fecha_inicio is not None:
-                    new_task.Start = req.fecha_inicio
+                    new_task.Start = _to_com_date(req.fecha_inicio)
                 if req.coste is not None:
                     new_task.Cost = float(req.coste)
             else:
@@ -2363,7 +2390,7 @@ class DesktopCOMAdapter:
                 ):
                     new_task.Duration = duration_minutes
                 if req.fecha_inicio is not None and not req.subtasks and not selected_existing_rows:
-                    new_task.Start = req.fecha_inicio
+                    new_task.Start = _to_com_date(req.fecha_inicio)
 
                 prev_child: Any = None
                 for idx, sub in enumerate(req.subtasks):
@@ -2378,7 +2405,7 @@ class DesktopCOMAdapter:
                     if sub.tipo_tarea == "hito":
                         child.Milestone = True
                     if sub.fecha_inicio is not None:
-                        child.Start = sub.fecha_inicio
+                        child.Start = _to_com_date(sub.fecha_inicio)
                     if sub.coste is not None:
                         child.Cost = float(sub.coste)
                     if sub.notas:
@@ -2662,7 +2689,7 @@ class DesktopCOMAdapter:
                     _safe_float(_safe_getattr(task_obj, "PercentComplete", 0.0), 0.0), 2
                 )
                 if upd.inicio_real is not None:
-                    task_obj.ActualStart = upd.inicio_real
+                    task_obj.ActualStart = _to_com_date(upd.inicio_real)
                 if upd.porcentaje_completado is not None:
                     task_obj.PercentComplete = round(float(upd.porcentaje_completado), 2)
                 if upd.duracion_restante_dias is not None:
@@ -2672,7 +2699,7 @@ class DesktopCOMAdapter:
                 if upd.fin_real is not None:
                     if upd.porcentaje_completado is None:
                         task_obj.PercentComplete = 100.0
-                    task_obj.ActualFinish = upd.fin_real
+                    task_obj.ActualFinish = _to_com_date(upd.fin_real)
                 if upd.coste_real is not None:
                     task_obj.ActualCost = round(float(upd.coste_real), 2)
 
@@ -2811,10 +2838,10 @@ class DesktopCOMAdapter:
                 if "duracion_dias" not in changes:
                     changes.append("duracion_dias")
             if req.fecha_inicio is not None:
-                task.Start = req.fecha_inicio
+                task.Start = _to_com_date(req.fecha_inicio)
                 changes.append("fecha_inicio")
             if req.fecha_fin is not None:
-                task.Finish = req.fecha_fin
+                task.Finish = _to_com_date(req.fecha_fin)
                 changes.append("fecha_fin")
             if req.coste is not None:
                 task.Cost = float(req.coste)
@@ -3516,7 +3543,7 @@ class DesktopCOMAdapter:
                         if node.cost is not None:
                             t_obj.Cost = float(node.cost)
                         if start_iso is not None and not assigned_start:
-                            t_obj.Start = start_iso
+                            t_obj.Start = _to_com_date(start_iso)
                             assigned_start = True
 
                     if node.notes:
