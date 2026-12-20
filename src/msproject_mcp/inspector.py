@@ -1391,7 +1391,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           case "llm_text_delta":
             if (ev.delta) {
               streamedText += ev.delta;
-              bodyEl.innerHTML = renderMarkdown(streamedText);
+              bodyEl.innerHTML = renderSimpleMarkdown(streamedText);
               statusTextEl.textContent = "Escribiendo respuesta...";
               container.scrollTop = container.scrollHeight;
             }
@@ -1502,7 +1502,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           statusRow.classList.add("compact-done");
         }
         thoughtsDetails.open = false;
-        bodyEl.innerHTML = renderMarkdown(data.reply || streamedText || "(Sin respuesta textual)");
+        bodyEl.innerHTML = renderSimpleMarkdown(data.reply || streamedText || "(Sin respuesta textual)");
         const extra = buildToolTraceAndHitl(data.tool_calls, data.pending_confirmations);
         assistantEl.appendChild(extra);
         container.scrollTop = container.scrollHeight;
@@ -1512,7 +1512,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         statusTextEl.textContent = "Error durante la ejecución";
         assistantEl.className = "msg error";
         metaEl.textContent = "Error";
-        bodyEl.innerHTML = renderMarkdown(String(err && err.message ? err.message : err));
+        bodyEl.innerHTML = renderSimpleMarkdown(String(err && err.message ? err.message : err));
       } finally {
         clearInterval(timerId);
         btn.disabled = false;
