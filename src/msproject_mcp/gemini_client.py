@@ -1470,6 +1470,7 @@ class MSProjectGeminiOrchestrator:
                 )
 
             response_parts: list[types.Part] = []
+            turn_new_pending: list[dict[str, Any]] = []
             for fc in function_calls:
                 tool_name = str(getattr(fc, "name", ""))
                 tool_args = dict(getattr(fc, "args", None) or {})
@@ -1576,19 +1577,19 @@ class MSProjectGeminiOrchestrator:
                                 "message": f"Pendiente confirmación humana (HITL) para {tool_name}",
                             }
                         )
-                        pending_confirmations.append(
-                            {
-                                "tool": tool_name,
-                                "message": str(parsed_result.get("message") or ""),
-                                "proposed_action": parsed_result.get(
-                                    "proposed_action", tool_args
-                                ),
-                                "confirmed_arguments": {
-                                    **tool_args,
-                                    "confirmado": True,
-                                },
-                            }
-                        )
+                        pending_entry = {
+                            "tool": tool_name,
+                            "message": str(parsed_result.get("message") or ""),
+                            "proposed_action": parsed_result.get(
+                                "proposed_action", tool_args
+                            ),
+                            "confirmed_arguments": {
+                                **tool_args,
+                                "confirmado": True,
+                            },
+                        }
+                        pending_confirmations.append(pending_entry)
+                        turn_new_pending.append(pending_entry)
 
                 live_max_chars = _safe_env_int("GEMINI_LIVE_TOOL_MAX_CHARS", 20000)
                 response_for_gemini = (
@@ -1608,6 +1609,49 @@ class MSProjectGeminiOrchestrator:
                 )
 
             contents.append(types.Content(role="user", parts=response_parts))
+
+            # Evitar un turno extra lento de Gemini cuando la UI ya puede mostrar la tarjeta HITL
+            if turn_new_pending:
+                hitl_lines = [
+                    p["message"]
+                    or f"Confirmación requerida antes de ejecutar {p['tool']} en Microsoft Project."
+                    for p in turn_new_pending
+                ]
+                hitl_reply = "\n".join(hitl_lines)
+                contents.append(
+                    types.Content(
+                        role="model",
+                        parts=[types.Part.from_text(text=hitl_reply)],
+                    )
+                )
+                total_ms = round((time.perf_counter() - run_t0) * 1000.0, 1)
+                done_msg = (
+                    f"Pendiente confirmación humana tras {turns} turno(s) "
+                    f"({len(executed_calls)} tool(s), {total_ms / 1000.0:.1f}s)"
+                )
+                logger.info("⏸️ [Orchestrator] %s", done_msg)
+                await _emit(
+                    {
+                        "type": "llm_turn_complete",
+                        "turns": turns,
+                        "model": active_model,
+                        "tool_calls_count": len(executed_calls),
+                        "pending_confirmations_count": len(pending_confirmations),
+                        "elapsed_ms": total_ms,
+                        "message": done_msg,
+                    }
+                )
+                return OrchestrationResult(
+                    response_text=hitl_reply,
+                    tool_calls_executed=executed_calls,
+                    cached_content_name=cached_name,
+                    turns=turns,
+                    updated_history=contents,
+                    pending_confirmations=pending_confirmations,
+                    model_used=active_model,
+                    activity_log=activity_log,
+                    thoughts_text="".join(all_thoughts),
+                )
 
         total_ms = round((time.perf_counter() - run_t0) * 1000.0, 1)
         limit_msg = "Se alcanzó el límite máximo de turnos de llamadas a herramientas MCP."

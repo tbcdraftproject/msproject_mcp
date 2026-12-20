@@ -171,23 +171,7 @@ async def test_chat_config_multi_turn_and_hitl_confirm(
                 ],
                 usage_metadata=SimpleNamespace(total_token_count=450),
             )
-        if turn_counter == 3:
-            text = "He calculado 13.5 días y 1772.55 €. Confirma abajo para crear la tarea."
-            return SimpleNamespace(
-                function_calls=[],
-                text=text,
-                candidates=[
-                    SimpleNamespace(
-                        content=types.Content(
-                            role="model",
-                            parts=[types.Part.from_text(text=text)],
-                        )
-                    )
-                ],
-                usage_metadata=SimpleNamespace(total_token_count=500),
-            )
-
-        # Turno 4 (segundo mensaje del usuario conservando historial previo)
+        # Turno 3 (segundo mensaje del usuario conservando historial previo; no hubo turno extra tras HITL)
         assert len(contents) >= 5
         text = "Seguimiento confirmado con historial previo."
         return SimpleNamespace(
