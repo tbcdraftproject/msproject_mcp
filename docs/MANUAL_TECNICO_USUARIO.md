@@ -83,6 +83,9 @@ En la parte superior verás el estado del servidor (badge **`MCP listo (23 tools
 | **`📋 Propuesta BC3 → EE`** | Entorno interactivo de trabajo para subir un `.bc3` (o elegir una hoja Excel), generar una propuesta de Elementos de Ejecución sin tocar MS Project, revisar sus KPIs y alertas, editar partidas/duraciones/dependencias y volcar el resultado final con confirmación HITL. |
 | **`🛠️ Inspector Técnico MCP`** | Panel para ejecutar manualmente cualquiera de las **23 herramientas** y leer los **7 recursos** directamente por JSON (útil para diagnósticos o consultas precisas **sin consumir tokens de Gemini**). |
 
+![Vista principal Chat en Lenguaje Natural](img/01_chat_principal.png)
+*Figura 1. Vista principal `Chat en Lenguaje Natural` con estado Gemini/MCP, selector de modelo, `Verborrear LLM` y chips de acciones rápidas.*
+
 ---
 
 ## 4. Flujo completo: de archivo `.bc3` (o Excel) a cronograma en MS Project
@@ -148,6 +151,9 @@ Si existen hallazgos, aparecerá el banner desplegable **Cuestionamientos detect
   - **Sucesoras**: qué otros elementos dependen de él en la red.
 - Pulsa **`💬`** (en la fila, en una alerta o en el detalle) para saltar automáticamente al **Chat** con una pregunta preparada sobre ese EE para debatir posibles mejoras con Gemini.
 
+![Pestaña Propuesta BC3 a EE con detalle e inspección ingenieril](img/02_propuesta_bc3_tabla.png)
+*Figura 2. Pestaña `Propuesta BC3 → EE` sobre el capítulo `02.02.01` (Puente sobre el río Dílar): KPIs, alertas de concentración de coste, tabla filtrable y panel de detalle con contrafactual `MAX 41.71d` vs `SUM 51.18d`.*
+
 ---
 
 ### Paso 3 — Editar la propuesta antes de volcar
@@ -187,6 +193,9 @@ También puedes pedir cualquier edición por escrito en el **Chat** (p. ej. *"En
    Si cambias alguno de estos campos, pulsa **`🔄 Recalcular vista previa`**.
 4. Revisa el resumen (número de elementos, ratio, BAC, cobertura %, duración estimada y aviso si la cobertura es parcial) y, si es correcto, pulsa **`✅ Confirmar y Volcar en Microsoft Project`**.
 5. El volcado se ejecuta en bloque dentro de una **transacción de deshacer** de MS Project (`OpenUndoTransaction`), suspende el redibujado durante la carga y ejecuta `CalculateProject()` al final. Si necesitas revertirlo en MS Project, un único **`Ctrl+Z`** deshace toda la inserción.
+
+![Modal de confirmación HITL previo al volcado a Microsoft Project](img/03_propuesta_modal_hitl.png)
+*Figura 3. Modal de `Confirmación HITL` previo al volcado de `PROP-0001 (v1)` a Microsoft Project: muestra el resumen completo y bloquea la escritura hasta confirmación explícita.*
 
 ---
 
@@ -256,6 +265,9 @@ En la pestaña **`💬 Chat en Lenguaje Natural`** puedes copiar o adaptar estos
 - **Crear resúmenes e hitos (con HITL)**:
   > *"Crea un hito llamado 'Hito: Puesta en marcha' con predecesora ID 22."*
 
+![Pestaña Inspector Técnico MCP con las 23 herramientas y 7 recursos](img/04_inspector_mcp.png)
+*Figura 4. Pestaña `Inspector Técnico MCP` mostrando las 23 herramientas y 7 recursos disponibles para ejecución JSON directa sin consumir tokens de Gemini.*
+
 ---
 
 ## 7. Referencia rápida (Herramientas, Recursos y Archivos locales)
@@ -316,3 +328,87 @@ En la pestaña **`💬 Chat en Lenguaje Natural`** puedes copiar o adaptar estos
 | `incomplete_budget_coverage` | Intentaste volcar con `permitir_cobertura_parcial=False` habiendo partidas sin asignar. | Consulta las **Partidas sin asignar** en la pestaña `Propuesta BC3 → EE` y reasígnalas, o permite cobertura parcial si el volcado es intencionadamente parcial. |
 | No veo los cambios tras hacer `git pull` | Quedó abierta una ventana antigua del servidor. | Cierra completamente la ventana y consola de `Iniciar_Chat_MSProject.bat` y vuelve a ejecutarla. |
 | El botón `↩️ Deshacer` aparece desactivado tras reiniciar | La pila de deshacer vive en memoria durante la sesión activa (el JSON persistido conserva la última versión). | Mantén la ventana abierta mientras haces una serie de ediciones o guarda copias de referencia si vas a comparar escenarios distintos. |
+
+---
+
+## Anexo A — Caso práctico real paso a paso (datos reales de `PBL `)
+
+Resultados verificados ejecutando **MSProject_Gemini_Bridge** sobre el presupuesto real incluido en el repositorio (`data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm` — *Prolongación Sur del Metropolitano de Granada, Tramo Churriana de la Vega*).
+
+### A1. Capítulo `02.02.01` — Puente sobre el río Dílar
+
+- **Condensación inicial**: 26 partidas → **10 Elementos de Ejecución** (ratio `2,6x`, 18 nodos WBS).
+- **BAC total con CI**: **1 449 827,25 €** (cobertura `100,0 %`).
+- **Alertas detectadas en `v1`**: 2 alertas `concentracion_coste` (`02.02.01.01-LOTE-EST` con `22,6 %` del BAC y `02.02.01.02-LOTE-EST` con `31,7 %`, `459 363,33 €`).
+- **Inspección de `02.02.01.02-LOTE-EST`** (ver Figura 2): su partida conductora es `C614a0cc` (*Viga doble T de 26 m*, `375 359,73 €`), con contrafactual **41,71 d en paralelo (`MAX`)** frente a **51,18 d en secuencial (`SUM`)**.
+
+| Versión | Edición aplicada | EE | BAC c/CI (€) | Plazo red (d) | Δ plazo |
+| :---: | :--- | :---: | :---: | :---: | :---: |
+| `v1` | Propuesta inicial (`subcapitulos_y_lotes` + `constructiva` + `Ing.`) | 10 | 1 449 827,25 | 119,39 | — |
+| `v2` | **Fusionar** `02.02.01.01-LOTE-TIE` + `LOTE-DRE` (excavación y drenaje) | 9 | 1 449 827,25 | 118,41 | −0,98 d |
+| `v3` | **Modificar** `02.02.01.02-LOTE-EST` → 2 cuadrillas + nota de obra (41,71 → 20,85 d) | 9 | 1 449 827,25 | 97,55 | −20,86 d |
+| `v4` | **Dividir** `02.02.01.01-LOTE-URB` al 50 % con vínculo `CC` (2 estribos en paralelo) | 10 | 1 449 827,26* | 88,99 | −8,56 d |
+
+*\*La diferencia de 0,01 € en `v4` corresponde al redondeo a céntimos de dos mitades iguales; la cobertura sigue siendo del 100,0 %.*
+
+Reducción total lograda antes de volcar a MS Project: **−30,40 días (−25,5 %)** manteniendo el **100 % del presupuesto**.
+
+### A2. Obra completa `PBL ` — Prolongación Sur del Metropolitano
+
+| Indicador | Valor real | Observación técnica |
+| :--- | :---: | :--- |
+| Alcance CBS → Elementos de Ejecución | 845 → 198 EE | Ratio de condensación **4,27×** (cumple Regla 1). |
+| Árbol WBS volcable a MS Project | 262 nodos | 54 resúmenes + 198 operativas + 10 hitos (capítulo + fin). |
+| PEM / BAC total con CI | 22 905 785,49 / 24 276 964,92 € | Cobertura presupuestaria exacta: **100,0 %**. |
+| Duración estimada de red constructiva | 230,49 d (10,48 meses) | Frente a 4 221,8 d sin criterio ingenieril. |
+| Criterio ingenieril aplicado | 147 físico / 680 oficio EUR | 19 partidas con cuadrillas múltiples · 16 vínculos curado `FC+7d`. |
+| Hamacas LOE y alertas | 2 LOE · 7 alertas | Ej.: `07.02 CONTROL ARQUEOLÓGICO` (154 d, acotada al horizonte). |
+| Flujo de caja (Curva S) | Pico/prom. = 2,08 | Por debajo del umbral de aviso de 2,5×. |
+
+---
+
+## Anexo B — Cómo preparar e importar un `.bc3` propio de tu empresa
+
+El lector nativo FIEBDC-3 interpreta estos registros estándar en memoria (codificación automática `UTF-8`, `CP850` o `CP1252`):
+
+| Registro | Qué extrae la aplicación |
+| :---: | :--- |
+| `~V` | Versión del formato, programa emisor, rótulo de obra y juego de caracteres. |
+| `~K` | Divisa y porcentaje de Costes Indirectos (CI), GG, BI e IVA. |
+| `~C` | Códigos, unidades, resúmenes, precios y naturaleza (Capítulo / Partida / Recurso). |
+| `~D` | Jerarquía de capítulos y descompuesto APU (mano de obra / maquinaria para rendimientos). |
+| `~M` | Líneas de medición con etiquetas `[ZONA:...]` / parámetros BIM (`OC 1/2025`) para zonificar. |
+| `~T` / `~L` | Textos descriptivos largos y pliegos técnicos asociados a cada partida. |
+
+Ejemplo mínimo válido de estructura `.bc3`:
+
+```text
+~V|EMPRESA|FIEBDC-3/2024\20122026|Presto|Obra Civil Ejemplo||ANSI|2|
+~K|\2\2\3\2\2\2\2\2\EUR|6\13\6\0\21|
+~C|OBRA##||Edificio y Urbanización|0|20122026|0|
+~C|CAP01#||Cimentación y Estructura|0|20122026|0|
+~C|P001|m3|Hormigón armado HA-30 en zapata|0|20122026|0|
+~C|MO_OFI|h|Oficial 1ª estructura|24.0|20122026|1|
+~C|MT_HOR|m3|Hormigón HA-30 puesto en obra|95.0|20122026|3|
+~D|OBRA##|CAP01#\1\1\|
+~D|CAP01#|P001\\|
+~D|P001|MO_OFI\1\1.5\MT_HOR\1\1.05\|
+~M|CAP01#\P001|1|100|0\[ZONA:Zona Norte] Zapata Z1\40\\\\0\[ZONA:Zona Sur] Zapata Z2\60\\\\|
+```
+
+> [!WARNING]
+> **Checklist antes de subir un `.bc3` de tu empresa:** comprueba que **(1)** tenga extensión `.bc3` y raíz `##`; **(2)** incluya `~K` si quieres que el coeficiente CI no sea `1,00`; **(3)** no sea solo un listado plano sin descompuesto `~D`. Si quieres un caso práctico a medida con un `.bc3` real de tu empresa, compártelo y lo incorporamos aparte (manteniendo fuera de Git cualquier fichero confidencial).
+
+---
+
+## Anexo C — Tarjeta de referencia rápida (Cheat-sheet de obra)
+
+| Bloque | Recordatorio clave |
+| :--- | :--- |
+| **1. Arranque diario** | Abrir `.mpp` en MS Project → ejecutar `Iniciar_Chat_MSProject.bat` (mismos privilegios) → `http://127.0.0.1:8765`. Tras `git pull origin main`, cerrar y reabrir el `.bat`. |
+| **2. Flujo BC3 → Project** | Pestaña **Propuesta BC3 → EE** → `📂 Subir .bc3` → `subcapitulos_y_lotes` + `constructiva` + `Ing.` → `⚡ Generar Propuesta` → revisar KPIs/alertas/`🔎 Detalle` → editar → `🚀 Volcar a MS Project...` (HITL). |
+| **3. Vínculos y fechas** | `EE-01:FC`, `EE-01:FC+7d` (curado), `EE-02:CC+3d`, `EE-03:FF`, `EE-04:CF`, `EE-05:FC-2d`. Fechas siempre en ISO `AAAA-MM-DD`. |
+| **4. Las 5 alertas** | `cobertura_parcial` (alta) · `duracion_elevada` (media, >44 d) · `concentracion_coste` (media, >15 % BAC) · `fallback_produccion_eur` (baja) · `hamacas_loe` (info). |
+| **5. Seguridad** | Sin clic en **Confirmar**, MS Project no se modifica. Regla 1 bloquea >15 tareas 1:1. Duplicados se editan por `#orden`. Asignar equipo requiere `tarea_id`/nombre. Un solo `Ctrl+Z` revierte un volcado en MS Project. |
+| **6. Comandos PowerShell** | `git pull origin main` · `.\Iniciar_Chat_MSProject.bat` · `.\.venv\Scripts\python.exe -m msproject_mcp.gemini_client --chat` · `.\.venv\Scripts\pytest.exe -q` |
+| **7. Otros formatos** | Versión imprimible A4: [`docs/MANUAL_TECNICO_USUARIO.html`](MANUAL_TECNICO_USUARIO.html) · PDF listo para imprimir/compartir: [`docs/MANUAL_TECNICO_USUARIO.pdf`](MANUAL_TECNICO_USUARIO.pdf) |

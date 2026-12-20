@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Manual de Uso para Técnicos — MSProject_Gemini_Bridge</title>
+  <style>
+    :root {
+      --navy: #0f172a;
+      --slate: #1e293b;
+      --text: #1e293b;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --border-soft: #e2e8f0;
+      --bg-soft: #f8fafc;
+      --accent: #0284c7;
+      --accent-dark: #0369a1;
+      --accent-soft: #e0f2fe;
+      --ok: #15803d;
+      --ok-soft: #dcfce7;
+      --warn: #b45309;
+      --warn-soft: #fef3c7;
+      --err: #b91c1c;
+      --err-soft: #fee2e2;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+      color: var(--text);
+      background: #e2e8f0;
+      font-size: 9.6pt;
+      line-height: 1.48;
+    }
+
+    /* Barra superior solo en pantalla */
+    .screen-bar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--navy);
+      color: #f8fafc;
+      padding: 10px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.25);
+    }
+    .screen-bar .brand {
+      font-weight: 600;
+      font-size: 0.95rem;
+    }
+    .screen-bar button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 16px;
+      font-weight: 600;
+      font-size: 0.86rem;
+      cursor: pointer;
+    }
+    .screen-bar button:hover { background: var(--accent-dark); }
+
+    .doc-container {
+      max-width: 210mm;
+      margin: 18px auto 32px;
+      background: #ffffff;
+      padding: 16mm 15mm;
+      box-shadow: 0 6px 28px rgba(15, 23, 42, 0.14);
+      border-radius: 4px;
+    }
+
+    /* Portada ejecutiva */
+    .cover {
+      border: 1px solid var(--border);
+      border-top: 8px solid var(--navy);
+      border-radius: 6px;
+      padding: 26mm 14mm 20mm;
+      background: linear-gradient(180deg, #f8fafc 0%, #ffffff 65%);
+      margin-bottom: 12mm;
+      min-height: 230mm;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      page-break-after: always;
+    }
+    .cover-kicker {
+      display: inline-block;
+      background: var(--accent-soft);
+      color: var(--accent-dark);
+      font-weight: 700;
+      font-size: 8.5pt;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+    .cover h1 {
+      font-size: 27pt;
+      line-height: 1.15;
+      margin: 0 0 12px;
+      color: var(--navy);
+      letter-spacing: -0.02em;
+    }
+    .cover .subtitle {
+      font-size: 12.5pt;
+      color: var(--muted);
+      margin: 0 0 24px;
+      max-width: 155mm;
+    }
+    .cover-meta-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-top: 20px;
+      border-top: 1px solid var(--border);
+      padding-top: 14px;
+    }
+    .cover-meta-card {
+      background: var(--bg-soft);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      padding: 9px 12px;
+    }
+    .cover-meta-card .lbl {
+      font-size: 7.5pt;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 700;
+    }
+    .cover-meta-card .val {
+      font-size: 9.5pt;
+      color: var(--navy);
+      font-weight: 600;
+      margin-top: 2px;
+    }
+    .cover-toc {
+      margin-top: 18px;
+      padding: 12px 16px;
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-left: 4px solid var(--accent);
+      border-radius: 6px;
+    }
+    .cover-toc h3 {
+      margin: 0 0 8px;
+      font-size: 9.5pt;
+      color: var(--navy);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .cover-toc ol {
+      margin: 0;
+      padding-left: 18px;
+      columns: 2;
+      column-gap: 20px;
+      font-size: 8.8pt;
+      line-height: 1.55;
+      color: var(--slate);
+    }
+
+    /* Tipografía y secciones */
+    h2 {
+      font-size: 14pt;
+      color: var(--navy);
+      border-bottom: 2px solid var(--accent);
+      padding-bottom: 4px;
+      margin: 18px 0 9px;
+      page-break-after: avoid;
+    }
+    h3 {
+      font-size: 10.6pt;
+      color: var(--accent-dark);
+      margin: 13px 0 6px;
+      page-break-after: avoid;
+    }
+    h4 {
+      font-size: 9.6pt;
+      color: var(--navy);
+      margin: 10px 0 4px;
+      page-break-after: avoid;
+    }
+    p { margin: 5px 0 7px; }
+    ul, ol { margin: 5px 0 8px; padding-left: 19px; }
+    li { margin-bottom: 3px; }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 8.4pt;
+      background: #f1f5f9;
+      color: #0f172a;
+      padding: 1px 4px;
+      border-radius: 3px;
+      border: 1px solid #e2e8f0;
+    }
+    pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 9px 12px;
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 8pt;
+      line-height: 1.4;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 6px 0 9px;
+      break-inside: avoid;
+    }
+    pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+      border: none;
+      font-size: inherit;
+    }
+
+    /* Callouts */
+    .callout {
+      border-radius: 6px;
+      padding: 8px 12px;
+      margin: 8px 0 10px;
+      border-left: 4px solid var(--accent);
+      background: var(--accent-soft);
+      font-size: 9pt;
+      break-inside: avoid;
+    }
+    .callout.warn { border-left-color: var(--warn); background: var(--warn-soft); }
+    .callout.ok { border-left-color: var(--ok); background: var(--ok-soft); }
+    .callout.info { border-left-color: var(--accent); background: #f0f9ff; }
+    .callout strong.tag {
+      display: block;
+      font-size: 7.8pt;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 2px;
+      color: var(--navy);
+    }
+
+    /* Tablas */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 7px 0 11px;
+      font-size: 8.4pt;
+      break-inside: avoid;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 5px 7px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--navy);
+      color: #ffffff;
+      font-weight: 600;
+      font-size: 8pt;
+    }
+    tbody tr:nth-child(even) { background: var(--bg-soft); }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+    td.ctr, th.ctr { text-align: center; white-space: nowrap; }
+
+    /* Diagrama SVG y KPIs */
+    .diagram-box {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg-soft);
+      padding: 10px;
+      margin: 10px 0 12px;
+      break-inside: avoid;
+      text-align: center;
+    }
+    .diagram-box svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin: 8px 0 12px;
+      break-inside: avoid;
+    }
+    .kpi {
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--accent);
+      border-radius: 6px;
+      padding: 8px 10px;
+      background: var(--bg-soft);
+    }
+    .kpi .kl { font-size: 7pt; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    .kpi .kv { font-size: 11.5pt; font-weight: 700; color: var(--navy); margin-top: 2px; }
+    .kpi .ks { font-size: 7.4pt; color: var(--muted); }
+
+    /* Capturas */
+    figure {
+      margin: 10px 0 13px;
+      padding: 7px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: #f8fafc;
+      break-inside: avoid;
+    }
+    figure img {
+      max-width: 100%;
+      max-height: 96mm;
+      width: auto;
+      height: auto;
+      margin: 0 auto;
+      display: block;
+      border-radius: 4px;
+      border: 1px solid #cbd5e1;
+    }
+    figcaption {
+      margin-top: 5px;
+      font-size: 8pt;
+      color: var(--muted);
+      text-align: center;
+    }
+    figcaption strong { color: var(--navy); }
+
+    /* Tarjetas de prompts */
+    .prompt-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 7px;
+      margin: 7px 0 10px;
+    }
+    .prompt-card {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 5px;
+      padding: 6px 9px;
+      background: var(--bg-soft);
+      break-inside: avoid;
+      font-size: 8.2pt;
+    }
+    .prompt-card strong { display: block; color: var(--navy); margin-bottom: 2px; }
+    .prompt-card em { color: var(--slate); }
+
+    .badge-sev {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 7.2pt;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .sev-alta { background: var(--err-soft); color: var(--err); }
+    .sev-media { background: var(--warn-soft); color: var(--warn); }
+    .sev-baja { background: var(--accent-soft); color: var(--accent-dark); }
+    .sev-info { background: #e2e8f0; color: var(--slate); }
+
+    .formula-box {
+      display: flex;
+      justify-content: space-around;
+      gap: 12px;
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 9px 14px;
+      margin: 7px 0 10px;
+      font-size: 9.5pt;
+      break-inside: avoid;
+    }
+    .formula-box div { text-align: center; }
+    .formula-box span { display: block; font-size: 7.5pt; color: var(--muted); text-transform: uppercase; font-weight: 700; }
+
+    .page-break { page-break-before: always; }
+
+    /* Cheat-sheet */
+    .cheat-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .cheat-box {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      background: var(--bg-soft);
+      font-size: 8pt;
+      break-inside: avoid;
+    }
+    .cheat-box h4 {
+      margin: 0 0 5px;
+      padding-bottom: 3px;
+      border-bottom: 1px solid var(--border);
+      color: var(--accent-dark);
+      font-size: 8.6pt;
+    }
+    .cheat-box ul { margin: 0; padding-left: 15px; }
+    .cheat-box li { margin-bottom: 2px; }
+
+    /* Impresión A4 */
+    @page {
+      size: A4;
+      margin: 15mm 13mm 16mm 13mm;
+    }
+    @media print {
+      body { background: #ffffff; font-size: 9.1pt; }
+      .screen-bar { display: none !important; }
+      .doc-container {
+        max-width: none;
+        margin: 0;
+        padding: 0;
+        box-shadow: none;
+        border-radius: 0;
+      }
+      .cover {
+        min-height: 252mm;
+        margin-bottom: 0;
+      }
+      pre {
+        background: #f1f5f9 !important;
+        color: #0f172a !important;
+        border: 1px solid #cbd5e1;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="screen-bar">
+    <div class="brand">MSProject_Gemini_Bridge · Manual Operativo para Técnicos (Versión Imprimible A4)</div>
+    <button onclick="window.print()">🖨️ Imprimir / Guardar PDF</button>
+  </div>
+
+  <div class="doc-container">
+    <!-- PORTADA -->
+    <section class="cover">
+      <div>
+        <div class="cover-kicker">Documentación Técnica Operativa · Edición v1.0</div>
+        <h1>Manual de Uso para Técnicos<br/>MSProject_Gemini_Bridge</h1>
+        <p class="subtitle">
+          Guía práctica para técnicos de obra y planificadores: cómo transformar presupuestos
+          <strong>FIEBDC-3 (.bc3)</strong> o <strong>Excel</strong> en cronogramas revisables,
+          cuestionables y editables en <strong>Microsoft Project Desktop</strong> con cálculo
+          determinista (<code>formualizer</code>) y asistencia de <strong>Google Gemini (MCP)</strong>.
+        </p>
+
+        <div class="cover-toc">
+          <h3>Índice de contenidos</h3>
+          <ol>
+            <li>Qué es la aplicación y principios de trabajo</li>
+            <li>Instalación y puesta en marcha en Windows</li>
+            <li>Las 3 pestañas de la interfaz</li>
+            <li>Flujo completo: de .bc3 / Excel a MS Project</li>
+            <li>Motor de cálculo y criterio ingenieril</li>
+            <li>Operación diaria y guía de prompts</li>
+            <li>Referencia rápida (23 tools y 7 recursos)</li>
+            <li>Resolución de problemas frecuentes</li>
+            <li>Anexo A — Caso práctico real (PBL)</li>
+            <li>Anexo B — Usar un .bc3 propio de tu empresa</li>
+            <li>Anexo C — Tarjeta rápida de obra (Cheat-sheet)</li>
+          </ol>
+        </div>
+      </div>
+
+      <div>
+        <div class="cover-meta-grid">
+          <div class="cover-meta-card">
+            <div class="lbl">Plataforma objetivo</div>
+            <div class="val">Windows + Microsoft Project Desktop (COM)</div>
+          </div>
+          <div class="cover-meta-card">
+            <div class="lbl">Motor de cálculo y formato</div>
+            <div class="val">formualizer (Rust) · FIEBDC-3 (.bc3) y .xlsm/.xlsx</div>
+          </div>
+          <div class="cover-meta-card">
+            <div class="lbl">Asistente e integración</div>
+            <div class="val">Google Gemini · FastMCP (23 tools / 7 resources)</div>
+          </div>
+          <div class="cover-meta-card">
+            <div class="lbl">Fecha y versión del repositorio</div>
+            <div class="val">Diciembre 2026 · main (edición con Propuesta EE)</div>
+          </div>
+        </div>
+        <p style="font-size:8pt;color:#64748b;margin-top:12px;text-align:center;">
+          Incluye capturas reales de la interfaz local (<code>http://127.0.0.1:8765</code>) y casos prácticos verificados con datos reales de obra civil.
+        </p>
+      </div>
+    </section>
+
+    <!-- SECCIÓN 1 -->
+    <h2>1. Qué es la aplicación y principios de trabajo</h2>
+    <p>
+      <strong>MSProject_Gemini_Bridge</strong> es una aplicación web local ejecutada en tu propio PC Windows
+      (<code>http://127.0.0.1:8765</code>) que une cuatro piezas:
+    </p>
+    <ul>
+      <li><strong>Presupuesto origen</strong>: archivos nativos FIEBDC-3 (<code>.bc3</code>) o libros Excel (<code>.xlsx</code> / <code>.xlsm</code>, como la hoja <code>PBL </code>).</li>
+      <li><strong>Motor de cálculo determinista (<code>formualizer</code>)</strong>: evalúa en memoria costes PEM, costes con Costes Indirectos (CI), rendimientos, cuadrillas, duraciones y dependencias sin errores ocultos.</li>
+      <li><strong>Asistente IA (Google Gemini vía MCP)</strong>: interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y ayuda a cuestionar, editar o auditar el plan.</li>
+      <li><strong>Microsoft Project Desktop</strong>: recibe y actualiza el archivo <code>.mpp</code> abierto mediante automatización local COM (<code>pywin32</code>).</li>
+    </ul>
+
+    <div class="diagram-box">
+      <svg viewBox="0 0 820 130" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Flujo de trabajo MSProject_Gemini_Bridge">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7" />
+          </marker>
+        </defs>
+        <rect x="8" y="24" width="118" height="58" rx="8" fill="#0f172a" />
+        <text x="67" y="49" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="700">Archivo .bc3</text>
+        <text x="67" y="65" text-anchor="middle" fill="#cbd5e1" font-size="9.5">o Excel (PBL)</text>
+
+        <line x1="126" y1="53" x2="148" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+
+        <rect x="150" y="24" width="122" height="58" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5" />
+        <text x="211" y="49" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">formualizer</text>
+        <text x="211" y="65" text-anchor="middle" fill="#0369a1" font-size="9">Cálculo determinista</text>
+
+        <line x1="272" y1="53" x2="294" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+
+        <rect x="296" y="18" width="132" height="70" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5" />
+        <text x="362" y="43" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">Propuesta Editable</text>
+        <text x="362" y="58" text-anchor="middle" fill="#92400e" font-size="9">PROP-XXXX (v1, v2…)</text>
+        <text x="362" y="72" text-anchor="middle" fill="#92400e" font-size="8.5">Alertas + Edición + Undo</text>
+
+        <path d="M 362 88 C 362 118, 211 118, 211 84" fill="none" stroke="#b45309" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arr)" />
+        <text x="286" y="122" text-anchor="middle" fill="#92400e" font-size="8.5" font-weight="600">Recálculo automático tras cada cambio</text>
+
+        <line x1="428" y1="53" x2="450" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+
+        <rect x="452" y="24" width="114" height="58" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5" />
+        <text x="509" y="49" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">Barrera HITL</text>
+        <text x="509" y="65" text-anchor="middle" fill="#0369a1" font-size="9">confirmado=False → True</text>
+
+        <line x1="566" y1="53" x2="588" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+
+        <rect x="590" y="24" width="108" height="58" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.5" />
+        <text x="644" y="49" text-anchor="middle" fill="#14532d" font-size="10.5" font-weight="700">MS Project</text>
+        <text x="644" y="65" text-anchor="middle" fill="#15803d" font-size="9">WBS + [CBS_TRACE]</text>
+
+        <line x1="698" y1="53" x2="720" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+
+        <rect x="722" y="24" width="90" height="58" rx="8" fill="#0f172a" />
+        <text x="767" y="47" text-anchor="middle" fill="#ffffff" font-size="9.5" font-weight="700">Control</text>
+        <text x="767" y="61" text-anchor="middle" fill="#cbd5e1" font-size="8.3">CPM · Curva S</text>
+        <text x="767" y="73" text-anchor="middle" fill="#cbd5e1" font-size="8.3">DCMA-14</text>
+      </svg>
+    </div>
+
+    <div class="callout ok">
+      <strong class="tag">Las 3 garantías de seguridad</strong>
+      <strong>1) Cálculo determinista:</strong> ninguna duración, importe BAC, holgura ni índice DCMA-14 lo inventa Gemini; todo se calcula en Python/<code>formualizer</code>.<br/>
+      <strong>2) Control Humano (HITL):</strong> ninguna mutación en MS Project se aplica sin vista previa (<code>confirmado=False</code>) y clic explícito en <em>Confirmar</em>.<br/>
+      <strong>3) Regla 1 (anti-1:1 masivo):</strong> se bloquea volcar más de 15 partidas sueltas como tareas individuales; se agrupan en Elementos de Ejecución (<em>E<sub>k</sub></em>) con trazabilidad <code>[CBS_TRACE:{...}]</code> en <code>Task.Notes</code>.
+    </div>
+
+    <!-- SECCIÓN 2 -->
+    <h2>2. Requisitos, instalación y puesta en marcha en Windows</h2>
+    <ul>
+      <li><strong>Windows</strong> con <strong>Microsoft Project Desktop</strong>, <strong>Python 3.10+</strong> y <strong>Git</strong>.</li>
+      <li>Clave de API de <strong>Google Gemini (<code>GEMINI_API_KEY</code>)</strong> (<code>aistudio.google.com/apikey</code>).</li>
+    </ul>
+    <p><strong>Instalación inicial (solo la primera vez, PowerShell):</strong></p>
+    <pre><code>cd C:\Users\bsevi\msproject_mcp
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -e .</code></pre>
+    <p><strong>Actualización a la última versión y arranque diario:</strong></p>
+    <pre><code>cd C:\Users\bsevi\msproject_mcp
+git pull origin main
+.\Iniciar_Chat_MSProject.bat</code></pre>
+    <ol>
+      <li>Abre primero tu archivo <code>.mpp</code> en Microsoft Project (o un proyecto en blanco si vas a volcar un presupuesto).</li>
+      <li>Ejecuta <code>Iniciar_Chat_MSProject.bat</code> (doble clic). Se abrirá la ventana en <code>http://127.0.0.1:8765</code>.</li>
+      <li>Si aparece <em>Falta clave Gemini</em>, pulsa <strong>🔑 Clave API</strong>, pega tu clave <code>AIza...</code> y pulsa <strong>Guardar en .env</strong>.</li>
+      <li>El selector de modelo usa <code>gemini-3.6-flash</code> por defecto; ante saturación (503) cambia automáticamente a los modelos de respaldo (<code>gemini-3.5-flash-lite</code>, <code>gemini-3.8-flash</code>, <code>gemini-2.5-flash-lite</code>).</li>
+    </ol>
+
+    <!-- SECCIÓN 3 -->
+    <div class="page-break"></div>
+    <h2>3. Las 3 pestañas de la aplicación</h2>
+    <p>En la cabecera verás el indicador <code>MCP listo (23 tools · 7 res)</code> y tres pestañas independientes:</p>
+    <table>
+      <thead>
+        <tr><th style="width:27%;">Pestaña</th><th>Función principal</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>💬 Chat en Lenguaje Natural</strong></td><td>Conversación con Gemini, <em>Acciones rápidas</em>, seguimiento en directo (<strong>🔊 Verborrear LLM</strong>) y tarjetas HITL (resumen legible + botones Confirmar/Cancelar + JSON desplegable).</td></tr>
+        <tr><td><strong>📋 Propuesta BC3 → EE</strong></td><td>Espacio de trabajo para subir un <code>.bc3</code> (o usar Excel), revisar KPIs y alertas, cuestionar elementos en detalle o en el Chat, editar con <strong>Deshacer</strong> y volcar a MS Project con HITL.</td></tr>
+        <tr><td><strong>🛠️ Inspector Técnico MCP</strong></td><td>Ejecución directa en JSON de las <strong>23 herramientas</strong> y lectura de los <strong>7 recursos</strong> sin consumir tokens de Gemini.</td></tr>
+      </tbody>
+    </table>
+
+    <figure>
+      <img src="img/01_chat_principal.png" alt="Pestaña Chat en Lenguaje Natural de MSProject_Gemini_Bridge" />
+      <figcaption><strong>Figura 1.</strong> Vista principal <em>Chat en Lenguaje Natural</em> con barra de estado Gemini/MCP, selector de modelo, interruptor <em>Verborrear LLM</em> y chips de acciones rápidas.</figcaption>
+    </figure>
+
+    <!-- SECCIÓN 4 -->
+    <h2>4. Flujo completo: de archivo .bc3 (o Excel) a MS Project</h2>
+
+    <h3>Paso 1 — Importar el presupuesto y generar la propuesta</h3>
+    <ol>
+      <li>Pulsa <strong>📂 Subir .bc3</strong> para cargar un archivo FIEBDC-3 (se guarda en <code>data/bc3_imports/</code> y se valida autodetectando <code>UTF-8</code>, <code>CP850</code> o <code>CP1252</code>). Si dejas la ruta vacía, se utiliza la hoja Excel indicada (<code>PBL </code> por defecto).</li>
+      <li>Opcionalmente rellena <strong>Cap. opcional</strong> (p. ej. <code>02.02.01</code>) para trabajar sobre un solo capítulo.</li>
+      <li>Elige el <strong>Criterio de condensación</strong>: <code>subcapitulos_y_lotes</code> (recomendado para Gantt 200+ líneas), <code>subcapitulos</code>, <code>lotes_subcontrata</code>, <code>sistemas_constructivos</code> o <code>zonificacion</code> (usa zonas <code>~M</code> del <code>.bc3</code> si existen).</li>
+      <li>Ajusta <strong>Modo red</strong> (<code>constructiva</code>, <code>secuencial</code>, <code>ninguna</code>), <strong>Líneas</strong>, <strong>Plazo (m)</strong> y mantén marcada la casilla <strong>Ing.</strong> (criterio ingenieril: hamacas LOE, banco de rendimientos y cuadrillas automáticas).</li>
+      <li>Pulsa <strong>⚡ Generar Propuesta</strong>. Se crea un borrador <code>PROP-XXXX</code> (<code>v1</code>) en <code>data/propuestas/</code> sin tocar MS Project.</li>
+    </ol>
+
+    <h3>Paso 2 — Consultar y cuestionar la propuesta</h3>
+    <p>La barra de KPIs muestra <strong>Propuesta/Versión</strong>, <strong>Partidas → EE (Ratio)</strong>, <strong>BAC c/CI · Cobertura %</strong>, <strong>Plazo Red</strong> y <strong>Cuestionamientos</strong>. El panel desplegable lista las 5 alertas automáticas:</p>
+    <table>
+      <thead>
+        <tr><th>Alerta</th><th class="ctr">Severidad</th><th>Significado y acción sugerida</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>cobertura_parcial</code></td><td class="ctr"><span class="badge-sev sev-alta">Alta</span></td><td>Existen partidas sin asignar al 100 %. Reasígnalas a un EE o crea uno nuevo.</td></tr>
+        <tr><td><code>duracion_elevada</code></td><td class="ctr"><span class="badge-sev sev-media">Media</span></td><td>Supera el tajo máximo (44 d). Aumenta cuadrillas, divide el EE o revisa la conductora.</td></tr>
+        <tr><td><code>concentracion_coste</code></td><td class="ctr"><span class="badge-sev sev-media">Media</span></td><td>Un EE con varias partidas concentra &gt;15 % del BAC total. Valora dividirlo por frente/zona.</td></tr>
+        <tr><td><code>fallback_produccion_eur</code></td><td class="ctr"><span class="badge-sev sev-baja">Baja</span></td><td>La conductora usa ratio económica (€/día) sin rendimiento físico. Confirma o ajusta su rendimiento.</td></tr>
+        <tr><td><code>hamacas_loe</code></td><td class="ctr"><span class="badge-sev sev-info">Info</span></td><td>Contiene partidas LOE (<code>ud·mes</code>, alquileres o soporte) que no gobiernan el calendario físico.</td></tr>
+      </tbody>
+    </table>
+
+    <figure>
+      <img src="img/02_propuesta_bc3_tabla.png" alt="Pestaña Propuesta BC3 a EE con tabla, alertas y panel lateral de detalle" />
+      <figcaption><strong>Figura 2.</strong> Pestaña <em>Propuesta BC3 → EE</em> sobre el capítulo <code>02.02.01</code> (Puente sobre el río Dílar): KPIs, alertas de concentración de coste, tabla filtrable y panel de detalle con justificación ingenieril y contrafactual <code>MAX 41.71d</code> vs <code>SUM 51.18d</code>.</figcaption>
+    </figure>
+
+    <h3>Paso 3 — Editar la propuesta antes de volcar</h3>
+    <table>
+      <thead>
+        <tr><th style="width:26%;">Acción</th><th>Procedimiento en la interfaz</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Renombrar / modificar EE</strong></td><td>En el panel derecho cambia nombre, relación (<code>paralelo</code> MAX / <code>secuencial</code> SUM), predecesoras (<code>EE-01:FC, EE-02:CC+3d</code>), equipos, duración fija o notas de usuario → <strong>Guardar cambios EE</strong>.</td></tr>
+        <tr><td><strong>Dividir un EE</strong></td><td>En <em>Dividir Elemento</em>: marca partidas para dividir por selección, o déjalas sin marcar para dividir por factor (ej. <code>0.5</code>). Elige vínculo (<code>FC</code>, <code>CC</code> o <code>paralelo</code>) → <strong>✂️ Dividir</strong>.</td></tr>
+        <tr><td><strong>Mover partidas</strong></td><td>Marca las casillas de las partidas, elige destino, factor opcional (<code>0..1</code>) → <strong>Mover marcadas</strong>. Si el origen queda vacío se elimina y puentea dependencias.</td></tr>
+        <tr><td><strong>Overrides por partida</strong></td><td>Edita <strong>Rend.</strong> o <strong>Eq.</strong> en la fila exacta (identificada por <code>#orden</code>) → <strong>Aplicar rend./eq.</strong> No afecta a partidas homónimas de otros subcapítulos.</td></tr>
+        <tr><td><strong>Fusionar / Crear / Eliminar</strong></td><td>Marca ≥2 filas → <strong>🔗 Fusionar seleccionados</strong>; usa <strong>➕ Nuevo EE</strong> con códigos o <code>#orden</code>; pulsa <strong>🗑️</strong> para eliminar (pasan a <em>sin asignar</em>).</td></tr>
+        <tr><td><strong>Red / Deshacer / Rollback</strong></td><td><strong>🕸️ Regenerar Red</strong> recalcula precedencias. <strong>↩️ Deshacer</strong> revierte hasta 20 pasos. Cualquier violación de Regla 1 o sobreasignación &gt;100 % hace rollback automático.</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout info">
+      <strong class="tag">Códigos repetidos (#orden)</strong>
+      En presupuestos reales (en <code>PBL </code> el código <code>C321b0ac</code> se repite 49 veces), cada ocurrencia tiene un identificador único <code>#orden</code> visible bajo su código para editar sin sobreasignaciones falsas.
+    </div>
+
+    <h3>Paso 4 — Volcar la propuesta revisada a Microsoft Project (HITL)</h3>
+    <p>Pulsa <strong>🚀 Volcar a MS Project...</strong> para abrir el modal de vista previa obligatoria. Puedes indicar <em>Fecha inicio (ISO)</em>, <em>Tarea resumen padre ID</em>, <em>Predecesora ID</em> y <em>Tipo vínculo global</em> y pulsar <strong>🔄 Recalcular vista previa</strong>. Al pulsar <strong>✅ Confirmar y Volcar en Microsoft Project</strong>, la carga se ejecuta dentro de una transacción <code>OpenUndoTransaction</code> (un único <code>Ctrl+Z</code> en MS Project deshace todo el volcado).</p>
+
+    <figure>
+      <img src="img/03_propuesta_modal_hitl.png" alt="Modal de confirmación HITL previo al volcado a Microsoft Project" />
+      <figcaption><strong>Figura 3.</strong> Modal de <em>Confirmación HITL</em> previo al volcado de <code>PROP-0001 (v1)</code> a Microsoft Project: muestra el resumen completo y bloquea la escritura hasta confirmación explícita.</figcaption>
+    </figure>
+
+    <!-- SECCIÓN 5 -->
+    <div class="page-break"></div>
+    <h2>5. Motor de cálculo y criterio ingenieril</h2>
+    <div class="formula-box">
+      <div><span>Paralelo (MAX — por defecto)</span><strong>D(E<sub>k</sub>) = max<sub>i</sub> d<sub>i</sub></strong></div>
+      <div><span>Secuencial (SUM — en serie)</span><strong>D(E<sub>k</sub>) = &Sigma;<sub>i</sub> d<sub>i</sub></strong></div>
+    </div>
+    <p><strong>Jerarquía para calcular la duración individual (d<sub>i</sub>) de cada partida:</strong></p>
+    <ol>
+      <li><strong>Override explícito del técnico</strong> (rendimiento o equipos fijados en la propuesta).</li>
+      <li><strong>APU del archivo <code>.bc3</code></strong>: horas del recurso crítico en <code>~D</code> sobre <code>horas_jornada = 8 h</code>.</li>
+      <li><strong>Hamacas LOE</strong> (con <em>Ing.</em> activo): partidas <code>ud·mes</code>, alquileres y soporte (seguridad, residuos, auscultación, arqueología, vigilancia) no inflan la ruta crítica productiva y conservan el 100 % de su BAC.</li>
+      <li><strong>Banco de productividad por oficio/unidad</strong> (con <em>Ing.</em> activo) + <strong>cuadrillas automáticas</strong> (tope <code>duracion_maxima_tajo_dias = 44 d</code>):</li>
+    </ol>
+    <table>
+      <thead>
+        <tr><th>Lote</th><th>Oficio</th><th class="num">Prod. ref. (€/día)</th><th class="ctr">Máx. cuadrillas/frente</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>LOTE-DEM</code></td><td>Demolición</td><td class="num">6 000</td><td class="ctr">3</td></tr>
+        <tr><td><code>LOTE-TIE</code></td><td>Movimiento de tierras</td><td class="num">14 000</td><td class="ctr">4</td></tr>
+        <tr><td><code>LOTE-DRE</code></td><td>Drenaje y tuberías</td><td class="num">5 000</td><td class="ctr">3</td></tr>
+        <tr><td><code>LOTE-EST</code></td><td>Estructuras y hormigón</td><td class="num">9 000</td><td class="ctr">4</td></tr>
+        <tr><td><code>LOTE-MET</code></td><td>Estructura metálica</td><td class="num">7 000</td><td class="ctr">3</td></tr>
+        <tr><td><code>LOTE-FIR</code></td><td>Firmes y vía</td><td class="num">16 000</td><td class="ctr">3</td></tr>
+        <tr><td><code>LOTE-INS</code></td><td>Instalaciones y sistemas</td><td class="num">4 500</td><td class="ctr">3</td></tr>
+        <tr><td><code>LOTE-SEG</code></td><td>Seguridad y control</td><td class="num">3 000</td><td class="ctr">1</td></tr>
+        <tr><td><code>LOTE-URB</code></td><td>Urbanización y remates</td><td class="num">4 000</td><td class="ctr">3</td></tr>
+      </tbody>
+    </table>
+    <p><strong>5. Fallback económico genérico:</strong> <code>produccion_diaria_eur</code> (<code>5 000 €/día</code> por defecto). En red constructiva con <em>Ing.</em> activo se añade además <strong>curado de hormigón</strong> (<code>FC+7d</code>), ajuste climático (<code>factor_climatico_pct</code>), turnos (<code>turnos_por_dia</code>) y <strong>Curva S mensual</strong> con aviso si el pico supera 2,5× el promedio en obras ≥6 meses.</p>
+
+    <!-- SECCIÓN 6 -->
+    <h2>6. Operación diaria sobre un proyecto abierto (Guía de prompts)</h2>
+    <div class="prompt-grid">
+      <div class="prompt-card"><strong>Estado ejecutivo y ruta crítica</strong><em>"Hazme un resumen ejecutivo del proyecto activo, tareas en ruta crítica y cobertura CBS."</em></div>
+      <div class="prompt-card"><strong>Auditoría DCMA-14</strong><em>"Audita la calidad del cronograma activo con las reglas DCMA-14 y coherencia constructiva."</em></div>
+      <div class="prompt-card"><strong>CPM y línea base</strong><em>"Analiza la cadena conductora, holguras, casi críticas (&lt;5d) y desviaciones frente a línea base."</em></div>
+      <div class="prompt-card"><strong>Curva S EVM + Excel</strong><em>"Genera la producción mensual exportándola a xlsx e indica mes pico, SPI y CPI."</em></div>
+      <div class="prompt-card"><strong>Carga y sobreasignaciones</strong><em>"Consulta la carga de los recursos de trabajo e indica quién está sobreasignado y cuándo."</em></div>
+      <div class="prompt-card"><strong>Crear y asignar equipo (HITL)</strong><em>"Crea Retroexcavadora CAT (Maquinaria, 65 €/h) y asígnala a la tarea ID 3 con 1 unidad."</em></div>
+      <div class="prompt-card"><strong>Registrar avance real (HITL)</strong><em>"Marca la tarea ID 5 al 100 % con inicio real 2027-01-12 y fin real 2027-01-25."</em></div>
+      <div class="prompt-card"><strong>Vínculos e hitos (HITL)</strong><em>"Cambia la tarea 8 a 14 días, vincúlala a la 9 con CC+3d y crea un hito tras la ID 22."</em></div>
+    </div>
+
+    <figure>
+      <img src="img/04_inspector_mcp.png" alt="Pestaña Inspector Técnico MCP con las 23 herramientas y 7 recursos" />
+      <figcaption><strong>Figura 4.</strong> Pestaña <em>Inspector Técnico MCP</em> mostrando las 23 herramientas y 7 recursos disponibles para ejecución JSON directa sin consumir tokens de Gemini.</figcaption>
+    </figure>
+
+    <!-- SECCIÓN 7 -->
+    <div class="page-break"></div>
+    <h2>7. Referencia rápida (23 herramientas, 7 recursos y archivos locales)</h2>
+    <table>
+      <thead>
+        <tr><th style="width:27%;">Grupo</th><th>Herramientas MCP</th><th class="ctr" style="width:14%;">Modo</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Presupuesto Excel / BC3</strong></td><td><code>buscar_presupuesto_excel</code>, <code>calcular_parametros_tarea_excel</code>, <code>analizar_archivo_bc3</code></td><td class="ctr">Lectura</td></tr>
+        <tr><td><strong>Propuesta editable</strong></td><td><code>proponer_elementos_ejecucion</code>, <code>consultar_propuesta_elementos</code>, <code>editar_propuesta_elementos</code>, <code>volcar_propuesta_ms_project</code></td><td class="ctr">Borrador / HITL</td></tr>
+        <tr><td><strong>Condensación directa</strong></td><td><code>condensar_elementos_ejecucion_ms_project</code>, <code>importar_capitulo_excel_a_ms_project</code></td><td class="ctr">HITL</td></tr>
+        <tr><td><strong>Edición y recursos</strong></td><td><code>crear_tarea_ms_project</code>, <code>crear_hito_ms_project</code>, <code>crear_tarea_resumen_ms_project</code>, <code>actualizar_avance_tareas_ms_project</code>, <code>modificar_tarea_ms_project</code>, <code>vincular_tareas_ms_project</code>, <code>asignar_equipos_ms_project</code></td><td class="ctr">HITL</td></tr>
+        <tr><td><strong>Informes y auditoría</strong></td><td><code>generar_informe_estado_proyecto</code>, <code>analizar_ruta_critica</code>, <code>auditar_calidad_cronograma_ms_project</code>, <code>generar_informe_evolucion_produccion_mensual</code>, <code>consultar_carga_trabajo_recursos</code>, <code>consultar_detalle_asignaciones_recurso</code>, <code>consultar_equipos_y_costes</code></td><td class="ctr">Lectura</td></tr>
+      </tbody>
+    </table>
+    <p><strong>7 recursos de solo lectura:</strong> <code>project://presupuesto/estructura</code> · <code>project://conocimiento/cbs-wbs-evm</code> · <code>project://estado/resumen</code> · <code>project://ruta-critica/analisis</code> · <code>project://produccion/mensual</code> · <code>project://recursos/carga</code> · <code>project://equipos/costes</code>.</p>
+    <p><strong>Rutas locales:</strong> <code>.env</code> (clave API), <code>data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm</code> (ejemplo), <code>data/bc3_imports/</code> (archivos subidos, local), <code>data/propuestas/</code> (borradores <code>PROP-XXXX.json</code>, local).</p>
+
+    <h2>8. Resolución de problemas frecuentes en Windows</h2>
+    <table>
+      <thead>
+        <tr><th style="width:27%;">Síntoma / Error</th><th>Causa y solución recomendada</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>msproject_not_running</code></td><td>Abre tu <code>.mpp</code> en MS Project Desktop. Lanza MS Project e <code>Iniciar_Chat_MSProject.bat</code> con el mismo nivel de privilegios (ambos sin Administrador o ambos como Administrador).</td></tr>
+        <tr><td>Error <code>503</code> / <code>429</code> Gemini</td><td>Saturación o límite temporal. Espera unos segundos o cambia a <code>gemini-3.5-flash-lite</code> / <code>gemini-2.5-flash-lite</code> en la cabecera.</td></tr>
+        <tr><td>Recurso no visible en Gantt</td><td>Si no se indicó <code>tarea_id</code> / nombre, el recurso se crea <em>solo en el catálogo</em> (Hoja de Recursos). Repite indicando explícitamente el ID de tarea.</td></tr>
+        <tr><td>Error de fecha COM</td><td>Usa fechas ISO <code>AAAA-MM-DD</code> (p. ej. <code>2027-08-03</code>); la app las adapta automáticamente a las <code>08:00</code> compatibles con MS Project en español.</td></tr>
+        <tr><td><code>cbs_1to1_mapping_blocked</code></td><td>Intento de crear &gt;15 tareas sin agrupar (Regla 1). Fusiona o usa <code>subcapitulos_y_lotes</code>.</td></tr>
+        <tr><td><code>cbs_over_allocation</code></td><td>Suma de factores &gt;100 % en alguna partida. Revisa duplicados con <code>#orden</code> o pulsa <strong>↩️ Deshacer</strong>.</td></tr>
+        <tr><td>No aparecen cambios tras <code>git pull</code></td><td>Cierra totalmente la ventana y consola anterior de <code>Iniciar_Chat_MSProject.bat</code> y vuélvela a abrir.</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ANEXO A -->
+    <div class="page-break"></div>
+    <h2>Anexo A — Caso práctico real paso a paso (datos reales de PBL)</h2>
+    <p>Resultados obtenidos ejecutando <strong>MSProject_Gemini_Bridge</strong> sobre el presupuesto real incluido en el repositorio (<code>data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm</code> — <em>Prolongación Sur del Metropolitano de Granada, Tramo Churriana de la Vega</em>).</p>
+
+    <h3>A1. Capítulo <code>02.02.01</code> — Puente sobre el río Dílar</h3>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kl">Condensación</div><div class="kv">26 → 10 EE</div><div class="ks">Ratio 2,6x · 18 nodos WBS</div></div>
+      <div class="kpi"><div class="kl">BAC c/CI</div><div class="kv">1 449 827 €</div><div class="ks">Cobertura 100,0 %</div></div>
+      <div class="kpi"><div class="kl">Plazo inicial → final</div><div class="kv">119,4 → 89,0 d</div><div class="ks">−30,40 d (−25,5 %)</div></div>
+      <div class="kpi"><div class="kl">Alertas iniciales</div><div class="kv">2 media</div><div class="ks">Concentración &gt;15 % BAC</div></div>
+    </div>
+
+    <p><strong>1. Diagnóstico inicial (<code>v1</code>):</strong> la app genera 10 Elementos de Ejecución y levanta dos alertas <code>concentracion_coste</code>: <code>02.02.01.01-LOTE-EST</code> (22,6 % del BAC) y <code>02.02.01.02-LOTE-EST</code> (31,7 % del BAC, <code>459 363,33 €</code>). Al inspeccionar este último (Figura 2), su partida conductora es <code>C614a0cc</code> (<em>Viga doble T de 26 m</em>, <code>375 359,73 €</code>) con contrafactual <strong>41,71 d en paralelo (MAX)</strong> frente a <strong>51,18 d en secuencial (SUM)</strong>.</p>
+
+    <p><strong>2. Secuencia real de ediciones antes de volcar:</strong></p>
+    <table>
+      <thead>
+        <tr><th class="ctr">Versión</th><th>Edición aplicada</th><th class="ctr">EE</th><th class="num">BAC c/CI (€)</th><th class="num">Plazo red (d)</th><th class="num">Δ plazo</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="ctr"><code>v1</code></td><td>Propuesta inicial (<code>subcapitulos_y_lotes</code> + <code>constructiva</code> + <code>Ing.</code>)</td><td class="ctr">10</td><td class="num">1 449 827,25</td><td class="num">119,39</td><td class="num">—</td></tr>
+        <tr><td class="ctr"><code>v2</code></td><td><strong>Fusionar</strong> <code>02.02.01.01-LOTE-TIE</code> + <code>LOTE-DRE</code> (excavación y drenaje)</td><td class="ctr">9</td><td class="num">1 449 827,25</td><td class="num">118,41</td><td class="num">−0,98 d</td></tr>
+        <tr><td class="ctr"><code>v3</code></td><td><strong>Modificar</strong> <code>02.02.01.02-LOTE-EST</code> → 2 cuadrillas + nota de obra (41,71→20,85 d)</td><td class="ctr">9</td><td class="num">1 449 827,25</td><td class="num">97,55</td><td class="num">−20,86 d</td></tr>
+        <tr><td class="ctr"><code>v4</code></td><td><strong>Dividir</strong> <code>02.02.01.01-LOTE-URB</code> al 50 % con vínculo <code>CC</code> (2 estribos en paralelo)</td><td class="ctr">10</td><td class="num">1 449 827,26</td><td class="num">88,99</td><td class="num">−8,56 d</td></tr>
+      </tbody>
+    </table>
+    <p style="font-size:8pt;color:var(--muted);">*La diferencia de 0,01 € en <code>v4</code> corresponde al redondeo a céntimos de dos mitades iguales; la cobertura permanece en el 100,0 %.</p>
+
+    <h3>A2. Obra completa <code>PBL </code> — Prolongación Sur del Metropolitano</h3>
+    <table>
+      <thead>
+        <tr><th>Indicador</th><th class="num">Valor real</th><th>Observación técnica</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Alcance CBS → Elementos de Ejecución</td><td class="num">845 → 198 EE</td><td>Ratio de condensación <strong>4,27×</strong> (cumple Regla 1).</td></tr>
+        <tr><td>Árbol WBS volcable a MS Project</td><td class="num">262 nodos</td><td>54 resúmenes + 198 operativas + 10 hitos (por capítulo + fin).</td></tr>
+        <tr><td>PEM / BAC total con CI</td><td class="num">22 905 785,49 / 24 276 964,92 €</td><td>Cobertura presupuestaria exacta: <strong>100,0 %</strong>.</td></tr>
+        <tr><td>Duración estimada de red constructiva</td><td class="num">230,49 d (10,48 meses)</td><td>Frente a 4 221,8 d sin criterio ingenieril.</td></tr>
+        <tr><td>Criterio ingenieril aplicado</td><td class="num">147 físico / 680 oficio EUR</td><td>19 partidas con cuadrillas múltiples · 16 vínculos curado <code>FC+7d</code>.</td></tr>
+        <tr><td>Hamacas LOE y alertas</td><td class="num">2 LOE · 7 alertas</td><td>Ej.: <code>07.02 CONTROL ARQUEOLÓGICO</code> (154 d, acotada al horizonte).</td></tr>
+        <tr><td>Flujo de caja (Curva S)</td><td class="num">Pico/prom. = 2,08</td><td>Por debajo del umbral de aviso de 2,5×.</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ANEXO B -->
+    <h2>Anexo B — Cómo preparar e importar un .bc3 propio de tu empresa</h2>
+    <p>El lector nativo FIEBDC-3 interpreta estos registros estándar en memoria (codificación automática <code>UTF-8</code>, <code>CP850</code> o <code>CP1252</code>):</p>
+    <table>
+      <thead>
+        <tr><th class="ctr">Registro</th><th>Qué extrae la aplicación</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="ctr"><code>~V</code></td><td>Versión del formato, programa emisor, rótulo de obra y juego de caracteres.</td></tr>
+        <tr><td class="ctr"><code>~K</code></td><td>Divisa y porcentaje de Costes Indirectos (CI), GG, BI e IVA.</td></tr>
+        <tr><td class="ctr"><code>~C</code></td><td>Códigos, unidades, resúmenes, precios y naturaleza (Capítulo / Partida / Recurso).</td></tr>
+        <tr><td class="ctr"><code>~D</code></td><td>Jerarquía de capítulos y descompuesto APU (mano de obra / maquinaria para rendimientos).</td></tr>
+        <tr><td class="ctr"><code>~M</code></td><td>Líneas de medición con etiquetas <code>[ZONA:...]</code> / parámetros BIM (<code>OC 1/2025</code>) para zonificar.</td></tr>
+        <tr><td class="ctr"><code>~T</code> / <code>~L</code></td><td>Textos descriptivos largos y pliegos técnicos asociados a cada partida.</td></tr>
+      </tbody>
+    </table>
+    <pre><code>~V|EMPRESA|FIEBDC-3/2024\20122026|Presto|Obra Civil Ejemplo||ANSI|2|
+~K|\2\2\3\2\2\2\2\2\EUR|6\13\6\0\21|
+~C|OBRA##||Edificio y Urbanización|0|20122026|0|
+~C|CAP01#||Cimentación y Estructura|0|20122026|0|
+~C|P001|m3|Hormigón armado HA-30 en zapata|0|20122026|0|
+~C|MO_OFI|h|Oficial 1ª estructura|24.0|20122026|1|
+~C|MT_HOR|m3|Hormigón HA-30 puesto en obra|95.0|20122026|3|
+~D|OBRA##|CAP01#\1\1\|
+~D|CAP01#|P001\\|
+~D|P001|MO_OFI\1\1.5\MT_HOR\1\1.05\|
+~M|CAP01#\P001|1|100|0\[ZONA:Zona Norte] Zapata Z1\40\\\\0\[ZONA:Zona Sur] Zapata Z2\60\\\\|</code></pre>
+    <div class="callout warn">
+      <strong class="tag">Checklist antes de subir el .bc3 de tu empresa</strong>
+      Comprueba que el fichero: <strong>(1)</strong> tenga extensión <code>.bc3</code> y raíz <code>##</code>; <strong>(2)</strong> incluya <code>~K</code> si quieres que el CI no sea 1,00; <strong>(3)</strong> no sea solo un listado sin descompuesto <code>~D</code>. Si deseas un caso práctico a medida con un <code>.bc3</code> real de tu empresa, compártelo en el proyecto y se documenta aparte (manteniendo los datos privados fuera de Git si es confidencial).
+    </div>
+
+    <!-- ANEXO C -->
+    <div class="page-break"></div>
+    <h2>Anexo C — Tarjeta de referencia rápida (Cheat-sheet de obra)</h2>
+    <p style="font-size:8.5pt;color:var(--muted);margin-bottom:6px;">Página pensada para imprimir y tener junto al puesto de planificación.</p>
+    <div class="cheat-grid">
+      <div class="cheat-box">
+        <h4>1. Arranque diario (Windows)</h4>
+        <ul>
+          <li>Abrir primero el archivo <code>.mpp</code> en MS Project.</li>
+          <li>Ejecutar <code>Iniciar_Chat_MSProject.bat</code> (mismos privilegios).</li>
+          <li>Entrar en <code>http://127.0.0.1:8765</code>.</li>
+          <li>Si hay error 503 de Gemini → cambiar a <code>gemini-3.5-flash-lite</code>.</li>
+          <li>Tras <code>git pull origin main</code> → cerrar y reabrir el <code>.bat</code>.</li>
+        </ul>
+      </div>
+      <div class="cheat-box">
+        <h4>2. Secuencia recomendada (BC3 → MS Project)</h4>
+        <ul>
+          <li>Pestaña <strong>Propuesta BC3 → EE</strong> → <strong>📂 Subir .bc3</strong>.</li>
+          <li>Criterio: <code>subcapitulos_y_lotes</code> · Red: <code>constructiva</code> · <code>Ing. ✓</code>.</li>
+          <li>Pulsar <strong>⚡ Generar Propuesta</strong> (crea <code>PROP-XXXX</code>).</li>
+          <li>Revisar KPIs, alertas y <strong>🔎 Detalle</strong> (<code>MAX</code> vs <code>SUM</code>).</li>
+          <li>Editar (dividir, fusionar, mover, cuadrillas) → <strong>🚀 Volcar</strong> (HITL).</li>
+        </ul>
+      </div>
+      <div class="cheat-box">
+        <h4>3. Sintaxis de vínculos y fechas</h4>
+        <ul>
+          <li>Fin a Comienzo: <code>EE-01:FC</code> o <code>EE-01:FC+7d</code> (curado).</li>
+          <li>Comienzo a Comienzo: <code>EE-02:CC+3d</code> (solape frentes).</li>
+          <li>Fin a Fin / Comienzo a Fin: <code>EE-03:FF</code> / <code>EE-04:CF</code>.</li>
+          <li>Adelanto negativo: <code>EE-05:FC-2d</code>.</li>
+          <li>Fechas siempre en ISO: <code>AAAA-MM-DD</code> (ej. <code>2027-01-11</code>).</li>
+        </ul>
+      </div>
+      <div class="cheat-box">
+        <h4>4. Las 5 alertas clave</h4>
+        <ul>
+          <li><strong>cobertura_parcial (alta):</strong> faltan partidas por asignar.</li>
+          <li><strong>duracion_elevada (media):</strong> &gt;44 d en un solo tajo.</li>
+          <li><strong>concentracion_coste (media):</strong> &gt;15 % del BAC en un EE.</li>
+          <li><strong>fallback_produccion_eur (baja):</strong> usa €/día genérico.</li>
+          <li><strong>hamacas_loe (info):</strong> partida continua no conductora.</li>
+        </ul>
+      </div>
+      <div class="cheat-box">
+        <h4>5. Reglas de oro de seguridad</h4>
+        <ul>
+          <li>Nunca hay cambios en MS Project sin pulsar <strong>Confirmar</strong>.</li>
+          <li>Regla 1: prohibido volcar &gt;15 partidas sueltas 1:1.</li>
+          <li>Partidas repetidas: usar su identificador único <code>#orden</code>.</li>
+          <li>Asignar recursos: indicar siempre <code>tarea_id</code> o nombre.</li>
+          <li>Deshacer volcado en MS Project: un solo <code>Ctrl+Z</code>.</li>
+        </ul>
+      </div>
+      <div class="cheat-box">
+        <h4>6. Comandos PowerShell frecuentes</h4>
+        <ul>
+          <li>Actualizar: <code>git pull origin main</code></li>
+          <li>Arrancar chat: <code>.\Iniciar_Chat_MSProject.bat</code></li>
+          <li>CLI directa: <code>.\.venv\Scripts\python.exe -m msproject_mcp.gemini_client --chat</code></li>
+          <li>Tests: <code>.\.venv\Scripts\pytest.exe -q</code></li>
+          <li>Carpeta propuestas: <code>data\propuestas\</code></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="callout ok" style="margin-top:12px;">
+      <strong class="tag">Notas de revisión del técnico / Obra</strong>
+      <div style="height:38mm;border-bottom:1px dashed #86efac;margin-top:6px;"></div>
+    </div>
+  </div>
+</body>
+</html>

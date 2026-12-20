@@ -2,7 +2,10 @@
 
 Servidor **Model Context Protocol (MCP)** para **Microsoft Project** conectado a **Google Gemini** (`gemini-3.8-flash`) y apoyado en un motor de cálculo presupuestario auxiliar en Excel (**`formualizer`** en Rust).
 
-> **Manual para técnicos y planificadores:** consulta [`docs/MANUAL_TECNICO_USUARIO.md`](docs/MANUAL_TECNICO_USUARIO.md) para la guía paso a paso de instalación, uso de las 3 pestañas, flujo editable BC3 → EE, criterio ingenieril y resolución de problemas en Windows.
+> **Manual para técnicos y planificadores:**
+> - Markdown (lectura en GitHub): [`docs/MANUAL_TECNICO_USUARIO.md`](docs/MANUAL_TECNICO_USUARIO.md)
+> - HTML imprimible A4 (con botón de impresión): [`docs/MANUAL_TECNICO_USUARIO.html`](docs/MANUAL_TECNICO_USUARIO.html)
+> - PDF listo para compartir/imprimir (con capturas reales y casos prácticos): [`docs/MANUAL_TECNICO_USUARIO.pdf`](docs/MANUAL_TECNICO_USUARIO.pdf)
 
 ## Arquitectura del Proyecto
 
