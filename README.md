@@ -2,6 +2,8 @@
 
 Servidor **Model Context Protocol (MCP)** para **Microsoft Project** conectado a **Google Gemini** (`gemini-3.8-flash`) y apoyado en un motor de cálculo presupuestario auxiliar en Excel (**`formualizer`** en Rust).
 
+> **Manual para técnicos y planificadores:** consulta [`docs/MANUAL_TECNICO_USUARIO.md`](docs/MANUAL_TECNICO_USUARIO.md) para la guía paso a paso de instalación, uso de las 3 pestañas, flujo editable BC3 → EE, criterio ingenieril y resolución de problemas en Windows.
+
 ## Arquitectura del Proyecto
 
 ```text
@@ -141,8 +143,9 @@ Abre una ventana de escritorio propia en Windows haciendo **doble clic** en `Ini
 ```
 
 *(O en Linux/macOS / `uv`: `uv run msproject-chat`)*. Incluye:
-- Pestaña **💬 Chat en Lenguaje Natural** con Google Gemini (`gemini-3.8-flash` / `gemini-3.5-flash-lite`), configuración en 1 clic de `GEMINI_API_KEY` guardada en `.env`, acciones rápidas, historial continuo y confirmación interactiva Human-in-the-Loop antes de modificar Microsoft Project.
-- Pestaña **🛠️ Inspector Técnico MCP** con las 6 herramientas y 3 recursos.
+- Pestaña **💬 Chat en Lenguaje Natural** con Google Gemini (`gemini-3.6-flash` / `gemini-3.8-flash` / `gemini-3.5-flash-lite` / `gemini-2.5-flash-lite`), configuración en 1 clic de `GEMINI_API_KEY` guardada en `.env`, acciones rápidas, historial continuo y confirmación interactiva Human-in-the-Loop antes de modificar Microsoft Project.
+- Pestaña **📋 Propuesta BC3 → EE** para subir un `.bc3` (o elegir hoja Excel), revisar alertas y contrafactuales `MAX`/`SUM`, editar Elementos de Ejecución con deshacer y volcar con confirmación HITL.
+- Pestaña **🛠️ Inspector Técnico MCP** con las 23 herramientas y 7 recursos.
 
 ### 3. Modo CLI en Consola (`gemini_client`)
 
