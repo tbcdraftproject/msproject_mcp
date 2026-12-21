@@ -174,6 +174,18 @@ def summarize_tool_result(
             if k in parsed and parsed[k] is not None:
                 val = len(parsed[k]) if isinstance(parsed[k], list) else parsed[k]
                 highlights.append(f"{k}={val}")
+    elif "planificar_recursos" in lowered:
+        res_sum = parsed.get("resumen") if isinstance(parsed.get("resumen"), dict) else {}
+        for k in (
+            "total_recursos_activos",
+            "total_asignaciones",
+            "total_horas_trabajo",
+            "sobreasignados_count",
+        ):
+            if k in res_sum and res_sum[k] is not None:
+                highlights.append(f"{k}={res_sum[k]}")
+        if parsed.get("propuesta_id"):
+            highlights.insert(0, f"propuesta_id={parsed['propuesta_id']}")
     elif "propuesta" in lowered or "proponer_elementos" in lowered:
         for k in (
             "propuesta_id",
@@ -182,6 +194,7 @@ def summarize_tool_result(
             "cobertura_presupuestaria_pct",
             "duracion_estimada_red_dias",
             "operational_tasks_created",
+            "assignments_created",
         ):
             if k in parsed and parsed[k] is not None:
                 val = len(parsed[k]) if isinstance(parsed[k], list) else parsed[k]

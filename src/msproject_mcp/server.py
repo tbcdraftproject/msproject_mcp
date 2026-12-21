@@ -1270,13 +1270,17 @@ def volcar_propuesta_ms_project(
     retardo_dias: float = 0.0,
     fecha_inicio: str | None = None,
     permitir_cobertura_parcial: bool = True,
+    asignar_recursos: bool = True,
+    modo_recursos: Literal["auto", "banco_cuadrillas", "apu_bc3"] | None = None,
+    modo_coste_recursos: Literal["conciliar_bac", "solo_horas", "coste_recursos"] | None = None,
+    actualizar_tarifas_existentes: bool = True,
     confirmado: bool = False,
 ) -> dict[str, Any]:
     """Vuelca una propuesta revisada de Elementos de Ejecución en Microsoft Project (HITL).
 
     Con ``confirmado=False`` devuelve vista previa sin modificar el archivo ``.mpp``.
-    Solo con ``confirmado=True`` inserta la jerarquía WBS, duraciones, costes, vínculos
-    y trazabilidad ``[CBS_TRACE:{...}]`` en MS Project.
+    Solo con ``confirmado=True`` inserta jerarquía WBS, vínculos, recursos/cuadrillas
+    (desde APU ``.bc3`` o banco ingenieril), conciliación de costes y ``[CBS_TRACE]``.
 
     Args:
         propuesta_id: Identificador de la propuesta (omite para usar la activa).
@@ -1286,6 +1290,10 @@ def volcar_propuesta_ms_project(
         retardo_dias: Retardo o adelanto global en días laborables.
         fecha_inicio: Fecha ISO opcional de arranque del bloque.
         permitir_cobertura_parcial: Si False bloquea el volcado si cobertura < 99.95%.
+        asignar_recursos: Si True crea y asigna automáticamente recursos, maquinaria y cuadrillas.
+        modo_recursos: Fuente de recursos (``auto``, ``banco_cuadrillas`` o ``apu_bc3``).
+        modo_coste_recursos: Conciliación económica (``conciliar_bac``, ``solo_horas`` o ``coste_recursos``).
+        actualizar_tarifas_existentes: Si True actualiza tarifas de recursos ya existentes en el catálogo.
         confirmado: False para vista previa HITL; True para volcar en MS Project.
     """
     store = get_proposal_store()
@@ -1314,21 +1322,21 @@ def volcar_propuesta_ms_project(
             ),
         }
 
+    pid = prop["propuesta_id"]
+    ver = prop.get("version", 1)
     try:
         _eng_link, spa_link = normalize_link_type(tipo_vinculo)
-        wbs_nodes = [
-            WbsImportNodeInput(
-                code=node.get("code"),
-                name=node["name"],
-                task_type=node["task_type"],
-                relative_level=int(node["relative_level"]),
-                duration_days=float(node.get("duration_days") or 0.0),
-                cost=node.get("cost"),
-                notes=node.get("notes"),
-                predecessor_codes=list(node.get("predecessor_codes") or []),
-            )
-            for node in plan.get("nodos_wbs", [])
-        ]
+        raw_nodes, res_summary = store.prepare_wbs_nodes_for_dump(
+            propuesta_id=pid,
+            asignar_recursos=bool(asignar_recursos),
+            modo_recursos=modo_recursos,
+            modo_coste_recursos=modo_coste_recursos,
+        )
+        eff_cost_mode: Literal["conciliar_bac", "solo_horas", "coste_recursos"] = (
+            res_summary["modo_coste_recursos"]
+            if res_summary is not None
+            else (modo_coste_recursos or "conciliar_bac")
+        )
         (
             validated_nodes,
             _validated_eng_link,
@@ -1338,7 +1346,7 @@ def volcar_propuesta_ms_project(
             validated_parent_id,
             validated_pred_id,
         ) = validate_wbs_tree_import_request(
-            nodes=wbs_nodes,
+            nodes=raw_nodes,
             tarea_resumen_padre_id=tarea_resumen_padre_id,
             predecesora_id=predecesora_id,
             tipo_vinculo=spa_link,
@@ -1354,8 +1362,6 @@ def volcar_propuesta_ms_project(
             "message": str(exc),
         }
 
-    pid = prop["propuesta_id"]
-    ver = prop.get("version", 1)
     if not confirmado:
         elementos_all = list(plan.get("elementos", []))
         cov_warn = (
@@ -1363,6 +1369,16 @@ def volcar_propuesta_ms_project(
             if coverage < 99.95
             else ""
         )
+        res_msg = ""
+        if res_summary is not None:
+            over_n = int(res_summary.get("sobreasignados_count") or 0)
+            over_txt = f" | ⚠️ {over_n} sobreasignado(s)" if over_n else ""
+            res_msg = (
+                f" Recursos: {res_summary.get('total_recursos_activos', 0)} activo(s), "
+                f"{res_summary.get('total_asignaciones', 0)} asignación(es), "
+                f"{res_summary.get('total_horas_trabajo', 0)} h, "
+                f"modo coste={eff_cost_mode}{over_txt}."
+            )
         proposed_action: dict[str, Any] = {
             "operation": "dump_editable_proposal_to_ms_project",
             "tool_name": "volcar_propuesta_ms_project",
@@ -1386,6 +1402,8 @@ def volcar_propuesta_ms_project(
             "tarea_resumen_padre_id": validated_parent_id,
             "predecesora_id": validated_pred_id,
             "fecha_inicio": validated_start_date,
+            "asignar_recursos": bool(asignar_recursos),
+            "resumen_recursos": res_summary,
             "elementos_vista_previa": elementos_all[:50],
             "vista_previa_truncada": len(elementos_all) > 50,
         }
@@ -1402,7 +1420,8 @@ def volcar_propuesta_ms_project(
                 f"propuesta {pid} (v{ver}) con {plan.get('total_elementos_ejecucion')} Elemento(s) de "
                 f"Ejecución ({plan.get('total_partidas_alcance_origen')} partidas, ratio "
                 f"{plan.get('ratio_condensacion')}x), BAC {round(float(plan.get('bac_total_con_ci') or 0.0), 2)} EUR "
-                f"(cobertura {coverage}%) y duración estimada {plan.get('duracion_estimada_red_dias')} días.{cov_warn}"
+                f"(cobertura {coverage}%) y duración estimada {plan.get('duracion_estimada_red_dias')} días."
+                f"{cov_warn}{res_msg}"
             ),
             "next_step": (
                 "Solicita confirmación al usuario y vuelve a invocar "
@@ -1424,6 +1443,8 @@ def volcar_propuesta_ms_project(
             tipo_vinculo=validated_spa_link,
             retardo_dias=validated_lag,
             fecha_inicio=validated_start_date,
+            modo_coste_recursos=eff_cost_mode,
+            actualizar_tarifa_si_existe=bool(actualizar_tarifas_existentes),
         )
         payload = result.model_dump(mode="json")
         meta = {
@@ -1442,6 +1463,8 @@ def volcar_propuesta_ms_project(
         }
         payload["cbs_condensation_plan"] = meta
         payload["propuesta_volcada"] = meta
+        if res_summary is not None:
+            payload["resumen_recursos_previstos"] = res_summary
         store.record_dump_result(
             pid,
             {
@@ -1449,6 +1472,9 @@ def volcar_propuesta_ms_project(
                 "operational_tasks_created": payload.get("operational_tasks_created"),
                 "summary_tasks_created": payload.get("summary_tasks_created"),
                 "milestones_created": payload.get("milestones_created"),
+                "resources_created": payload.get("resources_created", 0),
+                "assignments_created": payload.get("assignments_created", 0),
+                "overallocated_resources": payload.get("overallocated_resources") or [],
             },
         )
         return payload
@@ -1460,6 +1486,72 @@ def volcar_propuesta_ms_project(
         return {
             "status": "error",
             "error_code": "unexpected_msproject_error",
+            "message": str(exc),
+        }
+
+
+@mcp.tool()
+@_trace_mcp_tool
+def planificar_recursos_propuesta(
+    propuesta_id: str | None = None,
+    accion: Literal[
+        "consultar",
+        "configurar",
+        "ajustar_capacidad_al_pico",
+        "nivelar_sobreasignaciones",
+    ] = "consultar",
+    modo_recursos: Literal["auto", "banco_cuadrillas", "apu_bc3"] | None = None,
+    modo_coste_recursos: Literal["conciliar_bac", "solo_horas", "coste_recursos"] | None = None,
+    incluir_mano_obra: bool | None = None,
+    incluir_maquinaria: bool | None = None,
+    incluir_materiales_apu: bool | None = None,
+    factor_tarifa: float | None = None,
+    overrides_recursos: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Planifica recursos, tarifas y sobreasignaciones sobre una propuesta antes del volcado.
+
+    Extrae mano de obra, maquinaria y materiales opcionales del APU ``.bc3`` o sintetiza
+    cuadrillas del banco ingenieril, detecta picos concurrentes y permite nivelar en 1 clic.
+
+    Args:
+        propuesta_id: Identificador de la propuesta (omite para usar la activa).
+        accion: ``consultar``, ``configurar``, ``ajustar_capacidad_al_pico`` o ``nivelar_sobreasignaciones``.
+        modo_recursos: Origen de recursos (``auto``, ``banco_cuadrillas`` o ``apu_bc3``).
+        modo_coste_recursos: Conciliación frente al BAC (``conciliar_bac``, ``solo_horas`` o ``coste_recursos``).
+        incluir_mano_obra: Si True incluye cuadrillas / mano de obra en la asignación.
+        incluir_maquinaria: Si True incluye maquinaria / equipos en la asignación.
+        incluir_materiales_apu: Si True añade los principales materiales APU del ``.bc3`` como recursos Material.
+        factor_tarifa: Multiplicador global sobre las tarifas base (por defecto 1.0).
+        overrides_recursos: Mapa ``res_key -> {tarifa_estandar, tarifa_horas_extra, coste_por_uso, unidades_maximas, activo}``.
+
+    Returns:
+        Diccionario JSON con ``resumen``, ``catalogo_recursos``, ``sobreasignaciones``,
+        ``asignaciones_por_elemento`` y ``puede_deshacer``.
+    """
+    try:
+        store = get_proposal_store()
+        excel_eng: ExcelCalculationEngine | None = None
+        if str(accion or "").strip().lower() == "nivelar_sobreasignaciones":
+            snap = store.get_proposal_snapshot(propuesta_id)
+            if snap and not (snap.get("config") or {}).get("ruta_bc3"):
+                excel_eng = get_excel_engine()
+        return store.planificar_recursos(
+            propuesta_id=propuesta_id,
+            accion=accion,
+            modo_recursos=modo_recursos,
+            modo_coste_recursos=modo_coste_recursos,
+            incluir_mano_obra=incluir_mano_obra,
+            incluir_maquinaria=incluir_maquinaria,
+            incluir_materiales_apu=incluir_materiales_apu,
+            factor_tarifa=factor_tarifa,
+            overrides_recursos=overrides_recursos,
+            excel_engine=excel_eng,
+        )
+    except Exception as exc:
+        logger.exception("Error inesperado en planificar_recursos_propuesta")
+        return {
+            "status": "error",
+            "error_code": "proposal_resources_error",
             "message": str(exc),
         }
 

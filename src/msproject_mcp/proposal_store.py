@@ -33,6 +33,11 @@ from msproject_mcp.project_adapter import (
     normalize_link_type,
     parse_wbs_predecessor_spec,
 )
+from msproject_mcp.resource_planner import (
+    build_proposal_resource_plan,
+    build_resource_leveling_operations,
+    default_recursos_config,
+)
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.proposal_store")
 
@@ -341,6 +346,7 @@ class ProposalStore:
                 pid = str(data.get("propuesta_id") or "").strip()
                 if not pid or pid in self._proposals:
                     continue
+                data.setdefault("recursos_config", default_recursos_config())
                 self._proposals[pid] = data
                 m = re.match(r"^PROP-(\d+)$", pid)
                 if m:
@@ -966,6 +972,7 @@ class ProposalStore:
                 "creado_en": now_iso,
                 "actualizado_en": now_iso,
                 "config": cfg,
+                "recursos_config": default_recursos_config(),
                 "catalogo_partidas_origen": catalog,
                 "elementos_spec": elementos_spec,
                 "plan": plan,
@@ -1076,6 +1083,25 @@ class ProposalStore:
                     all_els,
                     float(plan.get("bac_total_con_ci") or 0.0),
                 )
+                recursos_previstos: dict[str, Any] = {}
+                try:
+                    bc3_doc = self._load_bc3_cached_if_applicable(prop)
+                    _, cpm_map = self._build_audit_tasks_from_proposal(prop)
+                    r_plan = build_proposal_resource_plan(
+                        prop, bc3_doc=bc3_doc, cpm_by_code=cpm_map
+                    )
+                    el_r = next(
+                        (
+                            item
+                            for item in (r_plan.get("asignaciones_por_elemento") or [])
+                            if str(item.get("codigo_elemento") or "").strip().lower() == needle
+                        ),
+                        None,
+                    )
+                    if el_r is not None:
+                        recursos_previstos = el_r
+                except Exception as exc:
+                    logger.debug("No se pudieron calcular recursos previstos para %s: %s", codigo_elemento, exc)
                 return {
                     "status": "ok",
                     "propuesta_id": prop["propuesta_id"],
@@ -1090,6 +1116,7 @@ class ProposalStore:
                     },
                     "justificacion_ingenieril": justificacion,
                     "observaciones_cuestionables": el_obs,
+                    "recursos_previstos": recursos_previstos,
                 }
 
             return self.build_proposal_summary(
@@ -1797,25 +1824,35 @@ class ProposalStore:
                         "message": f"No hay cambios previos para deshacer en {pid}.",
                     }
                 snap = stack.pop()
-                try:
-                    new_plan = self._run_condensation(
-                        cfg=snap["config"],
-                        excel_engine=excel_engine,
-                        elementos_spec=snap["elementos_spec"],
-                        conservar_alcance_origen=True,
-                    )
-                except Exception as exc:
-                    stack.append(snap)
-                    return {"status": "error", "error_code": "cbs_condensation_error", "message": str(exc)}
-                if new_plan.get("status") != "ok":
-                    stack.append(snap)
-                    err_out = dict(new_plan)
-                    err_out.setdefault("message", err_out.get("mensaje", "Error deshaciendo cambio."))
-                    return err_out
+                same_plan_inputs = (
+                    snap.get("config") == prop.get("config")
+                    and snap.get("elementos_spec") == prop.get("elementos_spec")
+                    and prop.get("plan") is not None
+                )
+                if same_plan_inputs:
+                    new_plan = prop["plan"]
+                else:
+                    try:
+                        new_plan = self._run_condensation(
+                            cfg=snap["config"],
+                            excel_engine=excel_engine,
+                            elementos_spec=snap["elementos_spec"],
+                            conservar_alcance_origen=True,
+                        )
+                    except Exception as exc:
+                        stack.append(snap)
+                        return {"status": "error", "error_code": "cbs_condensation_error", "message": str(exc)}
+                    if new_plan.get("status") != "ok":
+                        stack.append(snap)
+                        err_out = dict(new_plan)
+                        err_out.setdefault("message", err_out.get("mensaje", "Error deshaciendo cambio."))
+                        return err_out
+                    _inject_user_notes_into_wbs(new_plan.get("nodos_wbs") or [], snap["elementos_spec"])
 
-                _inject_user_notes_into_wbs(new_plan.get("nodos_wbs") or [], snap["elementos_spec"])
                 prop["config"] = snap["config"]
                 prop["elementos_spec"] = snap["elementos_spec"]
+                if "recursos_config" in snap:
+                    prop["recursos_config"] = copy.deepcopy(snap["recursos_config"])
                 prop["plan"] = new_plan
                 prop["version"] = int(prop.get("version", 1)) + 1
                 prop["actualizado_en"] = _utc_now_iso()
@@ -1846,6 +1883,9 @@ class ProposalStore:
             prev_snapshot = {
                 "config": copy.deepcopy(prop["config"]),
                 "elementos_spec": copy.deepcopy(prop["elementos_spec"]),
+                "recursos_config": copy.deepcopy(
+                    prop.get("recursos_config") or default_recursos_config()
+                ),
             }
             cand_cfg = copy.deepcopy(prop["config"])
             cand_specs = copy.deepcopy(prop["elementos_spec"])
@@ -2715,4 +2755,328 @@ class ProposalStore:
                 "sugerencias_aplicables": sugerencias,
                 "puede_deshacer": bool(self._undo_stacks.get(prop["propuesta_id"])),
             }
+
+    def _load_bc3_cached_if_applicable(self, prop: dict[str, Any]) -> BC3Document | None:
+        ruta_bc3 = (prop.get("config") or {}).get("ruta_bc3")
+        if not ruta_bc3:
+            return None
+        try:
+            return self._load_bc3_cached(str(ruta_bc3))
+        except Exception as exc:
+            logger.warning("No se pudo recargar .bc3 para APU (%s): %s", ruta_bc3, exc)
+            return None
+
+    def planificar_recursos(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        accion: Literal[
+            "consultar",
+            "configurar",
+            "ajustar_capacidad_al_pico",
+            "nivelar_sobreasignaciones",
+        ] = "consultar",
+        modo_recursos: Literal["auto", "banco_cuadrillas", "apu_bc3"] | None = None,
+        modo_coste_recursos: Literal["conciliar_bac", "solo_horas", "coste_recursos"] | None = None,
+        incluir_mano_obra: bool | None = None,
+        incluir_maquinaria: bool | None = None,
+        incluir_materiales_apu: bool | None = None,
+        factor_tarifa: float | None = None,
+        overrides_recursos: dict[str, dict[str, Any]] | None = None,
+        excel_engine: ExcelCalculationEngine | None = None,
+    ) -> dict[str, Any]:
+        """Consulta, configura tarifas/capacidades y resuelve sobreasignaciones de recursos."""
+        clean_action = str(accion or "consultar").strip().lower()
+        if clean_action not in (
+            "consultar",
+            "configurar",
+            "ajustar_capacidad_al_pico",
+            "nivelar_sobreasignaciones",
+        ):
+            return {
+                "status": "error",
+                "error_code": "invalid_resource_action",
+                "message": (
+                    f"Acción inválida: {accion!r}. Usa 'consultar', 'configurar', "
+                    "'ajustar_capacidad_al_pico' o 'nivelar_sobreasignaciones'."
+                ),
+            }
+
+        with self._lock:
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta {propuesta_id!r}."
+                        if propuesta_id
+                        else "No hay ninguna propuesta activa. Usa primero proponer_elementos_ejecucion."
+                    ),
+                }
+            pid = prop["propuesta_id"]
+            bc3_doc = self._load_bc3_cached_if_applicable(prop)
+            _, cpm_by_code = self._build_audit_tasks_from_proposal(prop)
+
+            if clean_action == "consultar":
+                plan_out = build_proposal_resource_plan(
+                    prop, bc3_doc=bc3_doc, cpm_by_code=cpm_by_code
+                )
+                plan_out["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                return plan_out
+
+            if clean_action == "configurar":
+                if factor_tarifa is not None and float(factor_tarifa) <= 0.0:
+                    return {
+                        "status": "error",
+                        "error_code": "invalid_rate_factor",
+                        "message": "factor_tarifa debe ser > 0.",
+                    }
+                if modo_recursos is not None and str(modo_recursos).strip().lower() not in (
+                    "auto",
+                    "banco_cuadrillas",
+                    "apu_bc3",
+                ):
+                    return {
+                        "status": "error",
+                        "error_code": "invalid_resource_mode",
+                        "message": "modo_recursos debe ser 'auto', 'banco_cuadrillas' o 'apu_bc3'.",
+                    }
+                if modo_coste_recursos is not None and str(modo_coste_recursos).strip().lower() not in (
+                    "conciliar_bac",
+                    "solo_horas",
+                    "coste_recursos",
+                ):
+                    return {
+                        "status": "error",
+                        "error_code": "invalid_cost_mode",
+                        "message": "modo_coste_recursos debe ser 'conciliar_bac', 'solo_horas' o 'coste_recursos'.",
+                    }
+
+                new_rcfg = copy.deepcopy(prop.get("recursos_config") or default_recursos_config())
+                changes: list[str] = []
+                if modo_recursos is not None:
+                    new_rcfg["modo_recursos"] = str(modo_recursos).strip().lower()
+                    changes.append(f"modo={new_rcfg['modo_recursos']}")
+                if modo_coste_recursos is not None:
+                    new_rcfg["modo_coste_recursos"] = str(modo_coste_recursos).strip().lower()
+                    changes.append(f"coste={new_rcfg['modo_coste_recursos']}")
+                if incluir_mano_obra is not None:
+                    new_rcfg["incluir_mano_obra"] = bool(incluir_mano_obra)
+                    changes.append(f"MO={new_rcfg['incluir_mano_obra']}")
+                if incluir_maquinaria is not None:
+                    new_rcfg["incluir_maquinaria"] = bool(incluir_maquinaria)
+                    changes.append(f"MAQ={new_rcfg['incluir_maquinaria']}")
+                if incluir_materiales_apu is not None:
+                    new_rcfg["incluir_materiales_apu"] = bool(incluir_materiales_apu)
+                    changes.append(f"MAT={new_rcfg['incluir_materiales_apu']}")
+                if factor_tarifa is not None:
+                    new_rcfg["factor_tarifa"] = round(float(factor_tarifa), 4)
+                    changes.append(f"factor_tarifa={new_rcfg['factor_tarifa']}")
+
+                if overrides_recursos:
+                    cur_ov = dict(new_rcfg.get("overrides_recursos") or {})
+                    ov_count = 0
+                    for rk, raw_vals in overrides_recursos.items():
+                        if not isinstance(raw_vals, dict):
+                            continue
+                        entry = dict(cur_ov.get(rk) or {})
+                        for field_k in ("tarifa_estandar", "tarifa_horas_extra", "coste_por_uso"):
+                            if field_k in raw_vals and raw_vals[field_k] is not None:
+                                val = float(raw_vals[field_k])
+                                if val < 0.0:
+                                    return {
+                                        "status": "error",
+                                        "error_code": "invalid_rate_or_cost",
+                                        "message": f"{field_k} para {rk!r} no puede ser negativo.",
+                                    }
+                                entry[field_k] = round(val, 4)
+                        if "unidades_maximas" in raw_vals and raw_vals["unidades_maximas"] is not None:
+                            val_u = float(raw_vals["unidades_maximas"])
+                            if val_u <= 0.0:
+                                return {
+                                    "status": "error",
+                                    "error_code": "invalid_max_units",
+                                    "message": f"unidades_maximas para {rk!r} debe ser > 0.",
+                                }
+                            entry["unidades_maximas"] = round(val_u, 2)
+                        if "activo" in raw_vals and raw_vals["activo"] is not None:
+                            entry["activo"] = bool(raw_vals["activo"])
+                        cur_ov[str(rk)] = entry
+                        ov_count += 1
+                    new_rcfg["overrides_recursos"] = cur_ov
+                    if ov_count:
+                        changes.append(f"overrides={ov_count}")
+
+                prev_snapshot = {
+                    "config": copy.deepcopy(prop["config"]),
+                    "elementos_spec": copy.deepcopy(prop["elementos_spec"]),
+                    "recursos_config": copy.deepcopy(
+                        prop.get("recursos_config") or default_recursos_config()
+                    ),
+                }
+                stack = self._undo_stacks.setdefault(pid, [])
+                stack.append(prev_snapshot)
+                if len(stack) > _MAX_UNDO_DEPTH:
+                    del stack[0 : len(stack) - _MAX_UNDO_DEPTH]
+
+                prop["recursos_config"] = new_rcfg
+                prop["version"] = int(prop.get("version", 1)) + 1
+                prop["actualizado_en"] = _utc_now_iso()
+                hist = list(prop.get("historial_cambios") or [])
+                hist.append(
+                    {
+                        "version": prop["version"],
+                        "timestamp": prop["actualizado_en"],
+                        "resumen": "Recursos actualizados: " + (", ".join(changes) or "sin cambios"),
+                    }
+                )
+                prop["historial_cambios"] = hist[-_MAX_HISTORY_ENTRIES:]
+                self._persist(prop)
+
+                plan_out = build_proposal_resource_plan(
+                    prop, bc3_doc=bc3_doc, cpm_by_code=cpm_by_code
+                )
+                plan_out["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                plan_out["cambio_aplicado"] = ", ".join(changes) or "Configuración de recursos guardada."
+                return plan_out
+
+            if clean_action == "ajustar_capacidad_al_pico":
+                cur_plan = build_proposal_resource_plan(
+                    prop, bc3_doc=bc3_doc, cpm_by_code=cpm_by_code
+                )
+                overs = cur_plan.get("sobreasignaciones") or []
+                if not overs:
+                    cur_plan["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                    cur_plan["aviso"] = "No existen recursos sobreasignados actualmente."
+                    return cur_plan
+
+                prev_snapshot = {
+                    "config": copy.deepcopy(prop["config"]),
+                    "elementos_spec": copy.deepcopy(prop["elementos_spec"]),
+                    "recursos_config": copy.deepcopy(
+                        prop.get("recursos_config") or default_recursos_config()
+                    ),
+                }
+                stack = self._undo_stacks.setdefault(pid, [])
+                stack.append(prev_snapshot)
+                if len(stack) > _MAX_UNDO_DEPTH:
+                    del stack[0 : len(stack) - _MAX_UNDO_DEPTH]
+
+                new_rcfg = copy.deepcopy(prop.get("recursos_config") or default_recursos_config())
+                cur_ov = dict(new_rcfg.get("overrides_recursos") or {})
+                adjusted: list[str] = []
+                for ov_item in overs:
+                    rk = str(ov_item["res_key"])
+                    peak_u = round(float(ov_item["pico_unidades"]), 2)
+                    entry = dict(cur_ov.get(rk) or {})
+                    entry["unidades_maximas"] = peak_u
+                    cur_ov[rk] = entry
+                    adjusted.append(f"{ov_item['nombre_recurso']} → {peak_u:g} ud")
+                new_rcfg["overrides_recursos"] = cur_ov
+                prop["recursos_config"] = new_rcfg
+                prop["version"] = int(prop.get("version", 1)) + 1
+                prop["actualizado_en"] = _utc_now_iso()
+                hist = list(prop.get("historial_cambios") or [])
+                hist.append(
+                    {
+                        "version": prop["version"],
+                        "timestamp": prop["actualizado_en"],
+                        "resumen": f"Capacidad ajustada al pico ({len(adjusted)} recurso(s)).",
+                    }
+                )
+                prop["historial_cambios"] = hist[-_MAX_HISTORY_ENTRIES:]
+                self._persist(prop)
+
+                plan_out = build_proposal_resource_plan(
+                    prop, bc3_doc=bc3_doc, cpm_by_code=cpm_by_code
+                )
+                plan_out["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                plan_out["cambio_aplicado"] = "Capacidad máxima ajustada al pico: " + "; ".join(adjusted)
+                return plan_out
+
+            # clean_action == "nivelar_sobreasignaciones"
+            cur_plan = build_proposal_resource_plan(
+                prop, bc3_doc=bc3_doc, cpm_by_code=cpm_by_code
+            )
+            overs = cur_plan.get("sobreasignaciones") or []
+            if not overs:
+                cur_plan["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                cur_plan["aviso"] = "No existen recursos sobreasignados que nivelar."
+                return cur_plan
+
+            ops = build_resource_leveling_operations(prop, cur_plan, cpm_by_code)
+            if not ops:
+                cur_plan["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                cur_plan["aviso"] = (
+                    "La sobreasignación no se puede resolver escalonando tareas concurrentes "
+                    "(p. ej. un único EE ya supera la capacidad máxima). Usa "
+                    "'ajustar_capacidad_al_pico' o reduce cuadrillas en ese EE."
+                )
+                return cur_plan
+
+            edit_res = self.editar_propuesta(
+                propuesta_id=pid,
+                excel_engine=excel_engine,
+                operaciones=ops,
+            )
+            if edit_res.get("status") != "ok":
+                return edit_res
+
+            # Recalcular plan de recursos sobre el estado actualizado tras nivelar
+            prop_after = self._get_proposal(pid)
+            assert prop_after is not None
+            _, cpm_after = self._build_audit_tasks_from_proposal(prop_after)
+            plan_out = build_proposal_resource_plan(
+                prop_after, bc3_doc=bc3_doc, cpm_by_code=cpm_after
+            )
+            plan_out["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+            plan_out["cambio_aplicado"] = edit_res.get("cambio_aplicado")
+            return plan_out
+
+    def prepare_wbs_nodes_for_dump(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        asignar_recursos: bool = True,
+        modo_recursos: str | None = None,
+        modo_coste_recursos: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Devuelve una copia de ``nodos_wbs`` enriquecida con ``resource_assignments``."""
+        with self._lock:
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return [], None
+            nodes = copy.deepcopy((prop.get("plan") or {}).get("nodos_wbs") or [])
+            if not asignar_recursos:
+                return nodes, None
+
+            cfg_ov: dict[str, Any] = {}
+            if modo_recursos:
+                cfg_ov["modo_recursos"] = modo_recursos
+            if modo_coste_recursos:
+                cfg_ov["modo_coste_recursos"] = modo_coste_recursos
+            bc3_doc = self._load_bc3_cached_if_applicable(prop)
+            _, cpm_by_code = self._build_audit_tasks_from_proposal(prop)
+            r_plan = build_proposal_resource_plan(
+                prop,
+                bc3_doc=bc3_doc,
+                cpm_by_code=cpm_by_code,
+                config_override=cfg_ov or None,
+            )
+            by_code = r_plan.get("wbs_assignments_by_code") or {}
+            for node in nodes:
+                if str(node.get("task_type") or "normal").lower() == "normal":
+                    code = str(node.get("code") or "")
+                    specs = by_code.get(code)
+                    if specs:
+                        node["resource_assignments"] = copy.deepcopy(specs)
+            summary_out = {
+                **dict(r_plan.get("resumen") or {}),
+                "modo_recursos": r_plan["recursos_config"]["modo_recursos"],
+                "modo_coste_recursos": r_plan["recursos_config"]["modo_coste_recursos"],
+                "sobreasignaciones": r_plan.get("sobreasignaciones") or [],
+            }
+            return nodes, summary_out
+
 

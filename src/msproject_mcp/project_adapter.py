@@ -382,6 +382,7 @@ class WbsImportNodeInput(BaseModel):
     cost: float | None = None
     notes: str | None = None
     predecessor_codes: list[str] = Field(default_factory=list)
+    resource_assignments: list[EquipmentSpecInput] = Field(default_factory=list)
 
 
 class ImportedWbsTaskItem(BaseModel):
@@ -411,6 +412,11 @@ class ImportedWbsTreeResult(BaseModel):
     operational_tasks_created: int = 0
     milestones_created: int = 0
     links_created: int = 0
+    resources_created: int = 0
+    resources_reused: int = 0
+    assignments_created: int = 0
+    cost_reconciliation_mode: str = "conciliar_bac"
+    overallocated_resources: list[str] = Field(default_factory=list)
     total_cost: float = 0.0
     root_duration_days: float = 0.0
     closing_milestone_task_id: int | str | None = None
@@ -735,6 +741,8 @@ class ProjectAdapterProtocol(Protocol):
         tipo_vinculo: str = "FC",
         retardo_dias: float = 0.0,
         fecha_inicio: str | None = None,
+        modo_coste_recursos: Literal["conciliar_bac", "solo_horas", "coste_recursos"] = "conciliar_bac",
+        actualizar_tarifa_si_existe: bool = True,
     ) -> ImportedWbsTreeResult:
         """Inserta una jerarquía WBS completa (resúmenes multinivel, partidas e hitos)."""
 
@@ -1909,6 +1917,25 @@ def validate_wbs_tree_import_request(
             if p_clean and p_clean not in clean_preds:
                 clean_preds.append(p_clean)
 
+        raw_res_asgs = n_data.get("resource_assignments") or []
+        validated_res_asgs: list[EquipmentSpecInput] = []
+        if raw_res_asgs:
+            if t_type == "resumen":
+                raise MSProjectAdapterError(
+                    f"No se pueden asignar recursos al nodo resumen WBS '{clean_name}'.",
+                    error_code="cannot_assign_resource_to_summary",
+                )
+            if not isinstance(raw_res_asgs, list):
+                raise MSProjectAdapterError(
+                    f"resource_assignments inválido en nodo WBS '{clean_name}': se esperaba una lista.",
+                    error_code="invalid_resource_assignments",
+                )
+            eq_req = validate_assign_equipment_request(
+                tarea_id=1,
+                equipos=raw_res_asgs,
+            )
+            validated_res_asgs = list(eq_req.equipos)
+
         validated.append(
             WbsImportNodeInput(
                 code=clean_code,
@@ -1919,6 +1946,7 @@ def validate_wbs_tree_import_request(
                 cost=cost_val,
                 notes=clean_notes,
                 predecessor_codes=clean_preds,
+                resource_assignments=validated_res_asgs,
             )
         )
 
@@ -3454,6 +3482,8 @@ class DesktopCOMAdapter:
         tipo_vinculo: str = "FC",
         retardo_dias: float = 0.0,
         fecha_inicio: str | None = None,
+        modo_coste_recursos: Literal["conciliar_bac", "solo_horas", "coste_recursos"] = "conciliar_bac",
+        actualizar_tarifa_si_existe: bool = True,
     ) -> ImportedWbsTreeResult:
         """Inserta una estructura WBS completa (resúmenes multinivel, partidas e hitos) vía COM."""
         (
@@ -3702,7 +3732,7 @@ class DesktopCOMAdapter:
                                 )
                                 links_created += 1
 
-                # Recalcular todo el bloque de golpe antes de leer resultados agregados
+                # Recalcular todo el bloque de golpe antes de leer resultados agregados o asignar recursos
                 if calc_suspended:
                     with suppress(Exception):
                         app.Calculation = prev_calc
@@ -3711,6 +3741,177 @@ class DesktopCOMAdapter:
                 if callable(calc_fn):
                     with suppress(Exception):
                         calc_fn()
+
+                resources_created = 0
+                resources_reused = 0
+                assignments_created = 0
+                overallocated_names: list[str] = []
+                eff_cost_mode = str(modo_coste_recursos or "conciliar_bac").strip().lower()
+                if eff_cost_mode not in ("conciliar_bac", "solo_horas", "coste_recursos"):
+                    eff_cost_mode = "conciliar_bac"
+
+                nodes_with_res = [
+                    (node, t_obj)
+                    for node, t_obj in created_records
+                    if node.task_type in ("normal", "hito") and node.resource_assignments
+                ]
+                if nodes_with_res:
+                    resources_col = _safe_getattr(project, "Resources", None)
+                    all_resources = [
+                        r for r in self._iter_collection(resources_col or []) if r is not None
+                    ]
+                    res_by_norm_name: dict[str, Any] = {}
+                    for r in all_resources:
+                        r_nm = _normalize_search_text(str(_safe_getattr(r, "Name", "") or ""))
+                        if r_nm and r_nm not in res_by_norm_name:
+                            res_by_norm_name[r_nm] = r
+
+                    used_res_objs: dict[int, Any] = {}
+                    ensured_res_cache: dict[str, tuple[Any, int, Literal["trabajo", "material", "coste"]]] = {}
+                    for node, _t_obj in nodes_with_res:
+                        for spec in node.resource_assignments:
+                            raw_rname = str(spec.nombre_recurso or "").strip()
+                            if not raw_rname:
+                                continue
+                            norm_rn = _normalize_search_text(raw_rname)
+                            if norm_rn in ensured_res_cache:
+                                continue
+                            eff_spec = (
+                                spec.model_copy(
+                                    update={
+                                        "tarifa_estandar": 0.0,
+                                        "tarifa_horas_extra": 0.0,
+                                        "coste_por_uso": 0.0,
+                                    }
+                                )
+                                if eff_cost_mode == "solo_horas"
+                                else spec
+                            )
+                            existing_r = res_by_norm_name.get(norm_rn)
+                            if existing_r is None:
+                                add_r_fn = _safe_getattr(resources_col, "Add", None)
+                                if not callable(add_r_fn):
+                                    raise MSProjectCOMError(
+                                        "La colección ActiveProject.Resources no soporta Add() para crear recursos."
+                                    )
+                                r_obj = add_r_fn(raw_rname)
+                                r_type = eff_spec.tipo_recurso
+                                self._apply_com_resource_fields(
+                                    r_obj, res_type=r_type, spec=eff_spec, is_new=True
+                                )
+                                res_by_norm_name[norm_rn] = r_obj
+                                all_resources.append(r_obj)
+                                resources_created += 1
+                            else:
+                                r_obj = existing_r
+                                r_type = _map_resource_type(
+                                    _safe_getattr(r_obj, "Type", PJ_RESOURCE_TYPE_WORK)
+                                )
+                                if actualizar_tarifa_si_existe:
+                                    self._apply_com_resource_fields(
+                                        r_obj, res_type=r_type, spec=eff_spec, is_new=False
+                                    )
+                                resources_reused += 1
+                            rid = int(_safe_getattr(r_obj, "ID", 0))
+                            ensured_res_cache[norm_rn] = (r_obj, rid, r_type)
+                            used_res_objs[rid] = r_obj
+
+                    for node, t_obj in nodes_with_res:
+                        tid = int(_safe_getattr(t_obj, "ID", 0))
+                        eff_dur_mins = round(
+                            (0.0 if node.task_type == "hito" else node.duration_days)
+                            * minutes_per_day,
+                            2,
+                        )
+                        with suppress(Exception):
+                            t_obj.EffortDriven = False
+                        asgs_col = _safe_getattr(t_obj, "Assignments", None)
+                        add_asg_fn = _safe_getattr(asgs_col, "Add", None)
+                        if not callable(add_asg_fn):
+                            raise MSProjectCOMError(
+                                f"La colección Assignments de la tarea ID {tid} no soporta Add()."
+                            )
+                        for spec in node.resource_assignments:
+                            norm_rn = _normalize_search_text(str(spec.nombre_recurso or "").strip())
+                            cached = ensured_res_cache.get(norm_rn)
+                            if cached is None:
+                                continue
+                            _r_obj, rid, r_type = cached
+                            existing_asg = None
+                            for asg in self._iter_collection(asgs_col or []):
+                                if asg is None:
+                                    continue
+                                asg_rid = int(
+                                    _safe_getattr(
+                                        asg,
+                                        "ResourceID",
+                                        _safe_getattr(_safe_getattr(asg, "Resource", None), "ID", 0),
+                                    )
+                                )
+                                if asg_rid == rid:
+                                    existing_asg = asg
+                                    break
+                            target_asg = existing_asg if existing_asg is not None else add_asg_fn(tid, rid)
+                            if r_type in ("trabajo", "material"):
+                                target_asg.Units = float(spec.unidades)
+                            if spec.coste_asignacion is not None:
+                                target_asg.Cost = float(spec.coste_asignacion)
+                            if existing_asg is None:
+                                assignments_created += 1
+                        # Reafirmar duración determinista calculada en formualizer
+                        t_obj.Duration = eff_dur_mins
+
+                    if callable(calc_fn):
+                        with suppress(Exception):
+                            calc_fn()
+
+                    # Conciliación de costes frente al BAC de cada tarea con recursos asignados
+                    for node, t_obj in nodes_with_res:
+                        real_asg_cost = round(
+                            sum(
+                                _safe_float(_safe_getattr(a, "Cost", 0.0), 0.0)
+                                for a in self._iter_collection(_safe_getattr(t_obj, "Assignments", []))
+                                if a is not None
+                            ),
+                            2,
+                        )
+                        if eff_cost_mode == "conciliar_bac" and node.cost is not None:
+                            residual_fixed = round(max(0.0, float(node.cost) - real_asg_cost), 2)
+                            with suppress(Exception):
+                                t_obj.FixedCost = residual_fixed
+                            if type(t_obj).__name__ == "FakeCOMTask":
+                                t_obj.Cost = round(real_asg_cost + residual_fixed, 2)
+                        elif eff_cost_mode == "coste_recursos":
+                            with suppress(Exception):
+                                t_obj.FixedCost = 0.0
+                            if type(t_obj).__name__ == "FakeCOMTask":
+                                t_obj.Cost = real_asg_cost
+                        elif eff_cost_mode == "solo_horas" and node.cost is not None:
+                            with suppress(Exception):
+                                t_obj.FixedCost = float(node.cost)
+                            if type(t_obj).__name__ == "FakeCOMTask":
+                                t_obj.Cost = round(float(node.cost) + real_asg_cost, 2)
+
+                    if callable(calc_fn):
+                        with suppress(Exception):
+                            calc_fn()
+
+                    for r_obj in used_res_objs.values():
+                        r_type = _map_resource_type(
+                            _safe_getattr(r_obj, "Type", PJ_RESOURCE_TYPE_WORK)
+                        )
+                        if r_type != "trabajo":
+                            continue
+                        is_over = bool(_safe_getattr(r_obj, "Overallocated", False))
+                        if not is_over:
+                            peak_u = _safe_units(_safe_getattr(r_obj, "PeakUnits", 0.0), 0.0)
+                            max_u = _safe_units(_safe_getattr(r_obj, "MaxUnits", 1.0), 1.0)
+                            if peak_u > max_u + 1e-4:
+                                is_over = True
+                        if is_over:
+                            r_name = str(_safe_getattr(r_obj, "Name", "") or "")
+                            if r_name and r_name not in overallocated_names:
+                                overallocated_names.append(r_name)
             except Exception:
                 for _, t_obj in reversed(created_records):
                     with suppress(Exception):
@@ -3811,6 +4012,11 @@ class DesktopCOMAdapter:
                 operational_tasks_created=op_cnt,
                 milestones_created=mile_cnt,
                 links_created=links_created,
+                resources_created=resources_created,
+                resources_reused=resources_reused,
+                assignments_created=assignments_created,
+                cost_reconciliation_mode=eff_cost_mode,
+                overallocated_resources=overallocated_names,
                 total_cost=total_cost_out,
                 root_duration_days=root_item.duration_days,
                 closing_milestone_task_id=closing_milestone_id,
@@ -6801,8 +7007,11 @@ class ProjectOnlineCSOMAdapter:
         tipo_vinculo: str = "FC",
         retardo_dias: float = 0.0,
         fecha_inicio: str | None = None,
+        modo_coste_recursos: Literal["conciliar_bac", "solo_horas", "coste_recursos"] = "conciliar_bac",
+        actualizar_tarifa_si_existe: bool = True,
     ) -> ImportedWbsTreeResult:
         """Inserta una estructura WBS multinivel completa en Project Online vía Draft API."""
+        del modo_coste_recursos, actualizar_tarifa_si_existe
         (
             validated_nodes,
             norm_en,

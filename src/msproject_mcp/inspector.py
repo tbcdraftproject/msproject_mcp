@@ -233,7 +233,12 @@ DEFAULT_TOOL_PRESETS: dict[str, dict[str, Any]] = {
     "volcar_propuesta_ms_project": {
         "tipo_vinculo": "FC",
         "permitir_cobertura_parcial": True,
+        "asignar_recursos": True,
+        "modo_coste_recursos": "conciliar_bac",
         "confirmado": False,
+    },
+    "planificar_recursos_propuesta": {
+        "accion": "consultar",
     },
     "auditar_propuesta_elementos": {
         "holgura_maxima_dias": 44.0,
@@ -1301,6 +1306,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button class="secondary" onclick="mergeSelectedElements()">🔗 Fusionar seleccionados</button>
       <button class="secondary" onclick="promptCreateElement()">➕ Nuevo EE</button>
       <button class="secondary" onclick="regenerateProposalNetwork()">🕸️ Regenerar Red</button>
+      <button id="resPropBtn" class="primary" style="background:#0f766e;" onclick="openProposalResourcesModal()" title="Inspeccionar/editar tarifas, capacidades y resolver sobreasignaciones de recursos (APU .bc3 + banco ingenieril)">👷 Recursos y Tarifas</button>
       <button id="auditPropBtn" class="primary" style="background:#7c3aed;" onclick="openProposalAuditModal()" title="Ejecutar auditoría DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic">🤖 Auditar propuesta</button>
       <span style="flex:1;"></span>
       <button class="approve" onclick="openDumpProposalModal()">🚀 Volcar a MS Project...</button>
@@ -1352,6 +1358,17 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         <label>Tarea resumen padre ID<input id="dumpParentId" type="number" placeholder="Raíz" /></label>
         <label>Predecesora ID global<input id="dumpPredId" type="number" placeholder="Ninguna" /></label>
         <label>Tipo vínculo global<select id="dumpTipoVinculo"><option value="FC">FC</option><option value="CC">CC</option><option value="FF">FF</option><option value="CF">CF</option></select></label>
+        <label style="flex-direction:row;align-items:center;gap:6px;grid-column:1 / -1;color:var(--text);">
+          <input id="dumpAsignarRecursos" type="checkbox" checked style="width:auto;" />
+          <span>Asignar recursos, maquinaria y cuadrillas automáticamente</span>
+        </label>
+        <label style="grid-column:1 / -1;">Modo de coste de recursos
+          <select id="dumpModoCosteRecursos">
+            <option value="conciliar_bac" selected>Conciliar 100% BAC (Tarifas + Coste Fijo residual)</option>
+            <option value="solo_horas">Solo horas/unidades (Tarifa 0 €, Coste = BAC)</option>
+            <option value="coste_recursos">Coste puro por tarifas (Coste Fijo = 0 €)</option>
+          </select>
+        </label>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
         <button class="secondary" onclick="refreshDumpPreview()">🔄 Recalcular vista previa</button>
@@ -1363,6 +1380,85 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         <pre id="dumpPreviewJson">{}</pre>
       </details>
       <div id="dumpResultMsg" style="margin-top:10px;font-size:0.84rem;"></div>
+    </div>
+  </div>
+
+  <div id="resourcesModal" class="modal-backdrop">
+    <div class="modal-card wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 style="margin:0;color:#5eead4;">👷 Planificación de Recursos, Tarifas y Sobreasignaciones</h3>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button id="resUndoBtn" class="secondary" onclick="undoFromResourcesModal()" disabled>↩️ Deshacer</button>
+          <button class="danger" onclick="closeProposalResourcesModal()">Cerrar</button>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;font-size:0.78rem;">
+        <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Modo recursos
+          <select id="resModoRecursos" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+            <option value="auto">Automático (APU .bc3 + Banco cuadrillas)</option>
+            <option value="banco_cuadrillas">Banco ingenieril de cuadrillas</option>
+            <option value="apu_bc3">Solo APU nativo .bc3</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Modo coste MS Project
+          <select id="resModoCoste" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+            <option value="conciliar_bac">Conciliar 100% BAC (Tarifas + Fijo)</option>
+            <option value="solo_horas">Solo horas/unidades (Tarifa 0 €)</option>
+            <option value="coste_recursos">Coste puro por tarifas</option>
+          </select>
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:4px;padding-bottom:6px;cursor:pointer;"><input id="resIncMO" type="checkbox" checked /> Mano de obra</label>
+        <label style="display:inline-flex;align-items:center;gap:4px;padding-bottom:6px;cursor:pointer;"><input id="resIncMaq" type="checkbox" checked /> Maquinaria</label>
+        <label style="display:inline-flex;align-items:center;gap:4px;padding-bottom:6px;cursor:pointer;"><input id="resIncMat" type="checkbox" /> Materiales APU</label>
+        <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Factor tarifa
+          <input id="resFactorTarifa" type="number" step="0.05" min="0.05" value="1.0" style="width:72px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 6px;" />
+        </label>
+        <button class="primary" onclick="applyResourceOptions()">🔄 Aplicar opciones</button>
+      </div>
+
+      <div id="resStatusBanner" class="audit-apply-banner ok" style="display:none;"></div>
+      <div id="resKpisBox" class="audit-kpis"></div>
+
+      <div id="resOverallocBox" class="diag-card error" style="display:none;margin-bottom:10px;">
+        <div class="diag-card-head">
+          <strong id="resOverallocTitle">⚠️ Sobreasignaciones detectadas</strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="secondary" style="padding:4px 9px;font-size:0.76rem;" onclick="resolveResourceOveralloc('ajustar_capacidad_al_pico')">📈 Ajustar capacidad máxima al pico</button>
+            <button class="primary" style="padding:4px 9px;font-size:0.76rem;background:#b45309;" onclick="resolveResourceOveralloc('nivelar_sobreasignaciones')">⚖️ Nivelar frentes concurrentes (FC)</button>
+          </div>
+        </div>
+        <div id="resOverallocList" style="font-size:0.78rem;color:#fecaca;"></div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        <strong style="font-size:0.86rem;">Hoja de Recursos editable</strong>
+        <button class="approve" style="padding:6px 12px;font-size:0.8rem;" onclick="saveResourceOverrides()">💾 Guardar tarifas y capacidades</button>
+      </div>
+      <div style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:7px;margin-bottom:10px;">
+        <table class="dcma-table" style="margin-top:0;">
+          <thead>
+            <tr>
+              <th>Act.</th>
+              <th>Recurso</th>
+              <th>Grupo / Tipo</th>
+              <th>Origen</th>
+              <th>Tarifa (€)</th>
+              <th>Cap. Máx. (ud)</th>
+              <th>Pico (ud)</th>
+              <th>Horas / Cant.</th>
+              <th>Coste (€)</th>
+              <th>EEs</th>
+            </tr>
+          </thead>
+          <tbody id="resCatalogBody"></tbody>
+        </table>
+      </div>
+
+      <details>
+        <summary style="cursor:pointer;color:var(--accent);font-size:0.82rem;">Ver conciliación Tarifas + Coste Fijo = BAC por Elemento</summary>
+        <div id="resEeBreakdown" style="max-height:210px;overflow:auto;margin-top:6px;"></div>
+      </details>
     </div>
   </div>
 
@@ -2581,7 +2677,41 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
             </table>
           </div>
         </div>
+        ${renderElementResourcesMiniBox(data.recursos_previstos)}
       `;
+    }
+
+    function renderElementResourcesMiniBox(rp) {
+      if (!rp || !Array.isArray(rp.recursos) || !rp.recursos.length) {
+        return `<div class='prop-box'>
+          <div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>
+            <h4>👷 Recursos previstos</h4>
+            <button class='mini-btn' onclick='openProposalResourcesModal()'>Abrir Hoja de Recursos</button>
+          </div>
+          <p style='margin:0;color:var(--muted);font-size:0.78rem;'>Sin recursos activos asignados para este EE.</p>
+        </div>`;
+      }
+      const rows = rp.recursos.map(r => `<tr>
+        <td>${escapeHtml(r.nombre_recurso || "")}</td>
+        <td>${r.unidades ?? 0}</td>
+        <td>${r.horas_o_cantidad ?? 0} ${escapeHtml(r.unidad_etiqueta || "h")}</td>
+        <td>${Number(r.coste_estimado || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</td>
+      </tr>`).join("");
+      return `<div class='prop-box'>
+        <div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;'>
+          <h4 style='margin:0;'>👷 Recursos previstos (${rp.recursos.length})</h4>
+          <button class='mini-btn' onclick='openProposalResourcesModal()'>Editar tarifas / nivelar</button>
+        </div>
+        <div style='font-size:0.74rem;color:var(--muted);margin-bottom:4px;'>
+          Tarifas: <strong>${Number(rp.coste_recursos_ee || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</strong> ·
+          Fijo residual: <strong>${Number(rp.coste_fijo_residual_ee || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</strong> ·
+          Trabajo: <strong>${rp.horas_trabajo_ee ?? 0} h</strong>
+        </div>
+        <table class='prop-table'>
+          <thead><tr><th>Recurso</th><th>Ud.</th><th>Cant.</th><th>Coste</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
     }
 
     async function saveElementEdits(code) {
@@ -2830,6 +2960,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         propuesta_id: propState.activeId,
         tipo_vinculo: document.getElementById("dumpTipoVinculo").value,
         permitir_cobertura_parcial: true,
+        asignar_recursos: Boolean(document.getElementById("dumpAsignarRecursos").checked),
+        modo_coste_recursos: document.getElementById("dumpModoCosteRecursos").value,
         confirmado: Boolean(confirmado),
       };
       const fi = document.getElementById("dumpFechaInicio").value.trim();
@@ -2875,15 +3007,241 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       const btn = document.getElementById("confirmDumpBtn");
       const resEl = document.getElementById("dumpResultMsg");
       btn.disabled = true;
-      resEl.innerHTML = "<span style='color:#fde68a;'>Volcando propuesta en Microsoft Project...</span>";
+      resEl.innerHTML = "<span style='color:#fde68a;'>Volcando propuesta y recursos en Microsoft Project...</span>";
       const out = await callMcpTool("volcar_propuesta_ms_project", buildDumpArgs(true));
       if (out.status === "ok") {
-        resEl.innerHTML = `<strong style='color:#4ade80;'>Volcado completado (ID raíz ${out.root_task_id}): ${out.summary_tasks_created ?? 0} resúmenes, ${out.operational_tasks_created ?? 0} operativas, ${out.milestones_created ?? 0} hitos.</strong>`;
+        const resTxt = (out.assignments_created || 0) > 0
+          ? ` | ${out.resources_created ?? 0} recurso(s) nuevo(s), ${out.assignments_created ?? 0} asignación(es) (modo ${escapeHtml(out.cost_reconciliation_mode || "conciliar_bac")})`
+          : "";
+        const overList = Array.isArray(out.overallocated_resources) ? out.overallocated_resources : [];
+        const overTxt = overList.length
+          ? `<div style='color:#fbbf24;margin-top:4px;'>⚠️ Sobreasignados en MS Project: ${escapeHtml(overList.join(", "))}</div>`
+          : "";
+        resEl.innerHTML = `<strong style='color:#4ade80;'>Volcado completado (ID raíz ${out.root_task_id}): ${out.summary_tasks_created ?? 0} resúmenes, ${out.operational_tasks_created ?? 0} operativas, ${out.milestones_created ?? 0} hitos${resTxt}.</strong>${overTxt}`;
         await loadProposalSummary(propState.activeId);
       } else {
         resEl.innerHTML = `<strong style='color:#f87171;'>Error al volcar: ${escapeHtml(out.message || JSON.stringify(out))}</strong>`;
         btn.disabled = false;
       }
+    }
+
+    let resState = { data: null, catalog: [] };
+
+    function showResBanner(msg, kind) {
+      const el = document.getElementById("resStatusBanner");
+      el.className = `audit-apply-banner ${kind === "err" ? "err" : "ok"}`;
+      el.textContent = msg;
+      el.style.display = "block";
+    }
+
+    async function openProposalResourcesModal() {
+      if (!propState.activeId) {
+        setPropStatus("Genera primero una propuesta antes de gestionar recursos.", "warn");
+        return;
+      }
+      document.getElementById("resStatusBanner").style.display = "none";
+      document.getElementById("resourcesModal").classList.add("open");
+      await loadProposalResources();
+    }
+
+    function closeProposalResourcesModal() {
+      document.getElementById("resourcesModal").classList.remove("open");
+    }
+
+    async function loadProposalResources() {
+      if (!propState.activeId) return;
+      document.getElementById("resCatalogBody").innerHTML = "<tr><td colspan='10' style='color:var(--muted);text-align:center;padding:12px;'>Calculando catálogo de recursos y sobreasignaciones CPM...</td></tr>";
+      const out = await callMcpTool("planificar_recursos_propuesta", {
+        propuesta_id: propState.activeId,
+        accion: "consultar",
+      });
+      if (out.status !== "ok") {
+        showResBanner(`Error cargando recursos: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      renderProposalResources(out);
+    }
+
+    function renderProposalResources(data) {
+      resState.data = data;
+      resState.catalog = Array.isArray(data.catalogo_recursos) ? data.catalogo_recursos : [];
+      const cfg = data.recursos_config || {};
+      const sum = data.resumen || {};
+
+      document.getElementById("resModoRecursos").value = cfg.modo_recursos || "auto";
+      document.getElementById("resModoCoste").value = cfg.modo_coste_recursos || "conciliar_bac";
+      document.getElementById("resIncMO").checked = cfg.incluir_mano_obra !== false;
+      document.getElementById("resIncMaq").checked = cfg.incluir_maquinaria !== false;
+      document.getElementById("resIncMat").checked = Boolean(cfg.incluir_materiales_apu);
+      document.getElementById("resFactorTarifa").value = cfg.factor_tarifa ?? 1.0;
+      document.getElementById("resUndoBtn").disabled = !data.puede_deshacer;
+
+      const overCnt = Number(sum.sobreasignados_count || 0);
+      const overColor = overCnt > 0 ? "#f87171" : "#4ade80";
+      document.getElementById("resKpisBox").innerHTML = `
+        <div class="audit-kpi"><div class="kpi-label">Recursos Activos</div><div class="kpi-val">${sum.total_recursos_activos ?? 0} / ${sum.total_recursos_catalogo ?? 0} (${sum.total_asignaciones ?? 0} asig.)</div></div>
+        <div class="audit-kpi"><div class="kpi-label">Trabajo Total</div><div class="kpi-val">${Number(sum.total_horas_trabajo || 0).toLocaleString("es-ES", { maximumFractionDigits: 1 })} h</div></div>
+        <div class="audit-kpi"><div class="kpi-label">Tarifas / Fijo Residual</div><div class="kpi-val" style="font-size:0.86rem;">${Number(sum.coste_recursos_estimado || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} € / ${Number(sum.coste_fijo_residual_total || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</div></div>
+        <div class="audit-kpi"><div class="kpi-label">Sobreasignaciones</div><div class="kpi-val" style="color:${overColor};">${overCnt} recurso(s)</div></div>
+      `;
+
+      const overBox = document.getElementById("resOverallocBox");
+      const overs = Array.isArray(data.sobreasignaciones) ? data.sobreasignaciones : [];
+      if (overs.length > 0) {
+        overBox.style.display = "block";
+        document.getElementById("resOverallocTitle").textContent = `⚠️ ${overs.length} recurso(s) sobreasignado(s) en la red actual`;
+        document.getElementById("resOverallocList").innerHTML = overs.map(o => {
+          const win = o.ventana_pico || {};
+          const ees = Array.isArray(win.elementos_concurrentes) ? win.elementos_concurrentes.join(", ") : "";
+          return `<div style="margin-top:3px;"><strong>${escapeHtml(o.nombre_recurso)}</strong>: pico ${o.pico_unidades} ud vs máx. ${o.unidades_maximas} ud (+${o.exceso_unidades} ud durante ${o.dias_sobreasignado} d${ees ? ` · concurrentes: ${escapeHtml(ees)}` : ""})</div>`;
+        }).join("");
+      } else {
+        overBox.style.display = "none";
+      }
+
+      const tbody = document.getElementById("resCatalogBody");
+      if (!resState.catalog.length) {
+        tbody.innerHTML = "<tr><td colspan='10' style='color:var(--muted);text-align:center;padding:12px;'>No hay recursos generados con los filtros actuales.</td></tr>";
+      } else {
+        let rows = "";
+        for (const r of resState.catalog) {
+          const rk = escapeHtml(r.res_key || "");
+          const isWork = r.tipo_recurso === "trabajo";
+          const peakBadge = isWork
+            ? `<span class="audit-pill ${r.sobreasignado ? "error" : "ok"}">${r.pico_unidades} ud</span>`
+            : `<span style="color:var(--muted);">n/a</span>`;
+          const capInput = isWork
+            ? `<input type="number" step="0.5" min="0.1" class="res-cap-inp" data-key="${rk}" value="${r.unidades_maximas ?? 1}" style="width:62px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:3px 5px;" />`
+            : `<span style="color:var(--muted);">—</span>`;
+          const origBadge = r.origen === "apu_bc3"
+            ? `<span class="audit-pill ia">APU .bc3</span>`
+            : `<span class="audit-pill det">Banco</span>`;
+          const unitLbl = r.tipo_recurso === "material" ? (r.etiqueta_material || "ud") : "h";
+          rows += `<tr>
+            <td><input type="checkbox" class="res-act-chk" data-key="${rk}" ${r.activo ? "checked" : ""} /></td>
+            <td><strong>${escapeHtml(r.nombre_recurso || "")}</strong><br/><span style="color:var(--muted);font-size:0.68rem;">${escapeHtml(r.codigo_recurso || "")}</span></td>
+            <td>${escapeHtml(r.grupo || "")}<br/><span style="color:var(--muted);font-size:0.68rem;">${escapeHtml(r.tipo_recurso || "")}</span></td>
+            <td>${origBadge}</td>
+            <td><input type="number" step="0.5" min="0" class="res-rate-inp" data-key="${rk}" value="${r.tarifa_estandar ?? 0}" style="width:68px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:3px 5px;" /></td>
+            <td>${capInput}</td>
+            <td>${peakBadge}</td>
+            <td>${Number(r.total_horas_o_cantidad || 0).toLocaleString("es-ES", { maximumFractionDigits: 1 })} ${escapeHtml(unitLbl)}</td>
+            <td>${Number(r.total_coste_estimado || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</td>
+            <td>${r.elementos_asignados ?? 0}</td>
+          </tr>`;
+        }
+        tbody.innerHTML = rows;
+      }
+
+      const eeList = Array.isArray(data.asignaciones_por_elemento) ? data.asignaciones_por_elemento : [];
+      const eeRows = eeList.slice(0, 60).map(e => {
+        const excBadge = e.exceso_tarifa_sobre_bac ? ` <span class="audit-pill warn">&gt; BAC</span>` : "";
+        return `<tr>
+          <td><strong>${escapeHtml(e.codigo_elemento || "")}</strong></td>
+          <td>${escapeHtml((e.nombre_tarea || "").slice(0, 40))}</td>
+          <td>${e.horas_trabajo_ee ?? 0} h</td>
+          <td>${Number(e.coste_recursos_ee || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €${excBadge}</td>
+          <td>${Number(e.coste_fijo_residual_ee || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</td>
+          <td>${Number(e.bac_coste_con_ci || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</td>
+        </tr>`;
+      }).join("");
+      document.getElementById("resEeBreakdown").innerHTML = `<table class="dcma-table"><thead><tr><th>EE</th><th>Nombre</th><th>Horas</th><th>Tarifas</th><th>Fijo Res.</th><th>BAC</th></tr></thead><tbody>${eeRows}</tbody></table>`;
+    }
+
+    async function applyResourceOptions() {
+      if (!propState.activeId) return;
+      const out = await callMcpTool("planificar_recursos_propuesta", {
+        propuesta_id: propState.activeId,
+        accion: "configurar",
+        modo_recursos: document.getElementById("resModoRecursos").value,
+        modo_coste_recursos: document.getElementById("resModoCoste").value,
+        incluir_mano_obra: Boolean(document.getElementById("resIncMO").checked),
+        incluir_maquinaria: Boolean(document.getElementById("resIncMaq").checked),
+        incluir_materiales_apu: Boolean(document.getElementById("resIncMat").checked),
+        factor_tarifa: parseFloat(document.getElementById("resFactorTarifa").value || "1.0"),
+      });
+      if (out.status !== "ok") {
+        showResBanner(`Error aplicando opciones: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      renderProposalResources(out);
+      showResBanner(`Opciones aplicadas (v${out.version}): ${out.cambio_aplicado || "OK"}.`, "ok");
+      await loadProposalSummary(propState.activeId);
+    }
+
+    async function saveResourceOverrides() {
+      if (!propState.activeId) return;
+      const overrides = {};
+      document.querySelectorAll(".res-act-chk").forEach(chk => {
+        const k = chk.dataset.key;
+        overrides[k] = overrides[k] || {};
+        overrides[k].activo = Boolean(chk.checked);
+      });
+      document.querySelectorAll(".res-rate-inp").forEach(inp => {
+        const k = inp.dataset.key;
+        const v = inp.value.trim();
+        if (v !== "") {
+          overrides[k] = overrides[k] || {};
+          overrides[k].tarifa_estandar = parseFloat(v);
+        }
+      });
+      document.querySelectorAll(".res-cap-inp").forEach(inp => {
+        const k = inp.dataset.key;
+        const v = inp.value.trim();
+        if (v !== "") {
+          overrides[k] = overrides[k] || {};
+          overrides[k].unidades_maximas = parseFloat(v);
+        }
+      });
+      const out = await callMcpTool("planificar_recursos_propuesta", {
+        propuesta_id: propState.activeId,
+        accion: "configurar",
+        overrides_recursos: overrides,
+      });
+      if (out.status !== "ok") {
+        showResBanner(`Error guardando tarifas/capacidades: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      renderProposalResources(out);
+      showResBanner(`Tarifas y capacidades guardadas (v${out.version}).`, "ok");
+      await loadProposalSummary(propState.activeId);
+      if (propState.selectedCode) await inspectElement(propState.selectedCode);
+    }
+
+    async function resolveResourceOveralloc(accion) {
+      if (!propState.activeId) return;
+      const out = await callMcpTool("planificar_recursos_propuesta", {
+        propuesta_id: propState.activeId,
+        accion: accion,
+      });
+      if (out.status !== "ok") {
+        showResBanner(`Error resolviendo sobreasignaciones: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      renderProposalResources(out);
+      const msg = out.aviso
+        ? out.aviso
+        : (typeof out.cambio_aplicado === "string"
+          ? out.cambio_aplicado
+          : `Nivelación aplicada (v${out.version}). Sobreasignaciones restantes: ${(out.resumen || {}).sobreasignados_count ?? 0}.`);
+      showResBanner(msg, out.aviso ? "err" : "ok");
+      await loadProposalSummary(propState.activeId);
+      if (propState.selectedCode) await inspectElement(propState.selectedCode);
+    }
+
+    async function undoFromResourcesModal() {
+      if (!propState.activeId) return;
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "deshacer",
+      });
+      if (out.status !== "ok") {
+        showResBanner(`Error al deshacer: ${out.message || out.mensaje}`, "err");
+        return;
+      }
+      await loadProposalResources();
+      await loadProposalSummary(propState.activeId);
+      showResBanner(`Cambio deshecho (ahora v${out.version}).`, "ok");
     }
 
     let lastDiagReport = null;

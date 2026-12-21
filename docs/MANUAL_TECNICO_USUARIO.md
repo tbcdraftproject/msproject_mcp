@@ -75,13 +75,13 @@ Si la ventana de la aplicación estaba abierta, ciérrala antes de volver a inic
 
 ## 3. Las 3 pestañas de la aplicación
 
-En la parte superior verás el estado del servidor (badge **`MCP listo (25 tools · 7 res)`**), el botón **`🩺 Diagnóstico`** (verificación en 1 clic de MS Project COM, privilegios Administrador, clave Gemini, Excel/`formualizer` y almacén `.bc3`) y tres pestañas:
+En la parte superior verás el estado del servidor (badge **`MCP listo (26 tools · 7 res)`**), el botón **`🩺 Diagnóstico`** (verificación en 1 clic de MS Project COM, privilegios Administrador, clave Gemini, Excel/`formualizer` y almacén `.bc3`) y tres pestañas:
 
 | Pestaña | Para qué sirve |
 | :--- | :--- |
 | **`💬 Chat en Lenguaje Natural`** | Conversar con Gemini para analizar el proyecto, cuestionar una propuesta, pedir informes o preparar cambios en MS Project. Incluye **Acciones rápidas** (chips clicables), historial de sesión, botón **`Nueva conversación`** y el interruptor **`🔊 Verborrear LLM`** (activo por defecto: muestra en tiempo real qué está pensando la IA, qué herramientas MCP ejecuta y cuánto tarda). Cada operación de escritura genera una tarjeta **HITL** con resumen legible, botones **Confirmar y aplicar en MS Project** / **Cancelar** y detalle JSON desplegable. |
-| **`📋 Propuesta BC3 → EE`** | Entorno interactivo de trabajo para subir un `.bc3` (o elegir una hoja Excel), generar una propuesta de Elementos de Ejecución sin tocar MS Project, revisar sus KPIs y alertas, lanzar **`🤖 Auditar propuesta`** (DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic), editar partidas/duraciones/dependencias y volcar el resultado final con confirmación HITL. |
-| **`🛠️ Inspector Técnico MCP`** | Panel para ejecutar manualmente cualquiera de las **25 herramientas** y leer los **7 recursos** directamente por JSON (útil para diagnósticos o consultas precisas **sin consumir tokens de Gemini**). |
+| **`📋 Propuesta BC3 → EE`** | Entorno interactivo de trabajo para subir un `.bc3` (o elegir una hoja Excel), generar una propuesta de Elementos de Ejecución sin tocar MS Project, revisar sus KPIs y alertas, gestionar **`👷 Recursos y Tarifas`** (APU `.bc3` + banco de cuadrillas, tarifas, capacidades y nivelación), lanzar **`🤖 Auditar propuesta`** (DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic), editar partidas/duraciones/dependencias y volcar el resultado final con confirmación HITL. |
+| **`🛠️ Inspector Técnico MCP`** | Panel para ejecutar manualmente cualquiera de las **26 herramientas** y leer los **7 recursos** directamente por JSON (útil para diagnósticos o consultas precisas **sin consumir tokens de Gemini**). |
 
 ![Vista principal Chat en Lenguaje Natural](img/01_chat_principal.png)
 *Figura 1. Vista principal `Chat en Lenguaje Natural` con estado Gemini/MCP, selector de modelo, `Verborrear LLM` y chips de acciones rápidas.*
@@ -272,12 +272,12 @@ En la pestaña **`💬 Chat en Lenguaje Natural`** puedes copiar o adaptar estos
 
 ## 7. Referencia rápida (Herramientas, Recursos y Archivos locales)
 
-### Las 25 herramientas MCP
+### Las 26 herramientas MCP
 
 | Grupo | Herramientas | Tipo |
 | :--- | :--- | :---: |
 | **Presupuesto Excel / BC3** | `buscar_presupuesto_excel`, `calcular_parametros_tarea_excel`, `analizar_archivo_bc3` | Lectura |
-| **Propuesta editable BC3 → EE** | `proponer_elementos_ejecucion`, `consultar_propuesta_elementos`, `editar_propuesta_elementos`, `auditar_propuesta_elementos`, `volcar_propuesta_ms_project` | Borrador / Lectura / HITL en volcado |
+| **Propuesta editable BC3 → EE** | `proponer_elementos_ejecucion`, `consultar_propuesta_elementos`, `editar_propuesta_elementos`, `planificar_recursos_propuesta`, `auditar_propuesta_elementos`, `volcar_propuesta_ms_project` | Borrador / Lectura / HITL en volcado |
 | **Condensación / importación directa** | `condensar_elementos_ejecucion_ms_project`, `importar_capitulo_excel_a_ms_project` | HITL |
 | **Edición de cronograma y recursos** | `crear_tarea_ms_project`, `crear_hito_ms_project`, `crear_tarea_resumen_ms_project`, `actualizar_avance_tareas_ms_project`, `modificar_tarea_ms_project`, `vincular_tareas_ms_project`, `asignar_equipos_ms_project` | HITL |
 | **Informes, auditoría y diagnóstico** | `generar_informe_estado_proyecto`, `analizar_ruta_critica`, `auditar_calidad_cronograma_ms_project`, `generar_informe_evolucion_produccion_mensual`, `consultar_carga_trabajo_recursos`, `consultar_detalle_asignaciones_recurso`, `consultar_equipos_y_costes`, `diagnosticar_entorno_ms_project` | Lectura |
