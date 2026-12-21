@@ -321,6 +321,157 @@ def _build_catalog_from_plan(plan: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
+def _is_pure_loe_element(el: dict[str, Any]) -> bool:
+    """Determina si un EE corresponde a una hamaca LOE pura (ej. seguridad y salud / transversal)."""
+    dets = el.get("partidas_detalle") or []
+    if dets and all(
+        str(d.get("modo_duracion_componente") or "").startswith("loe_hamaca")
+        for d in dets
+    ):
+        return True
+    if str(el.get("lot_code") or "").strip().upper() == "LOTE-SEG":
+        return True
+    if "seguridad, salud" in _norm_txt(str(el.get("subcontrata_o_lote") or "")):
+        return True
+    return False
+
+
+def _compute_monthly_s_curve(
+    elementos: list[dict[str, Any]],
+    cpm_by_code: dict[str, dict[str, Any]],
+    dias_laborables_mes: float,
+    net_duration_days: float | None = None,
+) -> dict[str, Any]:
+    """Calcula determinísticamente la Curva S mensual y el histograma de producción (EUR/mes)."""
+    dm = max(1.0, float(dias_laborables_mes or 22.0))
+    if not elementos:
+        return {
+            "dias_laborables_mes": round(dm, 2),
+            "total_meses": 0,
+            "duracion_red_dias": 0.0,
+            "bac_total_con_ci": 0.0,
+            "coste_total_pem": 0.0,
+            "coste_promedio_mensual": 0.0,
+            "mes_pico": 0,
+            "coste_pico_mensual": 0.0,
+            "ratio_pico_promedio": 0.0,
+            "alerta_concentracion_flujo": False,
+            "aviso_flujo_caja": None,
+            "serie_mensual": [],
+        }
+
+    max_ef = max(
+        (
+            float(
+                (cpm_by_code.get(str(e.get("codigo_elemento") or "")) or {}).get(
+                    "ef_dias",
+                    float(e.get("duracion_dias") or 0.0),
+                )
+            )
+            for e in elementos
+        ),
+        default=0.0,
+    )
+    eff_dur = max(float(net_duration_days or 0.0), max_ef)
+    n_m = max(1, int(math.ceil(max(eff_dur, 0.01) / dm)))
+
+    buckets_bac = [0.0] * n_m
+    buckets_pem = [0.0] * n_m
+    buckets_loe = [0.0] * n_m
+    buckets_active = [0] * n_m
+
+    total_bac = 0.0
+    total_pem = 0.0
+
+    for el in elementos:
+        code = str(el.get("codigo_elemento") or "")
+        cpm = cpm_by_code.get(code) or {}
+        dur_el = max(0.0, float(el.get("duracion_dias") or 0.0))
+        es0 = max(0.0, float(cpm.get("es_dias", 0.0)))
+        ef0 = float(cpm.get("ef_dias", es0 + dur_el))
+        span = max(0.0, ef0 - es0)
+
+        bac = float(el.get("bac_coste_con_ci") or 0.0)
+        pem = float(el.get("coste_pem") or 0.0)
+        is_loe = _is_pure_loe_element(el)
+        total_bac += bac
+        total_pem += pem
+
+        if span <= 1e-9:
+            idx = min(n_m - 1, max(0, int(es0 // dm)))
+            buckets_bac[idx] += bac
+            buckets_pem[idx] += pem
+            if is_loe:
+                buckets_loe[idx] += bac
+            buckets_active[idx] += 1
+            continue
+
+        for m_i in range(n_m):
+            lo = m_i * dm
+            hi = (m_i + 1) * dm
+            ov = max(0.0, min(hi, ef0) - max(lo, es0))
+            if ov > 1e-9:
+                frac = ov / span
+                buckets_bac[m_i] += bac * frac
+                buckets_pem[m_i] += pem * frac
+                if is_loe:
+                    buckets_loe[m_i] += bac * frac
+                buckets_active[m_i] += 1
+
+    avg_b = total_bac / n_m if n_m > 0 else 0.0
+    peak_idx = max(range(n_m), key=lambda i: buckets_bac[i]) if n_m > 0 else 0
+    peak_cost = buckets_bac[peak_idx] if n_m > 0 else 0.0
+    ratio = round(peak_cost / avg_b, 2) if avg_b > 0 else 0.0
+    alerta_flujo = bool(n_m >= 6 and ratio > 2.5)
+    aviso_flujo = (
+        f"Pico mensual en Mes {peak_idx + 1} ({ratio:.2f}x el promedio): revisar escalonado de frentes."
+        if alerta_flujo
+        else None
+    )
+
+    acc_bac = 0.0
+    serie: list[dict[str, Any]] = []
+    for m_i in range(n_m):
+        m_num = m_i + 1
+        b_bac = buckets_bac[m_i]
+        b_pem = buckets_pem[m_i]
+        b_loe = buckets_loe[m_i]
+        b_prod = max(0.0, b_bac - b_loe)
+        acc_bac += b_bac
+        pct_mes = (100.0 * b_bac / total_bac) if total_bac > 0 else 0.0
+        pct_acc = 100.0 if (total_bac > 0 and m_num == n_m) else ((100.0 * acc_bac / total_bac) if total_bac > 0 else 0.0)
+        serie.append(
+            {
+                "mes": m_num,
+                "dia_inicio": round(m_i * dm, 1),
+                "dia_fin": round(min(max(eff_dur, 0.0), (m_i + 1) * dm), 1) if eff_dur > 0 else round((m_i + 1) * dm, 1),
+                "coste_mensual": round(b_bac, 2),
+                "coste_pem_mensual": round(b_pem, 2),
+                "coste_productivo_mensual": round(b_prod, 2),
+                "coste_loe_mensual": round(b_loe, 2),
+                "porcentaje_mensual": round(pct_mes, 2),
+                "coste_acumulado": round(total_bac if m_num == n_m else acc_bac, 2),
+                "acumulado_pct": round(pct_acc, 2),
+                "elementos_activos": int(buckets_active[m_i]),
+            }
+        )
+
+    return {
+        "dias_laborables_mes": round(dm, 2),
+        "total_meses": n_m,
+        "duracion_red_dias": round(eff_dur, 2),
+        "bac_total_con_ci": round(total_bac, 2),
+        "coste_total_pem": round(total_pem, 2),
+        "coste_promedio_mensual": round(avg_b, 2),
+        "mes_pico": peak_idx + 1,
+        "coste_pico_mensual": round(peak_cost, 2),
+        "ratio_pico_promedio": ratio,
+        "alerta_concentracion_flujo": alerta_flujo,
+        "aviso_flujo_caja": aviso_flujo,
+        "serie_mensual": serie,
+    }
+
+
 class ProposalStore:
     """Gestiona el ciclo de vida completo de propuestas editables BC3/Excel → EE."""
 
@@ -617,8 +768,16 @@ class ProposalStore:
         el: dict[str, Any],
         obs_by_code: dict[str, list[str]],
         incluir_partidas: bool = False,
+        cpm_by_code: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         code = str(el.get("codigo_elemento") or "")
+        cpm = (cpm_by_code or {}).get(code) or {}
+        dur_val = float(el.get("duracion_dias") or 0.0)
+        dets = el.get("partidas_detalle") or []
+        tiene_loe = any(
+            str(d.get("modo_duracion_componente") or "").startswith("loe_hamaca")
+            for d in dets
+        )
         row: dict[str, Any] = {
             "orden": el.get("orden"),
             "codigo_elemento": code,
@@ -632,13 +791,19 @@ class ProposalStore:
             "partida_conductora_codigo": el.get("partida_conductora_codigo"),
             "partida_conductora_duracion_dias": el.get("partida_conductora_duracion_dias"),
             "duracion_dias": el.get("duracion_dias"),
+            "es_dias": round(float(cpm.get("es_dias", 0.0)), 2),
+            "ef_dias": round(float(cpm.get("ef_dias", dur_val)), 2),
+            "holgura_total_dias": round(float(cpm.get("holgura_total_dias", 0.0)), 2),
+            "critica": bool(cpm.get("critica", False)),
+            "es_loe": _is_pure_loe_element(el),
+            "tiene_loe": tiene_loe,
             "coste_pem": el.get("coste_pem"),
             "bac_coste_con_ci": el.get("bac_coste_con_ci"),
             "predecesoras_internas": list(el.get("predecesoras_internas") or []),
             "alertas": obs_by_code.get(code, []),
         }
         if incluir_partidas:
-            row["partidas_detalle"] = el.get("partidas_detalle") or []
+            row["partidas_detalle"] = dets
         return row
 
     def build_proposal_summary(
@@ -662,6 +827,22 @@ class ProposalStore:
                 obs_by_code.setdefault(str(c), []).append(str(o["tipo"]))
 
         all_els = plan.get("elementos") or []
+        _tasks, cpm_by_code = self._build_audit_tasks_from_proposal(prop)
+        dm = max(1.0, float(cfg.get("dias_laborables_mes") or 22.0))
+        dur_net = float(plan.get("duracion_estimada_red_dias") or 0.0)
+        curva_s = _compute_monthly_s_curve(
+            all_els,
+            cpm_by_code,
+            dm,
+            net_duration_days=dur_net,
+        )
+        total_criticos = sum(
+            1
+            for e in all_els
+            if (cpm_by_code.get(str(e.get("codigo_elemento") or "")) or {}).get("critica")
+            and not _is_pure_loe_element(e)
+        )
+
         cap_low = str(capitulo or "").strip().lower()
         needle = _norm_txt(texto)
         filtered: list[dict[str, Any]] = []
@@ -696,8 +877,6 @@ class ProposalStore:
         start = max(0, int(offset))
         lim = max(1, int(limite_elementos))
         sliced = filtered[start : start + lim]
-        dm = max(1.0, float(cfg.get("dias_laborables_mes") or 22.0))
-        dur_net = float(plan.get("duracion_estimada_red_dias") or 0.0)
         pid = prop["propuesta_id"]
 
         return {
@@ -712,6 +891,7 @@ class ProposalStore:
             "aplicar_criterio_ingenieril": bool(cfg.get("aplicar_criterio_ingenieril", True)),
             "total_partidas_alcance_origen": plan.get("total_partidas_alcance_origen"),
             "total_elementos_ejecucion": plan.get("total_elementos_ejecucion"),
+            "total_elementos_criticos": total_criticos,
             "ratio_condensacion": plan.get("ratio_condensacion"),
             "total_nodos_wbs": plan.get("total_nodos_wbs"),
             "total_resumenes": plan.get("total_resumenes"),
@@ -722,6 +902,7 @@ class ProposalStore:
             "cobertura_presupuestaria_pct": plan.get("cobertura_presupuestaria_pct"),
             "duracion_estimada_red_dias": dur_net,
             "duracion_estimada_meses": round(dur_net / dm, 2),
+            "curva_s": curva_s,
             "supuestos_ingenieriles": plan.get("supuestos_ingenieriles") or {},
             "observaciones_cuestionables": obs[:40],
             "total_observaciones_cuestionables": len(obs),
@@ -734,7 +915,12 @@ class ProposalStore:
             "total_filtrados": len(filtered),
             "offset": start,
             "elementos_vista_previa": [
-                self._compact_element_row(e, obs_by_code, incluir_partidas=incluir_partidas)
+                self._compact_element_row(
+                    e,
+                    obs_by_code,
+                    incluir_partidas=incluir_partidas,
+                    cpm_by_code=cpm_by_code,
+                )
                 for e in sliced
             ],
             "elementos_truncados": len(filtered) > (start + lim),
@@ -1083,10 +1269,17 @@ class ProposalStore:
                     all_els,
                     float(plan.get("bac_total_con_ci") or 0.0),
                 )
+                cpm_map: dict[str, dict[str, Any]] = {}
+                try:
+                    _, cpm_map = self._build_audit_tasks_from_proposal(prop)
+                except Exception as exc:
+                    logger.debug("No se pudo calcular CPM para %s: %s", codigo_elemento, exc)
+                el_code_str = str(el.get("codigo_elemento") or "")
+                el_cpm_info = dict(cpm_map.get(el_code_str) or {})
+                el_cpm_info["es_loe"] = _is_pure_loe_element(el)
                 recursos_previstos: dict[str, Any] = {}
                 try:
                     bc3_doc = self._load_bc3_cached_if_applicable(prop)
-                    _, cpm_map = self._build_audit_tasks_from_proposal(prop)
                     r_plan = build_proposal_resource_plan(
                         prop, bc3_doc=bc3_doc, cpm_by_code=cpm_map
                     )
@@ -1116,6 +1309,7 @@ class ProposalStore:
                     },
                     "justificacion_ingenieril": justificacion,
                     "observaciones_cuestionables": el_obs,
+                    "cpm": el_cpm_info,
                     "recursos_previstos": recursos_previstos,
                 }
 

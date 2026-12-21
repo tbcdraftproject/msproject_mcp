@@ -1047,6 +1047,327 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       padding: 10px 12px;
     }
     .prop-box h3, .prop-box h4 { margin: 0 0 6px; font-size: 0.86rem; color: var(--accent); }
+    .prop-view-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding: 6px 0 8px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 8px;
+    }
+    .view-pill-group {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .view-pill {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-radius: 5px;
+      padding: 4px 9px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .view-pill:hover { color: var(--text); background: var(--panel-alt); }
+    .view-pill.active { background: var(--accent); color: #0b1220; }
+    .prop-viz-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 0.74rem;
+      color: var(--muted);
+    }
+    .prop-viz-controls label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .prop-viz-controls select, .prop-viz-controls input[type="date"] {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 3px 6px;
+      font-size: 0.74rem;
+    }
+    .badge-crit {
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 999px;
+      font-size: 0.65rem;
+      font-weight: 700;
+      background: rgba(239, 68, 68, 0.22);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      margin-left: 3px;
+    }
+    .badge-loe {
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 999px;
+      font-size: 0.65rem;
+      font-weight: 700;
+      background: rgba(124, 58, 237, 0.24);
+      color: #ddd6fe;
+      border: 1px dashed rgba(167, 139, 250, 0.6);
+      margin-left: 3px;
+    }
+    .badge-slack {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 0.68rem;
+      font-weight: 600;
+      background: rgba(14, 165, 233, 0.18);
+      color: #bae6fd;
+      border: 1px solid rgba(14, 165, 233, 0.35);
+      margin-left: 4px;
+    }
+    .gantt-wrap {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+      margin-bottom: 10px;
+      overflow: hidden;
+    }
+    .gantt-legend {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      align-items: center;
+      padding: 6px 10px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+    .gantt-swatch {
+      display: inline-block;
+      width: 12px;
+      height: 8px;
+      border-radius: 2px;
+      vertical-align: middle;
+      margin-right: 4px;
+    }
+    .gantt-hover-banner {
+      padding: 5px 10px;
+      background: #0f172a;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.74rem;
+      color: #cbd5e1;
+      min-height: 26px;
+    }
+    .gantt-scroll {
+      overflow: auto;
+      max-height: 520px;
+    }
+    .gantt-grid {
+      min-width: 100%;
+    }
+    .gantt-header-row, .gantt-row {
+      display: flex;
+      align-items: stretch;
+      min-width: max-content;
+      border-bottom: 1px solid var(--border);
+    }
+    .gantt-header-row {
+      position: sticky;
+      top: 0;
+      z-index: 4;
+      background: #0f172a;
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .gantt-row {
+      cursor: pointer;
+      font-size: 0.74rem;
+      transition: background 0.1s ease;
+    }
+    .gantt-row:hover { background: rgba(56, 189, 248, 0.08); }
+    .gantt-row.selected { background: #1e3a5f; }
+    .gantt-row.pred-rel { box-shadow: inset 3px 0 0 #f59e0b; background: rgba(245, 158, 11, 0.08); }
+    .gantt-row.succ-rel { box-shadow: inset 3px 0 0 #22c55e; background: rgba(34, 197, 94, 0.08); }
+    .gantt-label-col {
+      position: sticky;
+      left: 0;
+      z-index: 3;
+      width: 230px;
+      min-width: 230px;
+      max-width: 230px;
+      padding: 5px 8px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 1px;
+    }
+    .gantt-header-row .gantt-label-col {
+      z-index: 5;
+      background: #0f172a;
+      justify-content: center;
+    }
+    .gantt-row.selected .gantt-label-col { background: #1e3a5f; }
+    .gantt-row.pred-rel .gantt-label-col { background: #261f10; }
+    .gantt-row.succ-rel .gantt-label-col { background: #102419; }
+    .gantt-label-title {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--text);
+      font-weight: 500;
+    }
+    .gantt-label-meta {
+      font-size: 0.67rem;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .gantt-track-col {
+      position: relative;
+      height: 36px;
+      flex: 0 0 auto;
+    }
+    .gantt-header-row .gantt-track-col { height: 30px; }
+    .gantt-tick {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      border-left: 1px solid rgba(148, 163, 184, 0.16);
+      padding: 2px 4px;
+      font-size: 0.66rem;
+      color: var(--muted);
+      overflow: hidden;
+      white-space: nowrap;
+    }
+    .gantt-gridline {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      border-left: 1px dashed rgba(148, 163, 184, 0.11);
+      pointer-events: none;
+    }
+    .gantt-bar {
+      position: absolute;
+      top: 9px;
+      height: 18px;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      padding: 0 4px;
+      font-size: 0.64rem;
+      font-weight: 700;
+      color: #fff;
+      overflow: hidden;
+      white-space: nowrap;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+      z-index: 2;
+    }
+    .gantt-bar.critical { background: linear-gradient(90deg, #dc2626, #ef4444); border: 1px solid #fca5a5; }
+    .gantt-bar.normal { background: linear-gradient(90deg, #0369a1, #0ea5e9); border: 1px solid #7dd3fc; }
+    .gantt-bar.loe {
+      background: repeating-linear-gradient(
+        -45deg,
+        rgba(124, 58, 237, 0.68),
+        rgba(124, 58, 237, 0.68) 6px,
+        rgba(91, 33, 182, 0.55) 6px,
+        rgba(91, 33, 182, 0.55) 12px
+      );
+      border: 1px dashed #c4b5fd;
+    }
+    .gantt-bar.has-alert { box-shadow: 0 0 0 1px #f59e0b, 0 1px 3px rgba(0, 0, 0, 0.4); }
+    .gantt-slack {
+      position: absolute;
+      top: 13px;
+      height: 10px;
+      border-radius: 0 3px 3px 0;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px dashed rgba(125, 211, 252, 0.55);
+      border-left: none;
+      z-index: 1;
+      pointer-events: none;
+    }
+    .scurve-wrap {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .scurve-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .scurve-header h4 { margin: 0; font-size: 0.85rem; color: var(--accent); }
+    .scurve-kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .scurve-kpi {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 9px;
+    }
+    .scurve-kpi .lbl { font-size: 0.67rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .scurve-kpi .val { font-size: 0.88rem; font-weight: 700; margin-top: 1px; color: var(--text); }
+    .scurve-hover-banner {
+      padding: 5px 9px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.74rem;
+      color: #cbd5e1;
+      margin-bottom: 6px;
+      min-height: 26px;
+    }
+    .scurve-chart-box {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px;
+      margin-bottom: 8px;
+      overflow-x: auto;
+    }
+    .scurve-chart-box svg {
+      width: 100%;
+      min-width: 520px;
+      height: auto;
+      display: block;
+    }
+    .scurve-prog-track {
+      display: inline-block;
+      width: 72px;
+      height: 7px;
+      background: #0f172a;
+      border-radius: 999px;
+      overflow: hidden;
+      vertical-align: middle;
+      margin-left: 6px;
+      border: 1px solid var(--border);
+    }
+    .scurve-prog-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #0ea5e9, #10b981);
+    }
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -1298,11 +1619,12 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="prop-toolbar" style="background:var(--panel-alt);">
-      <input id="propFilterText" type="text" placeholder="Filtrar código, nombre o partida..." style="width:200px;" oninput="renderProposalTable()" />
+      <input id="propFilterText" type="text" placeholder="Filtrar código, nombre o partida..." style="width:200px;" oninput="renderProposalWorkspace()" />
       <select id="propFilterCap" onchange="applyProposalServerFilter()" style="min-width:110px;">
         <option value="">Todos los cap.</option>
       </select>
-      <label><input id="propFilterOnlyAlerts" type="checkbox" onchange="renderProposalTable()" /> Solo cuestionables</label>
+      <label><input id="propFilterOnlyAlerts" type="checkbox" onchange="renderProposalWorkspace()" /> Solo cuestionables</label>
+      <label><input id="propFilterOnlyCritical" type="checkbox" onchange="renderProposalWorkspace()" /> 🔥 Solo críticas</label>
       <button class="secondary" onclick="mergeSelectedElements()">🔗 Fusionar seleccionados</button>
       <button class="secondary" onclick="promptCreateElement()">➕ Nuevo EE</button>
       <button class="secondary" onclick="regenerateProposalNetwork()">🕸️ Regenerar Red</button>
@@ -1319,25 +1641,54 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
 
     <div class="prop-workspace">
       <div class="prop-table-pane">
-        <table class="prop-table">
-          <thead>
-            <tr>
-              <th style="width:26px;"><input id="propCheckAll" type="checkbox" onchange="toggleAllProposalRows(this.checked)" /></th>
-              <th>Código</th>
-              <th>Cap.</th>
-              <th>Nombre</th>
-              <th>Part.</th>
-              <th>Rel.</th>
-              <th>Dur (d)</th>
-              <th>BAC (EUR)</th>
-              <th>Pred.</th>
-              <th>Acciones</th>
-            </tr>
-          </thead>
-          <tbody id="propTableBody">
-            <tr><td colspan="10" style="color:var(--muted);padding:18px;text-align:center;">Sin propuesta cargada todavía.</td></tr>
-          </tbody>
-        </table>
+        <div class="prop-view-bar">
+          <div class="view-pill-group" role="tablist" aria-label="Vista de propuesta">
+            <button id="viewPillTable" class="view-pill active" onclick="setProposalViewMode('table')" title="Tabla editable de Elementos de Ejecución">📋 Tabla EE</button>
+            <button id="viewPillGantt" class="view-pill" onclick="setProposalViewMode('gantt')" title="Mini-Gantt CPM interactivo con ruta crítica y holguras">📊 Mini-Gantt CPM</button>
+            <button id="viewPillScurve" class="view-pill" onclick="setProposalViewMode('scurve')" title="Curva S mensual e histograma de producción">📈 Curva S Mensual</button>
+            <button id="viewPillSplit" class="view-pill" onclick="setProposalViewMode('split')" title="Vista combinada Mini-Gantt + Curva S">🪟 Gantt + Curva S</button>
+          </div>
+          <span style="flex:1;"></span>
+          <div id="propVizControls" class="prop-viz-controls">
+            <label id="ganttSlackWrap" style="display:none;"><input id="ganttShowSlack" type="checkbox" checked onchange="renderProposalWorkspace()" /> 📏 Holguras</label>
+            <select id="ganttSortOrder" style="display:none;" onchange="renderProposalWorkspace()" title="Orden de filas del Gantt">
+              <option value="orden">Orden EDT</option>
+              <option value="es">Orden Inicio (ES)</option>
+            </select>
+            <select id="ganttZoom" style="display:none;" onchange="renderProposalWorkspace()" title="Zoom temporal del Gantt">
+              <option value="1">Zoom 100%</option>
+              <option value="1.6">Zoom 160%</option>
+              <option value="2.4">Zoom 240%</option>
+            </select>
+            <label title="Fecha de inicio de referencia para estimar calendario"><span style="font-size:0.78rem;">📅</span> <input id="propRefStartDate" type="date" value="2027-01-11" onchange="renderProposalWorkspace()" style="width:124px;" /></label>
+            <button class="mini-btn" onclick="exportProposalScheduleCsv()" title="Exportar cronograma CPM y Curva S mensual a CSV (Excel)">📥 CSV</button>
+          </div>
+        </div>
+
+        <div id="propTableWrap">
+          <table class="prop-table">
+            <thead>
+              <tr>
+                <th style="width:26px;"><input id="propCheckAll" type="checkbox" onchange="toggleAllProposalRows(this.checked)" /></th>
+                <th>Código</th>
+                <th>Cap.</th>
+                <th>Nombre</th>
+                <th>Part.</th>
+                <th>Rel.</th>
+                <th>Dur (d)</th>
+                <th>BAC (EUR)</th>
+                <th>Pred.</th>
+                <th>Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="propTableBody">
+              <tr><td colspan="10" style="color:var(--muted);padding:18px;text-align:center;">Sin propuesta cargada todavía.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div id="propGanttWrap" style="display:none;"></div>
+        <div id="propSCurveWrap" style="display:none;"></div>
       </div>
 
       <div id="propDetailPane" class="prop-detail-pane">
@@ -2267,6 +2618,9 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       selectedDetail: null,
       checkedCodes: new Set(),
       alertsOpen: true,
+      viewMode: "table",
+      ganttByCode: {},
+      scurveByMonth: {},
     };
 
     function setPropStatus(msg, kind) {
@@ -2441,7 +2795,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       const kpiBac = document.getElementById("kpiBac");
       kpiBac.textContent = `${bacStr} € · ${cov.toFixed(1)}%`;
       kpiBac.style.color = cov >= 99.9 ? "#4ade80" : "#fbbf24";
-      document.getElementById("kpiDur").textContent = `${out.duracion_estimada_red_dias} d (${out.duracion_estimada_meses} m)`;
+      document.getElementById("kpiDur").textContent = `${out.duracion_estimada_red_dias} d (${out.duracion_estimada_meses} m) · 🔥 ${out.total_elementos_criticos ?? 0} crít.`;
       document.getElementById("kpiAlerts").textContent = `${out.total_observaciones_cuestionables ?? 0} alerta(s) · ${out.partidas_sin_asignar_count ?? 0} s/a`;
       document.getElementById("propUndoBtn").disabled = !out.puede_deshacer;
       document.getElementById("propPaginationInfo").textContent = `Mostrando ${propState.elements.length} de ${out.total_filtrados ?? propState.elements.length} EE`;
@@ -2459,7 +2813,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       }
 
       renderProposalAlerts(out);
-      renderProposalTable();
+      renderProposalWorkspace();
     }
 
     function togglePropAlertsBody() {
@@ -2512,16 +2866,106 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     function getFilteredProposalElements() {
       const q = (document.getElementById("propFilterText").value || "").trim().toLowerCase();
       const onlyAlerts = document.getElementById("propFilterOnlyAlerts").checked;
+      const critEl = document.getElementById("propFilterOnlyCritical");
+      const onlyCrit = !!(critEl && critEl.checked);
       return propState.elements.filter(el => {
         if (onlyAlerts && (!el.alertas || el.alertas.length === 0)) return false;
+        if (onlyCrit && (!el.critica || el.es_loe)) return false;
         if (!q) return true;
         const hay = `${el.codigo_elemento || ""} ${el.nombre_tarea || ""} ${el.subcontrata_o_lote || ""} ${el.partida_conductora_codigo || ""}`.toLowerCase();
         return hay.includes(q);
       });
     }
 
+    function setProposalViewMode(mode) {
+      const allowed = ["table", "gantt", "scurve", "split"];
+      propState.viewMode = allowed.includes(mode) ? mode : "table";
+      const pillMap = {
+        table: "viewPillTable",
+        gantt: "viewPillGantt",
+        scurve: "viewPillScurve",
+        split: "viewPillSplit",
+      };
+      for (const [k, id] of Object.entries(pillMap)) {
+        const el = document.getElementById(id);
+        if (el) el.classList.toggle("active", k === propState.viewMode);
+      }
+      renderProposalWorkspace();
+    }
+
+    function renderProposalWorkspace() {
+      const mode = propState.viewMode || "table";
+      const showTable = mode === "table";
+      const showGantt = mode === "gantt" || mode === "split";
+      const showScurve = mode === "scurve" || mode === "split";
+
+      const tblWrap = document.getElementById("propTableWrap");
+      const gWrap = document.getElementById("propGanttWrap");
+      const sWrap = document.getElementById("propSCurveWrap");
+      if (tblWrap) tblWrap.style.display = showTable ? "block" : "none";
+      if (gWrap) gWrap.style.display = showGantt ? "block" : "none";
+      if (sWrap) sWrap.style.display = showScurve ? "block" : "none";
+
+      const slackWrap = document.getElementById("ganttSlackWrap");
+      const sortSel = document.getElementById("ganttSortOrder");
+      const zoomSel = document.getElementById("ganttZoom");
+      if (slackWrap) slackWrap.style.display = showGantt ? "inline-flex" : "none";
+      if (sortSel) sortSel.style.display = showGantt ? "inline-block" : "none";
+      if (zoomSel) zoomSel.style.display = showGantt ? "inline-block" : "none";
+
+      if (showTable) renderProposalTable();
+      if (showGantt) renderProposalGantt();
+      if (showScurve) renderProposalSCurve();
+    }
+
+    function _getProposalDm() {
+      const cs = propState.summary && propState.summary.curva_s;
+      const raw = cs && cs.dias_laborables_mes ? Number(cs.dias_laborables_mes) : 22.0;
+      return raw > 0 ? raw : 22.0;
+    }
+
+    function _parseRefDateIso() {
+      const inp = document.getElementById("propRefStartDate");
+      const raw = inp ? String(inp.value || "").trim() : "";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
+      const dt = new Date(`${raw}T00:00:00`);
+      return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+
+    function formatLaborDayAsDate(laborDay, dm) {
+      const ref = _parseRefDateIso();
+      if (!ref) return `d${Number(laborDay || 0).toFixed(1).replace(/\.0$/, "")}`;
+      const scale = 30.4 / (dm > 0 ? dm : 22.0);
+      const offsetCal = Math.round(Number(laborDay || 0) * scale);
+      const d = new Date(ref.getTime());
+      d.setDate(d.getDate() + offsetCal);
+      return d.toLocaleDateString("es-ES", { day: "2-digit", month: "2-digit", year: "2-digit" });
+    }
+
+    function formatMonthLabel(monthIndex1, dm) {
+      const ref = _parseRefDateIso();
+      if (!ref) return `M${monthIndex1}`;
+      const offsetCal = Math.round((monthIndex1 - 1) * 30.4);
+      const d = new Date(ref.getTime());
+      d.setDate(d.getDate() + offsetCal);
+      const mStr = d.toLocaleDateString("es-ES", { month: "short" }).replace(".", "");
+      const yStr = String(d.getFullYear()).slice(-2);
+      return `M${monthIndex1} (${mStr} ${yStr})`;
+    }
+
+    function _extractPredBaseCode(rawSpec, knownCodesLower) {
+      const tok = String(rawSpec || "").trim();
+      if (!tok) return "";
+      const tokLow = tok.toLowerCase();
+      if (knownCodesLower.has(tokLow)) return knownCodesLower.get(tokLow);
+      const base = tok.split(":")[0].trim().toLowerCase();
+      if (knownCodesLower.has(base)) return knownCodesLower.get(base);
+      return tok.split(":")[0].trim();
+    }
+
     function renderProposalTable() {
       const tbody = document.getElementById("propTableBody");
+      if (!tbody) return;
       const rows = getFilteredProposalElements();
       if (rows.length === 0) {
         tbody.innerHTML = "<tr><td colspan='10' style='color:var(--muted);padding:16px;text-align:center;'>No hay elementos que coincidan con el filtro.</td></tr>";
@@ -2537,10 +2981,12 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         const chk = propState.checkedCodes.has(c) ? "checked" : "";
         const relLbl = el.relacion_interna === "secuencial" ? "SUM" : "MAX";
         const alertsHtml = hasAlert ? `<span class='alert-pill'>${el.alertas.length}</span>` : "";
+        const critHtml = (el.critica && !el.es_loe) ? "<span class='badge-crit' title='Ruta crítica (holgura 0d)'>🔥</span>" : "";
+        const loeHtml = el.es_loe ? "<span class='badge-loe' title='Hamaca LOE / transversal'>LOE</span>" : "";
         const preds = (el.predecesoras_internas || []).join(", ");
         html += `<tr class='${cls}'>
           <td><input type='checkbox' ${chk} onchange="toggleProposalRow('${cEsc}', this.checked)" /></td>
-          <td><strong>${cEsc}</strong>${alertsHtml}</td>
+          <td><strong>${cEsc}</strong>${critHtml}${loeHtml}${alertsHtml}</td>
           <td>${escapeHtml(el.capitulo_origen_wbs || el.capitulo_padre_wbs || "")}</td>
           <td>${escapeHtml(el.nombre_tarea || "")}</td>
           <td>${el.num_partidas_condensadas ?? 0}<br/><span style='color:var(--muted);font-size:0.7rem;'>${escapeHtml(el.partida_conductora_codigo || "")}</span></td>
@@ -2558,10 +3004,504 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       tbody.innerHTML = html;
     }
 
+    function updateGanttHover(code) {
+      const banner = document.getElementById("ganttHoverBanner");
+      if (!banner) return;
+      const el = propState.ganttByCode[code];
+      if (!el) return;
+      const dm = _getProposalDm();
+      const es = Number(el.es_dias || 0);
+      const ef = Number(el.ef_dias ?? (es + Number(el.duracion_dias || 0)));
+      const slack = Number(el.holgura_total_dias || 0);
+      const estado = el.es_loe ? "LOE (hamaca)" : (el.critica ? "🔥 Ruta Crítica" : `No crítica (holgura +${slack} d)`);
+      const preds = (el.predecesoras_internas || []).join(", ") || "Ninguna";
+      const gov = el.partida_conductora_codigo || "—";
+      const bacStr = Number(el.bac_coste_con_ci || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 });
+      const dIni = formatLaborDayAsDate(es, dm);
+      const dFin = formatLaborDayAsDate(ef, dm);
+      banner.innerHTML = `<strong>${escapeHtml(el.codigo_elemento || "")}</strong> · ${escapeHtml((el.nombre_tarea || "").slice(0, 56))} — `
+        + `<span>ES d${es} (${escapeHtml(dIni)}) → EF d${ef} (${escapeHtml(dFin)})</span> · `
+        + `<strong>${el.duracion_dias ?? 0} d</strong> · <span>${escapeHtml(estado)}</span> · `
+        + `<span>${bacStr} €</span> · <span>Cond: ${escapeHtml(gov)}</span> · <span>Pred: ${escapeHtml(preds)}</span>`;
+    }
+
+    function renderProposalGantt() {
+      const wrap = document.getElementById("propGanttWrap");
+      if (!wrap) return;
+      if (!propState.summary || propState.elements.length === 0) {
+        wrap.innerHTML = "<div class='gantt-wrap' style='padding:18px;text-align:center;color:var(--muted);font-size:0.82rem;'>Sin propuesta cargada. Genera o selecciona una propuesta para ver el Mini-Gantt CPM.</div>";
+        return;
+      }
+      const rows = getFilteredProposalElements().slice();
+      if (rows.length === 0) {
+        wrap.innerHTML = "<div class='gantt-wrap' style='padding:18px;text-align:center;color:var(--muted);font-size:0.82rem;'>Ningún Elemento de Ejecución coincide con los filtros actuales.</div>";
+        return;
+      }
+      const sortMode = (document.getElementById("ganttSortOrder") || {}).value || "orden";
+      if (sortMode === "es") {
+        rows.sort((a, b) => (Number(a.es_dias || 0) - Number(b.es_dias || 0)) || (Number(a.orden || 0) - Number(b.orden || 0)));
+      } else {
+        rows.sort((a, b) => Number(a.orden || 0) - Number(b.orden || 0));
+      }
+
+      const showSlack = !!(document.getElementById("ganttShowSlack") && document.getElementById("ganttShowSlack").checked);
+      const zoom = Number((document.getElementById("ganttZoom") || {}).value || 1) || 1;
+      const dm = _getProposalDm();
+
+      const knownLower = new Map();
+      const predSetByCode = new Map();
+      const succSetByCode = new Map();
+      propState.ganttByCode = {};
+      for (const el of propState.elements) {
+        const cc = String(el.codigo_elemento || "");
+        knownLower.set(cc.toLowerCase(), cc);
+        propState.ganttByCode[cc] = el;
+      }
+      for (const el of propState.elements) {
+        const cc = String(el.codigo_elemento || "");
+        const pSet = new Set();
+        for (const rawP of (el.predecesoras_internas || [])) {
+          const base = _extractPredBaseCode(rawP, knownLower);
+          if (base && base !== cc) {
+            pSet.add(base);
+            if (!succSetByCode.has(base)) succSetByCode.set(base, new Set());
+            succSetByCode.get(base).add(cc);
+          }
+        }
+        predSetByCode.set(cc, pSet);
+      }
+
+      const selCode = propState.selectedCode || "";
+      const selPreds = selCode ? (predSetByCode.get(selCode) || new Set()) : new Set();
+      const selSuccs = selCode ? (succSetByCode.get(selCode) || new Set()) : new Set();
+
+      let maxDay = Number(propState.summary.duracion_estimada_red_dias || 0);
+      for (const el of rows) {
+        const ef = Number(el.ef_dias ?? (Number(el.es_dias || 0) + Number(el.duracion_dias || 0)));
+        const lf = showSlack ? ef + Math.max(0, Number(el.holgura_total_dias || 0)) : ef;
+        if (ef > maxDay) maxDay = ef;
+        if (lf > maxDay) maxDay = lf;
+      }
+      const totalDur = Math.max(dm, maxDay);
+      const nMonths = Math.max(1, Math.ceil(totalDur / dm));
+      const trackPx = Math.round(Math.max(580, nMonths * 66) * zoom);
+      const pxPerDay = trackPx / totalDur;
+
+      let tickHtml = "";
+      let gridlineHtml = "";
+      const stepMonths = (trackPx / nMonths) < 52 ? Math.ceil(52 / (trackPx / nMonths)) : 1;
+      for (let m = 0; m < nMonths; m++) {
+        const x = Math.round(m * dm * pxPerDay);
+        gridlineHtml += `<div class='gantt-gridline' style='left:${x}px;'></div>`;
+        if (m % stepMonths === 0) {
+          const lbl = formatMonthLabel(m + 1, dm);
+          tickHtml += `<div class='gantt-tick' style='left:${x}px;'>${escapeHtml(lbl)}<br/><span style='opacity:0.65;'>d${Math.round(m * dm)}</span></div>`;
+        }
+      }
+
+      let rowsHtml = "";
+      for (const el of rows) {
+        const c = String(el.codigo_elemento || "");
+        const cEsc = escapeHtml(c);
+        const es = Math.max(0, Number(el.es_dias || 0));
+        const dur = Math.max(0, Number(el.duracion_dias || 0));
+        const ef = Math.max(es, Number(el.ef_dias ?? (es + dur)));
+        const slack = Math.max(0, Number(el.holgura_total_dias || 0));
+        const hasAlert = Array.isArray(el.alertas) && el.alertas.length > 0;
+        const barLeft = Math.round(es * pxPerDay);
+        const barWidth = Math.max(6, Math.round((ef - es) * pxPerDay));
+        const barCls = (el.es_loe ? "loe" : (el.critica ? "critical" : "normal")) + (hasAlert ? " has-alert" : "");
+        const rowCls = (c === selCode ? " selected" : "")
+          + (selPreds.has(c) ? " pred-rel" : "")
+          + (selSuccs.has(c) ? " succ-rel" : "");
+        let slackHtml = "";
+        if (showSlack && !el.es_loe && !el.critica && slack > 0.05) {
+          const slLeft = barLeft + barWidth;
+          const slWidth = Math.max(3, Math.round(slack * pxPerDay));
+          slackHtml = `<div class='gantt-slack' style='left:${slLeft}px;width:${slWidth}px;' title='Holgura total: +${slack} d'></div>`;
+        }
+        const barLabel = barWidth >= 34 ? `${dur}d` : (el.es_loe && barWidth >= 22 ? "LOE" : "");
+        const badge = el.es_loe ? "<span class='badge-loe'>LOE</span>" : (el.critica ? "<span class='badge-crit'>🔥</span>" : "");
+        const alertDot = hasAlert ? `<span class='alert-pill'>${el.alertas.length}</span>` : "";
+        rowsHtml += `<div class='gantt-row${rowCls}' onclick="inspectElement('${cEsc}')" onmouseenter="updateGanttHover('${cEsc}')">
+          <div class='gantt-label-col' title='${cEsc} — ${escapeHtml(el.nombre_tarea || "")}'>
+            <div class='gantt-label-title'><strong>${cEsc}</strong>${badge}${alertDot} ${escapeHtml(el.nombre_tarea || "")}</div>
+            <div class='gantt-label-meta'>${dur} d · ES d${es} → EF d${ef}${slack > 0 && !el.es_loe ? ` · H+${slack}d` : ""}</div>
+          </div>
+          <div class='gantt-track-col' style='width:${trackPx}px;'>
+            ${gridlineHtml}
+            ${slackHtml}
+            <div class='gantt-bar ${barCls}' style='left:${barLeft}px;width:${barWidth}px;'>${escapeHtml(barLabel)}</div>
+          </div>
+        </div>`;
+      }
+
+      const initHint = selCode && propState.ganttByCode[selCode]
+        ? `Seleccionado: <strong>${escapeHtml(selCode)}</strong> (borde ámbar = predecesoras, borde verde = sucesoras). Pulsa cualquier barra para editar.`
+        : "Pasa el ratón por una barra para ver fechas/holguras CPM o pulsa para abrir y editar el EE en el panel derecho.";
+
+      wrap.innerHTML = `<div class='gantt-wrap'>
+        <div class='gantt-legend'>
+          <span><i class='gantt-swatch' style='background:#ef4444;'></i>Ruta crítica</span>
+          <span><i class='gantt-swatch' style='background:#0ea5e9;'></i>Con holgura</span>
+          <span><i class='gantt-swatch' style='background:rgba(56,189,248,0.22);border:1px dashed #7dd3fc;'></i>Holgura total</span>
+          <span><i class='gantt-swatch' style='background:#7c3aed;border:1px dashed #c4b5fd;'></i>LOE / Hamaca</span>
+          <span><i class='gantt-swatch' style='background:#f59e0b;'></i>Predecesora directa</span>
+          <span><i class='gantt-swatch' style='background:#22c55e;'></i>Sucesora directa</span>
+          <span style='flex:1;'></span>
+          <span><strong>${rows.length}</strong> EE · Horizonte ${Math.round(totalDur * 10) / 10} d (${nMonths} meses)</span>
+        </div>
+        <div id='ganttHoverBanner' class='gantt-hover-banner'>${initHint}</div>
+        <div class='gantt-scroll'>
+          <div class='gantt-grid'>
+            <div class='gantt-header-row'>
+              <div class='gantt-label-col'>Elemento de Ejecución (clic edita)</div>
+              <div class='gantt-track-col' style='width:${trackPx}px;'>${tickHtml}</div>
+            </div>
+            ${rowsHtml}
+          </div>
+        </div>
+      </div>`;
+      if (selCode && propState.ganttByCode[selCode]) {
+        updateGanttHover(selCode);
+      }
+    }
+
+    function toggleScurveFilterScope(checked) {
+      propState.scurveFilterScope = !!checked;
+      renderProposalSCurve();
+    }
+
+    function _computeClientSCurve(elements, dm) {
+      if (!elements || elements.length === 0) {
+        return { dias_laborables_mes: dm, total_meses: 0, bac_total_con_ci: 0, coste_promedio_mensual: 0, mes_pico: 0, coste_pico_mensual: 0, ratio_pico_promedio: 0, alerta_concentracion_flujo: false, aviso_flujo_caja: null, serie_mensual: [] };
+      }
+      let maxEf = 0;
+      for (const el of elements) {
+        const es = Math.max(0, Number(el.es_dias || 0));
+        const ef = Math.max(es, Number(el.ef_dias ?? (es + Number(el.duracion_dias || 0))));
+        if (ef > maxEf) maxEf = ef;
+      }
+      const nM = Math.max(1, Math.ceil(Math.max(maxEf, 0.01) / dm));
+      const bBac = new Array(nM).fill(0);
+      const bLoe = new Array(nM).fill(0);
+      const bAct = new Array(nM).fill(0);
+      let totBac = 0;
+      for (const el of elements) {
+        const es = Math.max(0, Number(el.es_dias || 0));
+        const ef = Math.max(es, Number(el.ef_dias ?? (es + Number(el.duracion_dias || 0))));
+        const span = Math.max(0, ef - es);
+        const bac = Number(el.bac_coste_con_ci || 0);
+        const isLoe = !!el.es_loe;
+        totBac += bac;
+        if (span <= 1e-9) {
+          const idx = Math.min(nM - 1, Math.max(0, Math.floor(es / dm)));
+          bBac[idx] += bac;
+          if (isLoe) bLoe[idx] += bac;
+          bAct[idx] += 1;
+          continue;
+        }
+        for (let m = 0; m < nM; m++) {
+          const lo = m * dm;
+          const hi = (m + 1) * dm;
+          const ov = Math.max(0, Math.min(hi, ef) - Math.max(lo, es));
+          if (ov > 1e-9) {
+            const frac = ov / span;
+            bBac[m] += bac * frac;
+            if (isLoe) bLoe[m] += bac * frac;
+            bAct[m] += 1;
+          }
+        }
+      }
+      const avgB = nM > 0 ? totBac / nM : 0;
+      let peakIdx = 0;
+      for (let m = 1; m < nM; m++) {
+        if (bBac[m] > bBac[peakIdx]) peakIdx = m;
+      }
+      const peakCost = bBac[peakIdx] || 0;
+      const ratio = avgB > 0 ? Math.round((peakCost / avgB) * 100) / 100 : 0;
+      const alerta = nM >= 6 && ratio > 2.5;
+      let acc = 0;
+      const serie = [];
+      for (let m = 0; m < nM; m++) {
+        acc += bBac[m];
+        const mNum = m + 1;
+        serie.push({
+          mes: mNum,
+          dia_inicio: Math.round(m * dm * 10) / 10,
+          dia_fin: Math.round(Math.min(Math.max(maxEf, 0), (m + 1) * dm) * 10) / 10,
+          coste_mensual: Math.round(bBac[m] * 100) / 100,
+          coste_productivo_mensual: Math.round(Math.max(0, bBac[m] - bLoe[m]) * 100) / 100,
+          coste_loe_mensual: Math.round(bLoe[m] * 100) / 100,
+          porcentaje_mensual: totBac > 0 ? Math.round((100 * bBac[m] / totBac) * 100) / 100 : 0,
+          coste_acumulado: Math.round((mNum === nM ? totBac : acc) * 100) / 100,
+          acumulado_pct: totBac > 0 ? (mNum === nM ? 100.0 : Math.round((100 * acc / totBac) * 100) / 100) : 0,
+          elementos_activos: bAct[m],
+        });
+      }
+      return {
+        dias_laborables_mes: dm,
+        total_meses: nM,
+        duracion_red_dias: Math.round(maxEf * 100) / 100,
+        bac_total_con_ci: Math.round(totBac * 100) / 100,
+        coste_promedio_mensual: Math.round(avgB * 100) / 100,
+        mes_pico: peakIdx + 1,
+        coste_pico_mensual: Math.round(peakCost * 100) / 100,
+        ratio_pico_promedio: ratio,
+        alerta_concentracion_flujo: alerta,
+        aviso_flujo_caja: alerta ? `Pico mensual en Mes ${peakIdx + 1} (${ratio.toFixed(2)}x el promedio): revisar escalonado de frentes.` : null,
+        serie_mensual: serie,
+      };
+    }
+
+    function _getActiveSCurveData() {
+      const dm = _getProposalDm();
+      const useFiltered = !!propState.scurveFilterScope;
+      if (useFiltered) {
+        return { data: _computeClientSCurve(getFilteredProposalElements(), dm), filtered: true };
+      }
+      const auth = propState.summary && propState.summary.curva_s;
+      if (auth && Array.isArray(auth.serie_mensual)) {
+        return { data: auth, filtered: false };
+      }
+      return { data: _computeClientSCurve(propState.elements, dm), filtered: false };
+    }
+
+    function updateScurveHover(mesNum) {
+      const banner = document.getElementById("scurveHoverBanner");
+      if (!banner) return;
+      const m = propState.scurveByMonth[String(mesNum)];
+      if (!m) return;
+      const dm = _getProposalDm();
+      const lbl = formatMonthLabel(m.mes, dm);
+      const eurM = Number(m.coste_mensual || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 });
+      const eurAcc = Number(m.coste_acumulado || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 });
+      const loeTxt = Number(m.coste_loe_mensual || 0) > 0
+        ? ` (incl. LOE: ${Number(m.coste_loe_mensual).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €)`
+        : "";
+      banner.innerHTML = `<strong>${escapeHtml(lbl)}</strong> · d${m.dia_inicio}–d${m.dia_fin} — `
+        + `Producción: <strong>${eurM} €</strong> (${Number(m.porcentaje_mensual || 0).toFixed(1)}%)${escapeHtml(loeTxt)} · `
+        + `Acumulado: <strong>${eurAcc} € (${Number(m.acumulado_pct || 0).toFixed(1)}%)</strong> · `
+        + `<strong>${m.elementos_activos ?? 0}</strong> EE activos`;
+    }
+
+    function renderProposalSCurve() {
+      const wrap = document.getElementById("propSCurveWrap");
+      if (!wrap) return;
+      if (!propState.summary || propState.elements.length === 0) {
+        wrap.innerHTML = "<div class='scurve-wrap' style='padding:18px;text-align:center;color:var(--muted);font-size:0.82rem;'>Sin propuesta cargada. Genera o selecciona una propuesta para ver la Curva S mensual.</div>";
+        return;
+      }
+      const { data: cs, filtered } = _getActiveSCurveData();
+      const serie = Array.isArray(cs.serie_mensual) ? cs.serie_mensual : [];
+      if (serie.length === 0) {
+        wrap.innerHTML = "<div class='scurve-wrap' style='padding:18px;text-align:center;color:var(--muted);font-size:0.82rem;'>No hay elementos visibles para calcular la Curva S.</div>";
+        return;
+      }
+      const dm = Number(cs.dias_laborables_mes || _getProposalDm());
+      propState.scurveByMonth = {};
+      for (const s of serie) propState.scurveByMonth[String(s.mes)] = s;
+
+      const W = 760, H = 290, ML = 68, MR = 52, MT = 22, MB = 42;
+      const PW = W - ML - MR;
+      const PH = H - MT - MB;
+      const maxMonthCost = Math.max(1, ...serie.map(s => Number(s.coste_mensual || 0)), Number(cs.coste_promedio_mensual || 0));
+      const yScaleMax = maxMonthCost * 1.15;
+      const nM = serie.length;
+      const slotW = PW / nM;
+      const barW = Math.max(4, Math.min(44, slotW * 0.66));
+
+      let gridSvg = "";
+      for (let i = 0; i <= 4; i++) {
+        const frac = i / 4;
+        const y = MT + PH - frac * PH;
+        const valLeft = (yScaleMax * frac);
+        const leftLbl = valLeft >= 1e6 ? `${(valLeft / 1e6).toFixed(1)}M` : (valLeft >= 1e3 ? `${Math.round(valLeft / 1e3)}k` : `${Math.round(valLeft)}`);
+        const rightLbl = `${Math.round(frac * 100)}%`;
+        gridSvg += `<line x1='${ML}' y1='${y.toFixed(1)}' x2='${W - MR}' y2='${y.toFixed(1)}' stroke='rgba(148,163,184,0.16)' stroke-width='1' />`;
+        gridSvg += `<text x='${ML - 8}' y='${(y + 3.5).toFixed(1)}' fill='#94a3b8' font-size='10' text-anchor='end'>${leftLbl} €</text>`;
+        gridSvg += `<text x='${W - MR + 8}' y='${(y + 3.5).toFixed(1)}' fill='#6ee7b7' font-size='10' text-anchor='start'>${rightLbl}</text>`;
+      }
+
+      const avgVal = Number(cs.coste_promedio_mensual || 0);
+      const yAvg = MT + PH - (avgVal / yScaleMax) * PH;
+      const avgLineSvg = avgVal > 0
+        ? `<line x1='${ML}' y1='${yAvg.toFixed(1)}' x2='${W - MR}' y2='${yAvg.toFixed(1)}' stroke='#38bdf8' stroke-width='1.2' stroke-dasharray='5,4' opacity='0.85' />
+           <text x='${ML + 4}' y='${Math.max(MT + 10, yAvg - 4).toFixed(1)}' fill='#7dd3fc' font-size='9.5'>Media: ${Math.round(avgVal).toLocaleString("es-ES")} €/mes</text>`
+        : "";
+
+      let barsSvg = "";
+      let labelsSvg = "";
+      const pts = [];
+      const xStepLbl = nM > 14 ? Math.ceil(nM / 12) : 1;
+
+      for (let i = 0; i < nM; i++) {
+        const s = serie[i];
+        const cx = ML + (i + 0.5) * slotW;
+        const bx = cx - barW / 2;
+        const costTot = Number(s.coste_mensual || 0);
+        const costLoe = Math.min(costTot, Number(s.coste_loe_mensual || 0));
+        const costProd = Math.max(0, costTot - costLoe);
+        const hTot = (costTot / yScaleMax) * PH;
+        const hLoe = (costLoe / yScaleMax) * PH;
+        const hProd = Math.max(0, hTot - hLoe);
+        const yTopProd = MT + PH - hProd;
+        const yTopLoe = MT + PH - hTot;
+        const isPeak = s.mes === cs.mes_pico;
+        const prodColor = isPeak ? "#f59e0b" : "#0ea5e9";
+
+        barsSvg += `<rect x='${bx.toFixed(1)}' y='${yTopProd.toFixed(1)}' width='${barW.toFixed(1)}' height='${hProd.toFixed(1)}' rx='2' fill='${prodColor}' opacity='0.88' onmouseenter='updateScurveHover(${s.mes})' style='cursor:pointer;' />`;
+        if (costLoe > 0 && hLoe >= 0.8) {
+          barsSvg += `<rect x='${bx.toFixed(1)}' y='${yTopLoe.toFixed(1)}' width='${barW.toFixed(1)}' height='${hLoe.toFixed(1)}' rx='1' fill='#8b5cf6' opacity='0.9' onmouseenter='updateScurveHover(${s.mes})' style='cursor:pointer;' />`;
+        }
+        // Área interactiva transparente por mes
+        barsSvg += `<rect x='${(ML + i * slotW).toFixed(1)}' y='${MT}' width='${slotW.toFixed(1)}' height='${PH}' fill='transparent' onmouseenter='updateScurveHover(${s.mes})' style='cursor:pointer;' />`;
+
+        const pctAcc = Math.max(0, Math.min(100, Number(s.acumulado_pct || 0)));
+        const py = MT + PH - (pctAcc / 100) * PH;
+        pts.push({ x: cx, y: py, mes: s.mes });
+
+        if (i % xStepLbl === 0 || i === nM - 1) {
+          labelsSvg += `<text x='${cx.toFixed(1)}' y='${H - MB + 16}' fill='#94a3b8' font-size='9.5' text-anchor='middle'>M${s.mes}</text>`;
+        }
+      }
+
+      const linePoints = pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+      const areaPath = pts.length > 0
+        ? `M ${pts[0].x.toFixed(1)},${(MT + PH).toFixed(1)} L ${pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" L ")} L ${pts[pts.length - 1].x.toFixed(1)},${(MT + PH).toFixed(1)} Z`
+        : "";
+      const dotsSvg = pts.map(p => `<circle cx='${p.x.toFixed(1)}' cy='${p.y.toFixed(1)}' r='3.5' fill='#10b981' stroke='#0b1220' stroke-width='1.5' onmouseenter='updateScurveHover(${p.mes})' style='cursor:pointer;' />`).join("");
+
+      const ratioVal = Number(cs.ratio_pico_promedio || 0);
+      const ratioColor = cs.alerta_concentracion_flujo ? "#fbbf24" : "#4ade80";
+      const ratioHint = cs.alerta_concentracion_flujo ? "⚠️ Pico alto (>2,5×)" : "OK";
+      const avisoHtml = cs.aviso_flujo_caja
+        ? `<div style='padding:5px 9px;background:#271f0f;border:1px solid #78350f;border-radius:6px;font-size:0.74rem;color:#fde68a;margin-bottom:8px;'>⚠️ ${escapeHtml(cs.aviso_flujo_caja)}</div>`
+        : "";
+
+      const tblRows = serie.map(s => {
+        const lbl = formatMonthLabel(s.mes, dm);
+        const peakMark = s.mes === cs.mes_pico ? " <span class='alert-pill'>PICO</span>" : "";
+        const pctAcc = Math.max(0, Math.min(100, Number(s.acumulado_pct || 0)));
+        return `<tr onmouseenter='updateScurveHover(${s.mes})'>
+          <td><strong>${escapeHtml(lbl)}</strong>${peakMark}</td>
+          <td style='color:var(--muted);'>d${s.dia_inicio}–${s.dia_fin}</td>
+          <td>${s.elementos_activos ?? 0}</td>
+          <td>${Number(s.coste_mensual || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</td>
+          <td>${Number(s.porcentaje_mensual || 0).toFixed(1)}%</td>
+          <td>${Number(s.coste_acumulado || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</td>
+          <td style='white-space:nowrap;'>${pctAcc.toFixed(1)}%<span class='scurve-prog-track'><div class='scurve-prog-fill' style='width:${pctAcc.toFixed(1)}%;'></div></span></td>
+        </tr>`;
+      }).join("");
+
+      const scopeChk = propState.scurveFilterScope ? "checked" : "";
+      wrap.innerHTML = `<div class='scurve-wrap'>
+        <div class='scurve-header'>
+          <h4>📈 Curva S Mensual e Histograma de Producción (${filtered ? "subconjunto filtrado" : "propuesta completa"})</h4>
+          <label style='font-size:0.74rem;color:var(--muted);display:inline-flex;align-items:center;gap:4px;cursor:pointer;'>
+            <input id='scurveFilterScope' type='checkbox' ${scopeChk} onchange='toggleScurveFilterScope(this.checked)' /> Aplicar filtros actuales a Curva S
+          </label>
+        </div>
+        <div class='scurve-kpis'>
+          <div class='scurve-kpi'><div class='lbl'>Horizonte</div><div class='val'>${cs.total_meses} meses (${cs.duracion_red_dias ?? 0} d)</div></div>
+          <div class='scurve-kpi'><div class='lbl'>BAC Planificado</div><div class='val'>${Number(cs.bac_total_con_ci || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €</div></div>
+          <div class='scurve-kpi'><div class='lbl'>Media Mensual</div><div class='val'>${Number(cs.coste_promedio_mensual || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €/mes</div></div>
+          <div class='scurve-kpi'><div class='lbl'>Mes Pico · Ratio</div><div class='val' style='color:${ratioColor};'>M${cs.mes_pico}: ${Number(cs.coste_pico_mensual || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} € · ${ratioVal.toFixed(2)}× (${ratioHint})</div></div>
+        </div>
+        ${avisoHtml}
+        <div id='scurveHoverBanner' class='scurve-hover-banner'>Pasa el ratón por cualquier mes del gráfico o de la tabla para ver el desglose de producción y acumulado.</div>
+        <div class='scurve-chart-box'>
+          <svg viewBox='0 0 ${W} ${H}' role='img' aria-label='Curva S mensual e histograma'>
+            ${gridSvg}
+            <path d='${areaPath}' fill='rgba(16,185,129,0.12)' />
+            ${barsSvg}
+            ${avgLineSvg}
+            <polyline fill='none' stroke='#10b981' stroke-width='2.4' points='${linePoints}' />
+            ${dotsSvg}
+            ${labelsSvg}
+            <text x='${ML}' y='13' fill='#94a3b8' font-size='9.5'>Barras: EUR/mes (ámbar = pico, violeta = LOE) · Línea: % acumulado Curva S</text>
+          </svg>
+        </div>
+        <div style='max-height:240px;overflow:auto;'>
+          <table class='prop-table'>
+            <thead><tr><th>Mes</th><th>Días lab.</th><th>EE activos</th><th>Producción</th><th>% mes</th><th>Acumulado</th><th>% Acum.</th></tr></thead>
+            <tbody>${tblRows}</tbody>
+          </table>
+        </div>
+      </div>`;
+    }
+
+    function exportProposalScheduleCsv() {
+      if (!propState.summary || propState.elements.length === 0) {
+        setPropStatus("No hay propuesta cargada para exportar.", "warn");
+        return;
+      }
+      const csvCell = (val) => {
+        const s = String(val ?? "").replace(/"/g, '""');
+        return `"${s}"`;
+      };
+      const csvNum = (val) => {
+        const n = Number(val ?? 0);
+        return Number.isNaN(n) ? "" : String(n).replace(".", ",");
+      };
+      const dm = _getProposalDm();
+      const lines = [];
+      lines.push(csvCell(`PROPUESTA ${propState.summary.propuesta_id} v${propState.summary.version} - CRONOGRAMA CPM`));
+      lines.push(["Codigo", "Capitulo", "Nombre", "Relacion", "Duracion_d", "ES_d", "EF_d", "Inicio_est", "Fin_est", "Holgura_d", "Critica", "LOE", "BAC_EUR", "Predecesoras"].map(csvCell).join(";"));
+      for (const el of propState.elements) {
+        const es = Number(el.es_dias || 0);
+        const ef = Number(el.ef_dias ?? (es + Number(el.duracion_dias || 0)));
+        lines.push([
+          csvCell(el.codigo_elemento || ""),
+          csvCell(el.capitulo_origen_wbs || el.capitulo_padre_wbs || ""),
+          csvCell(el.nombre_tarea || ""),
+          csvCell(el.relacion_interna || ""),
+          csvNum(el.duracion_dias || 0),
+          csvNum(es),
+          csvNum(ef),
+          csvCell(formatLaborDayAsDate(es, dm)),
+          csvCell(formatLaborDayAsDate(ef, dm)),
+          csvNum(el.holgura_total_dias || 0),
+          csvCell(el.critica && !el.es_loe ? "SI" : "NO"),
+          csvCell(el.es_loe ? "SI" : "NO"),
+          csvNum(el.bac_coste_con_ci || 0),
+          csvCell((el.predecesoras_internas || []).join(", ")),
+        ].join(";"));
+      }
+      lines.push("");
+      lines.push(csvCell("CURVA S MENSUAL"));
+      lines.push(["Mes", "Etiqueta", "Dia_Inicio", "Dia_Fin", "EE_Activos", "Produccion_Mensual_EUR", "LOE_EUR", "Pct_Mensual", "Acumulado_EUR", "Pct_Acumulado"].map(csvCell).join(";"));
+      const cs = _getActiveSCurveData().data;
+      for (const s of (cs.serie_mensual || [])) {
+        lines.push([
+          String(s.mes),
+          csvCell(formatMonthLabel(s.mes, dm)),
+          csvNum(s.dia_inicio),
+          csvNum(s.dia_fin),
+          String(s.elementos_activos ?? 0),
+          csvNum(s.coste_mensual),
+          csvNum(s.coste_loe_mensual || 0),
+          csvNum(s.porcentaje_mensual),
+          csvNum(s.coste_acumulado),
+          csvNum(s.acumulado_pct),
+        ].join(";"));
+      }
+      const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${propState.summary.propuesta_id || "propuesta"}_v${propState.summary.version || 1}_cronograma_curva_s.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setPropStatus("CSV exportado con cronograma CPM y Curva S mensual.", "ok");
+    }
+
     async function inspectElement(code) {
       if (!propState.activeId) return;
       propState.selectedCode = code;
-      renderProposalTable();
+      renderProposalWorkspace();
       const out = await callMcpTool("consultar_propuesta_elementos", {
         propuesta_id: propState.activeId,
         codigo_elemento: code,
@@ -2589,6 +3529,16 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
 
       const predsStr = (el.predecesoras_internas || []).join(", ");
       const succsStr = (just.sucesoras_internas || []).join(", ") || "Ninguna";
+      const cpm = data.cpm || {};
+      const dm = _getProposalDm();
+      const cpmEs = Number(cpm.es_dias ?? 0);
+      const cpmEf = Number(cpm.ef_dias ?? (cpmEs + Number(el.duracion_dias || 0)));
+      const cpmSlack = Number(cpm.holgura_total_dias ?? 0);
+      const cpmBadge = cpm.es_loe
+        ? "<span class='badge-loe'>LOE</span>"
+        : (cpm.critica
+            ? "<span class='badge-crit'>🔥 Ruta Crítica</span>"
+            : `<span class='badge-slack'>Holgura +${cpmSlack} d</span>`);
       const asigsByOrd = {};
       for (const a of (ov.asignaciones_partidas || [])) {
         if (a.orden != null) asigsByOrd[String(a.orden)] = a;
@@ -2615,7 +3565,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       pane.innerHTML = `
         <div class='prop-box'>
           <div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>
-            <h3>${cEsc} · ${escapeHtml(el.nombre_tarea || "")}</h3>
+            <h3>${cEsc} · ${escapeHtml(el.nombre_tarea || "")}${cpmBadge}</h3>
             <button class='mini-btn' onclick="questionElementInChat('${cEsc}')">💬 Cuestionar en Chat</button>
           </div>
           <p style='font-size:0.79rem;color:#cbd5e1;margin:4px 0;'>${escapeHtml(just.justificacion_texto || "")}</p>
@@ -2623,6 +3573,9 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
             Contrafactual → <strong>Paralelo (MAX):</strong> ${just.duracion_si_paralelo_dias ?? 0}d ·
             <strong>Secuencial (SUM):</strong> ${just.duracion_si_secuencial_dias ?? 0}d ·
             <strong>Sucesoras:</strong> ${escapeHtml(succsStr)}
+          </p>
+          <p style='font-size:0.75rem;color:#93c5fd;margin:3px 0 0;'>
+            CPM → ES d${cpmEs} (${escapeHtml(formatLaborDayAsDate(cpmEs, dm))}) → EF d${cpmEf} (${escapeHtml(formatLaborDayAsDate(cpmEf, dm))})
           </p>
         </div>
 
@@ -2977,6 +3930,11 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       if (!propState.activeId) {
         setPropStatus("Genera primero una propuesta antes de volcar a MS Project.", "warn");
         return;
+      }
+      const dumpDateEl = document.getElementById("dumpFechaInicio");
+      const refDateEl = document.getElementById("propRefStartDate");
+      if (dumpDateEl && !dumpDateEl.value.trim() && refDateEl && /^\d{4}-\d{2}-\d{2}$/.test(String(refDateEl.value || "").trim())) {
+        dumpDateEl.value = refDateEl.value.trim();
       }
       document.getElementById("dumpResultMsg").innerHTML = "";
       document.getElementById("dumpModal").classList.add("open");

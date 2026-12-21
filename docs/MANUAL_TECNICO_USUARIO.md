@@ -154,6 +154,16 @@ Si existen hallazgos, aparecerá el banner desplegable **Cuestionamientos detect
 ![Pestaña Propuesta BC3 a EE con detalle e inspección ingenieril](img/02_propuesta_bc3_tabla.png)
 *Figura 2. Pestaña `Propuesta BC3 → EE` sobre el capítulo `02.02.01` (Puente sobre el río Dílar): KPIs, alertas de concentración de coste, tabla filtrable y panel de detalle con contrafactual `MAX 41.71d` vs `SUM 51.18d`.*
 
+#### Vistas interactivas: Mini-Gantt CPM y Curva S Mensual (100 % offline)
+
+Sobre el panel izquierdo de **`Propuesta BC3 → EE`** dispones de un conmutador de vistas que se recalcula automáticamente en cada edición o `↩️ Deshacer` (tanto con `Ing.` activado como desactivado):
+
+- **`📋 Tabla EE`**: listado editable de Elementos de Ejecución con insignias `🔥` (ruta crítica) y `LOE` (hamaca transversal).
+- **`📊 Mini-Gantt CPM`**: cronograma horizontal con barras rojas (ruta crítica, holgura `0 d`), azules (con cola discontinua de **`📏 Holguras`**), violetas discontinuas (`LOE`), resaltado de predecesoras directas (ámbar) y sucesoras directas (verde) al seleccionar un EE, selector de orden (`Orden EDT` / `Orden Inicio (ES)`) y `Zoom 100% / 160% / 240%`. Al hacer clic en cualquier barra se abre el panel derecho de edición con su badge CPM (`ES → EF`).
+- **`📈 Curva S Mensual`**: gráfico SVG dual (barras de producción `EUR/mes` con el mes pico en ámbar y tramo `LOE` en violeta + línea media discontinua + curva acumulada `0% → 100%` en verde esmeralda), tabla mensual con barras de progreso y opción **`Aplicar filtros actuales a Curva S`**.
+- **`🪟 Gantt + Curva S`**: vista combinada para analizar simultáneamente holguras, ruta crítica y picos de flujo de caja (`>2,5×` promedio).
+- **Controles compartidos**: filtro **`🔥 Solo críticas`**, selector de fecha de inicio de referencia **`📅`** (que además pre-rellena `Fecha inicio` en el modal de volcado HITL) y botón **`📥 CSV`** (descarga BOM UTF-8 separada por `;` lista para Excel con cronograma CPM y Curva S mensual).
+
 ---
 
 ### Paso 3 — Editar la propuesta antes de volcar
@@ -406,7 +416,7 @@ Ejemplo mínimo válido de estructura `.bc3`:
 | Bloque | Recordatorio clave |
 | :--- | :--- |
 | **1. Arranque diario** | Abrir `.mpp` en MS Project → ejecutar `Iniciar_Chat_MSProject.bat` (mismos privilegios) → `http://127.0.0.1:8765`. Tras `git pull origin main`, cerrar y reabrir el `.bat`. |
-| **2. Flujo BC3 → Project** | Pestaña **Propuesta BC3 → EE** → `📂 Subir .bc3` → `subcapitulos_y_lotes` + `constructiva` + `Ing.` → `⚡ Generar Propuesta` → revisar KPIs/alertas/`🔎 Detalle` → editar → `🚀 Volcar a MS Project...` (HITL). |
+| **2. Flujo BC3 → Project** | Pestaña **Propuesta BC3 → EE** → `📂 Subir .bc3` → `subcapitulos_y_lotes` + `constructiva` + `Ing.` → `⚡ Generar Propuesta` → revisar KPIs/alertas, **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`**, `🔎 Detalle` → editar / `📥 CSV` → `🚀 Volcar a MS Project...` (HITL). |
 | **3. Vínculos y fechas** | `EE-01:FC`, `EE-01:FC+7d` (curado), `EE-02:CC+3d`, `EE-03:FF`, `EE-04:CF`, `EE-05:FC-2d`. Fechas siempre en ISO `AAAA-MM-DD`. |
 | **4. Las 5 alertas** | `cobertura_parcial` (alta) · `duracion_elevada` (media, >44 d) · `concentracion_coste` (media, >15 % BAC) · `fallback_produccion_eur` (baja) · `hamacas_loe` (info). |
 | **5. Seguridad** | Sin clic en **Confirmar**, MS Project no se modifica. Regla 1 bloquea >15 tareas 1:1. Duplicados se editan por `#orden`. Asignar equipo requiere `tarea_id`/nombre. Un solo `Ctrl+Z` revierte un volcado en MS Project. |
