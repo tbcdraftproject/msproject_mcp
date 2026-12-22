@@ -75,16 +75,16 @@ Si la ventana de la aplicación estaba abierta, ciérrala antes de volver a inic
 
 ## 3. Las 3 pestañas de la aplicación
 
-En la parte superior verás el estado del servidor (badge **`MCP listo (26 tools · 7 res)`**), el botón **`🩺 Diagnóstico`** (verificación en 1 clic de MS Project COM, privilegios Administrador, clave Gemini, Excel/`formualizer` y almacén `.bc3`) y tres pestañas:
+En la parte superior verás el estado del servidor (badge **`MCP listo (26 tools · 7 res)`**), el botón **`🩺 Diagnóstico`** (chequeo pasivo en 1 clic de MS Project COM sin lanzar procesos huérfanos, detección de conflicto de privilegios Administrador `0x80080005`, clave Gemini `.env`, Excel/`formualizer`, almacén `.bc3`/propuestas y dependencias Python) y tres pestañas:
 
 | Pestaña | Para qué sirve |
 | :--- | :--- |
 | **`💬 Chat en Lenguaje Natural`** | Conversar con Gemini para analizar el proyecto, cuestionar una propuesta, pedir informes o preparar cambios en MS Project. Incluye **Acciones rápidas** (chips clicables), historial de sesión, botón **`Nueva conversación`** y el interruptor **`🔊 Verborrear LLM`** (activo por defecto: muestra en tiempo real qué está pensando la IA, qué herramientas MCP ejecuta y cuánto tarda). Cada operación de escritura genera una tarjeta **HITL** con resumen legible, botones **Confirmar y aplicar en MS Project** / **Cancelar** y detalle JSON desplegable. |
-| **`📋 Propuesta BC3 → EE`** | Entorno interactivo de trabajo para subir un `.bc3` (o elegir una hoja Excel), generar una propuesta de Elementos de Ejecución sin tocar MS Project, revisar sus KPIs y alertas, gestionar **`👷 Recursos y Tarifas`** (APU `.bc3` + banco de cuadrillas, tarifas, capacidades y nivelación), lanzar **`🤖 Auditar propuesta`** (DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic), editar partidas/duraciones/dependencias y volcar el resultado final con confirmación HITL. |
+| **`📋 Propuesta BC3 → EE`** | Entorno interactivo de trabajo para subir un `.bc3` (o elegir una hoja Excel), generar una propuesta de Elementos de Ejecución sin tocar MS Project, alternar entre **`📋 Tabla EE`**, **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`** y **`🪟 Gantt + Curva S`**, revisar sus KPIs y alertas, gestionar **`👷 Recursos y Tarifas`** (APU `.bc3` + banco de cuadrillas, tarifas, capacidades y nivelación), lanzar **`🤖 Auditar propuesta`** (DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic), editar partidas/duraciones/dependencias, exportar **`📥 CSV`** y volcar el resultado final con confirmación HITL. |
 | **`🛠️ Inspector Técnico MCP`** | Panel para ejecutar manualmente cualquiera de las **26 herramientas** y leer los **7 recursos** directamente por JSON (útil para diagnósticos o consultas precisas **sin consumir tokens de Gemini**). |
 
 ![Vista principal Chat en Lenguaje Natural](img/01_chat_principal.png)
-*Figura 1. Vista principal `Chat en Lenguaje Natural` con estado Gemini/MCP, selector de modelo, `Verborrear LLM` y chips de acciones rápidas.*
+*Figura 1. Vista principal `Chat en Lenguaje Natural` con estado Gemini/MCP (`26 tools · 7 res`), botón `🩺 Diagnóstico`, selector de modelo, `Verborrear LLM` y chips de acciones rápidas.*
 
 ---
 
@@ -95,7 +95,7 @@ Este flujo se realiza en la pestaña **`📋 Propuesta BC3 → EE`** (y puede co
 ### Paso 1 — Importar el presupuesto y generar la propuesta
 
 1. **Origen de datos**:
-   - **Archivo `.bc3` nativo**: pulsa **`📂 Subir .bc3`** y selecciona el archivo FIEBDC-3. Se guarda en `data/bc3_imports/`, se autodetecta su codificación (`UTF-8`, `CP850` o `CP1252`) y se valida al instante (capítulos, partidas, importe con CI y zonas `~M` / BIM si existen). También puedes escribir manualmente una ruta local en el campo `Ruta .bc3 (vacío = Excel)`.
+   - **Archivo `.bc3` nativo**: pulsa **`📂 Subir .bc3`** (o arrastra y suelta el archivo directamente sobre la pestaña *drag & drop*). Admite **`.bc3`**, paquetes **`.zip`** con un `.bc3` en su interior y archivos **`.bc3.txt`** (incluyendo nombres con caracteres Unicode como guiones largos `–`). Se guarda en `data/bc3_imports/`, se autodetecta su codificación (`UTF-8`, `CP850` o `CP1252`) y se valida al instante (capítulos, partidas, importe con CI y zonas `~M` / BIM si existen). También puedes pegar una ruta local (con o sin comillas) en el campo `Ruta .bc3 (vacío = Excel)`.
    - **Libro Excel**: deja vacío el campo de ruta `.bc3` e indica la hoja en `Hoja Excel` (por defecto `PBL `).
 2. **Alcance opcional**: en `Cap. opcional` puedes acotar a un único capítulo (p. ej. `02.02.01`). Si lo dejas vacío, procesa el presupuesto completo.
 3. **Criterio de condensación** (`subcapitulos_y_lotes` recomendado):
@@ -152,7 +152,7 @@ Si existen hallazgos, aparecerá el banner desplegable **Cuestionamientos detect
 - Pulsa **`💬`** (en la fila, en una alerta o en el detalle) para saltar automáticamente al **Chat** con una pregunta preparada sobre ese EE para debatir posibles mejoras con Gemini.
 
 ![Pestaña Propuesta BC3 a EE con detalle e inspección ingenieril](img/02_propuesta_bc3_tabla.png)
-*Figura 2. Pestaña `Propuesta BC3 → EE` sobre el capítulo `02.02.01` (Puente sobre el río Dílar): KPIs, alertas de concentración de coste, tabla filtrable y panel de detalle con contrafactual `MAX 41.71d` vs `SUM 51.18d`.*
+*Figura 2. Pestaña `Propuesta BC3 → EE` sobre el capítulo `02.02.01` (Puente sobre el río Dílar): KPIs (`26 → 10 EE`, `7 crít.`), alertas de concentración de coste, tabla filtrable con badges `🔥` y panel de detalle con contrafactual `MAX 41.71d` vs `SUM 51.18d` y fechas CPM `ES → EF`.*
 
 #### Vistas interactivas: Mini-Gantt CPM y Curva S Mensual (100 % offline)
 
@@ -163,6 +163,12 @@ Sobre el panel izquierdo de **`Propuesta BC3 → EE`** dispones de un conmutador
 - **`📈 Curva S Mensual`**: gráfico SVG dual (barras de producción `EUR/mes` con el mes pico en ámbar y tramo `LOE` en violeta + línea media discontinua + curva acumulada `0% → 100%` en verde esmeralda), tabla mensual con barras de progreso y opción **`Aplicar filtros actuales a Curva S`**.
 - **`🪟 Gantt + Curva S`**: vista combinada para analizar simultáneamente holguras, ruta crítica y picos de flujo de caja (`>2,5×` promedio).
 - **Controles compartidos**: filtro **`🔥 Solo críticas`**, selector de fecha de inicio de referencia **`📅`** (que además pre-rellena `Fecha inicio` en el modal de volcado HITL) y botón **`📥 CSV`** (descarga BOM UTF-8 separada por `;` lista para Excel con cronograma CPM y Curva S mensual).
+
+![Mini-Gantt CPM interactivo sobre el capítulo 02.02.01](img/05_propuesta_gantt_curva_s.png)
+*Figura 3. Vista combinada (`🪟 Gantt + Curva S`) mostrando el Mini-Gantt CPM del capítulo `02.02.01`: 7 barras rojas de ruta crítica, 3 azules con cola discontinua de holgura, predecesoras directas marcadas en ámbar y sucesoras en verde.*
+
+![Curva S Mensual e histograma de producción](img/08_propuesta_curva_s.png)
+*Figura 4. Vista `📈 Curva S Mensual`: histograma `EUR/mes` (pico M1 en ámbar: `431.182 €`, ratio `1.78× OK`), media mensual discontinua, curva acumulada `0% → 100%` en verde esmeralda y tabla mensual con barras de progreso.*
 
 ---
 
@@ -190,6 +196,31 @@ Todos los cambios se recalculan al instante con `formualizer`, incrementan la ve
 
 También puedes pedir cualquier edición por escrito en el **Chat** (p. ej. *"En la propuesta PROP-0001, divide el elemento X al 50 % con vínculo FC y cambia el rendimiento de la partida #12 a 45 m3/día"*).
 
+#### Planificación de recursos, maquinaria, tarifas y sobreasignaciones (`👷 Recursos y Tarifas`)
+
+Pulsa **`👷 Recursos y Tarifas`** para revisar e intervenir la carga de trabajo antes del volcado a MS Project:
+
+- **Origen híbrido automático**: extrae mano de obra (tipo 1), maquinaria (tipo 2) y materiales opcionales (tipo 3) desde los descompuestos APU del `.bc3`; cuando no hay APU disponible, sintetiza cuadrillas estándar desde el **banco ingenieril de los 9 lotes** (`LOTE-DEM`…`LOTE-URB`).
+- **Control económico de tarifas**: edita `Tarifa (€)`, `Cap. Máx. (ud)`, factor global de tarifa y activa/desactiva recursos individuales antes de elegir uno de los **3 modos de coste**:
+  - `conciliar_bac` *(por defecto)*: concilia el **100 % del BAC** sumando el coste por tarifas más `FixedCost` residual en MS Project.
+  - `solo_horas`: tarifa `0 €` (solo medición de horas/unidades, coste total en `FixedCost`).
+  - `coste_recursos`: coste puro calculado exclusivamente por tarifas (`FixedCost = 0 €`).
+- **Control de sobreasignaciones CPM**: detecta picos concurrentes reales (evitando falsos positivos en fronteras `FC+0d`) y permite resolverlos en 1 clic ajustando capacidad al pico o **nivelando con vínculos `FC` sin ciclos** (reversible con `↩️ Deshacer`).
+
+![Modal Planificación de Recursos, Tarifas y Sobreasignaciones](img/06_propuesta_recursos_tarifas.png)
+*Figura 5. Modal `👷 Planificación de Recursos, Tarifas y Sobreasignaciones` sobre el capítulo `02.02.01`: 12 recursos activos (20 asignaciones, `3 325,1 h`), tarifas editables, capacidades máximas, conciliación `Tarifas / Fijo residual` y cero sobreasignaciones.*
+
+#### Auditoría automática DCMA-14 + IA con cambios en 1 clic (`🤖 Auditar propuesta`)
+
+Pulsa **`🤖 Auditar propuesta`** para ejecutar una revisión técnica previa al volcado:
+
+- Calcula de forma determinista el **Índice de Calidad DCMA-14** (`0–100`), el pase CPM completo, la cobertura BAC y el ratio pico/promedio de la Curva S.
+- Si hay `GEMINI_API_KEY` configurada, añade un **Dictamen de Ingeniería IA** (resumen ejecutivo, puntos fuertes y riesgos clave) y sugerencias adicionales. Todas las operaciones sugeridas se validan en seco contra `ProposalStore` para descartar cualquier código inexistente o alucinación.
+- Permite aplicar cada propuesta de mejora con **`⚡ Aplicar en 1 clic`** o en lote con **`Aplicar seleccionadas`**, y revertirlas en cualquier momento con **`↩️ Deshacer último cambio`**.
+
+![Modal Auditoría automática de propuesta DCMA-14 más IA](img/07_propuesta_auditoria_ia.png)
+*Figura 6. Modal `🤖 Auditoría automática de propuesta (DCMA-14 + IA)`: índice de calidad `63 / 100`, dictamen ejecutivo IA (`gemini-3.6-flash`) y sugerencias validadas aplicables en 1 clic.*
+
 ---
 
 ### Paso 4 — Volcar la propuesta revisada a Microsoft Project
@@ -197,15 +228,16 @@ También puedes pedir cualquier edición por escrito en el **Chat** (p. ej. *"En
 1. Asegúrate de tener abierto tu `.mpp` destino en Microsoft Project.
 2. Pulsa **`🚀 Volcar a MS Project...`**. Se abrirá el modal de **Confirmación HITL**.
 3. Opcionalmente indica:
-   - **`Fecha inicio (ISO opcional)`** en formato `AAAA-MM-DD` (ej. `2027-01-11`).
+   - **`Fecha inicio (ISO opcional)`** en formato `AAAA-MM-DD` (pre-rellenada automáticamente con la fecha de referencia `📅` elegida en la vista Gantt/Curva S).
    - **`Tarea resumen padre ID`** si quieres colgar la estructura dentro de un capítulo ya existente en el `.mpp`.
    - **`Predecesora ID global`** y **`Tipo vínculo global`** (`FC`, `CC`, `FF`, `CF`).
+   - **`Asignar recursos, maquinaria y cuadrillas automáticamente`** (activo por defecto) y **`Modo de coste de recursos`** (`conciliar_bac`, `solo_horas` o `coste_recursos`).
    Si cambias alguno de estos campos, pulsa **`🔄 Recalcular vista previa`**.
-4. Revisa el resumen (número de elementos, ratio, BAC, cobertura %, duración estimada y aviso si la cobertura es parcial) y, si es correcto, pulsa **`✅ Confirmar y Volcar en Microsoft Project`**.
-5. El volcado se ejecuta en bloque dentro de una **transacción de deshacer** de MS Project (`OpenUndoTransaction`), suspende el redibujado durante la carga y ejecuta `CalculateProject()` al final. Si necesitas revertirlo en MS Project, un único **`Ctrl+Z`** deshace toda la inserción.
+4. Revisa el resumen (elementos, ratio, BAC, cobertura %, duración, número de recursos/asignaciones y horas totales) y, si es correcto, pulsa **`✅ Confirmar y Volcar en Microsoft Project`**.
+5. El volcado se ejecuta atómicamente dentro de una única **transacción de deshacer** de MS Project (`OpenUndoTransaction`), desactiva `EffortDriven` para no distorsionar duraciones, sanea automáticamente caracteres prohibidos COM `1101` (`[ ] , ;`) en nombres de recursos, reconcilia `FixedCost` al 100 % del BAC tras `CalculateProject()` y permite revertir toda la inserción con un único **`Ctrl+Z`**.
 
 ![Modal de confirmación HITL previo al volcado a Microsoft Project](img/03_propuesta_modal_hitl.png)
-*Figura 3. Modal de `Confirmación HITL` previo al volcado de `PROP-0001 (v1)` a Microsoft Project: muestra el resumen completo y bloquea la escritura hasta confirmación explícita.*
+*Figura 7. Modal de `Confirmación HITL` previo al volcado de `PROP-0001 (v1)` a Microsoft Project: fecha sincronizada, asignación automática de 12 recursos (`20 asignaciones · 3 325,12 h`) y modo `conciliar_bac`.*
 
 ---
 
@@ -275,8 +307,8 @@ En la pestaña **`💬 Chat en Lenguaje Natural`** puedes copiar o adaptar estos
 - **Crear resúmenes e hitos (con HITL)**:
   > *"Crea un hito llamado 'Hito: Puesta en marcha' con predecesora ID 22."*
 
-![Pestaña Inspector Técnico MCP con las 23 herramientas y 7 recursos](img/04_inspector_mcp.png)
-*Figura 4. Pestaña `Inspector Técnico MCP` mostrando las 23 herramientas y 7 recursos disponibles para ejecución JSON directa sin consumir tokens de Gemini.*
+![Pestaña Inspector Técnico MCP con las 26 herramientas y 7 recursos](img/04_inspector_mcp.png)
+*Figura 8. Pestaña `Inspector Técnico MCP` mostrando las 26 herramientas (incluidas `planificar_recursos_propuesta`, `auditar_propuesta_elementos` y `diagnosticar_entorno_ms_project`) y los 7 recursos para ejecución JSON directa sin consumir tokens de Gemini.*
 
 ---
 
@@ -328,7 +360,8 @@ En la pestaña **`💬 Chat en Lenguaje Natural`** puedes copiar o adaptar estos
 
 | Síntoma / Error | Causa probable | Solución |
 | :--- | :--- | :--- |
-| `msproject_not_running` | No hay ningún proyecto abierto en MS Project o no coinciden privilegios. | Abre tu `.mpp` en MS Project Desktop y asegúrate de abrir tanto MS Project como `Iniciar_Chat_MSProject.bat` con el mismo usuario (ambos sin Administrador o ambos como Administrador). |
+| `msproject_not_running` / `0x80080005` | No hay ningún proyecto abierto en MS Project o no coinciden privilegios Administrador. | Pulsa **`🩺 Diagnóstico`** en la cabecera para confirmarlo sin lanzar procesos huérfanos; abre tu `.mpp` y ejecuta ambos (MS Project e `Iniciar_Chat_MSProject.bat`) con el mismo nivel de privilegios. |
+| Error COM `1101` al crear recursos desde `.bc3` | Nombres de recursos con caracteres prohibidos (`[ ] , ;`, tabuladores). | Resuelto automáticamente por el saneamiento de nombres durante el volcado atómico; si creas recursos manuales, evita esos caracteres. |
 | `No se encontro el entorno virtual .venv\Scripts\python.exe` | Falta crear el entorno virtual. | Ejecuta en PowerShell: `python -m venv .venv` y después `.\.venv\Scripts\pip.exe install -e .`. |
 | Error `503 UNAVAILABLE` o `429` de Gemini | Saturación temporal o límite de cuota. | Espera unos segundos o cambia en la cabecera a `gemini-3.5-flash-lite` o `gemini-2.5-flash-lite`. El orquestador ya reintenta y hace fallback automático ante 503. |
 | `asignar_equipos_ms_project` no muestra el recurso en el Gantt | No se indicó `tarea_id` / `tareas_ids` / `nombre_tarea` o el recurso quedó solo en la Hoja de Recursos. | Revisa el mensaje verde tras confirmar: si indica `SOLO en el catálogo / Hoja de Recursos`, repite indicando explícitamente el **ID de la tarea** (p. ej. *"asigna X a la tarea ID 3"*). En MS Project, comprueba también la columna **Nombres de los recursos** y la **Hoja de Recursos**. |
@@ -415,8 +448,8 @@ Ejemplo mínimo válido de estructura `.bc3`:
 
 | Bloque | Recordatorio clave |
 | :--- | :--- |
-| **1. Arranque diario** | Abrir `.mpp` en MS Project → ejecutar `Iniciar_Chat_MSProject.bat` (mismos privilegios) → `http://127.0.0.1:8765`. Tras `git pull origin main`, cerrar y reabrir el `.bat`. |
-| **2. Flujo BC3 → Project** | Pestaña **Propuesta BC3 → EE** → `📂 Subir .bc3` → `subcapitulos_y_lotes` + `constructiva` + `Ing.` → `⚡ Generar Propuesta` → revisar KPIs/alertas, **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`**, `🔎 Detalle` → editar / `📥 CSV` → `🚀 Volcar a MS Project...` (HITL). |
+| **1. Arranque diario** | Abrir `.mpp` en MS Project → ejecutar `Iniciar_Chat_MSProject.bat` (mismos privilegios) → `http://127.0.0.1:8765` → usar **`🩺 Diagnóstico`** si falla COM. Tras `git pull origin main`, cerrar y reabrir el `.bat`. |
+| **2. Flujo BC3 → Project** | Pestaña **Propuesta BC3 → EE** → `📂 Subir .bc3`/`.zip` (o *drag & drop*) → `⚡ Generar Propuesta` → **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`**, **`👷 Recursos y Tarifas`**, **`🤖 Auditar propuesta`** → editar / `📥 CSV` → `🚀 Volcar a MS Project...` (HITL). |
 | **3. Vínculos y fechas** | `EE-01:FC`, `EE-01:FC+7d` (curado), `EE-02:CC+3d`, `EE-03:FF`, `EE-04:CF`, `EE-05:FC-2d`. Fechas siempre en ISO `AAAA-MM-DD`. |
 | **4. Las 5 alertas** | `cobertura_parcial` (alta) · `duracion_elevada` (media, >44 d) · `concentracion_coste` (media, >15 % BAC) · `fallback_produccion_eur` (baja) · `hamacas_loe` (info). |
 | **5. Seguridad** | Sin clic en **Confirmar**, MS Project no se modifica. Regla 1 bloquea >15 tareas 1:1. Duplicados se editan por `#orden`. Asignar equipo requiere `tarea_id`/nombre. Un solo `Ctrl+Z` revierte un volcado en MS Project. |

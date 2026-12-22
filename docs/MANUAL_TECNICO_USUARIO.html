@@ -439,13 +439,14 @@
     <!-- PORTADA -->
     <section class="cover">
       <div>
-        <div class="cover-kicker">Documentación Técnica Operativa · Edición v1.0</div>
+        <div class="cover-kicker">Documentación Técnica Operativa · Edición v2.0</div>
         <h1>Manual de Uso para Técnicos<br/>MSProject_Gemini_Bridge</h1>
         <p class="subtitle">
           Guía práctica para técnicos de obra y planificadores: cómo transformar presupuestos
           <strong>FIEBDC-3 (.bc3)</strong> o <strong>Excel</strong> en cronogramas revisables,
-          cuestionables y editables en <strong>Microsoft Project Desktop</strong> con cálculo
-          determinista (<code>formualizer</code>) y asistencia de <strong>Google Gemini (MCP)</strong>.
+          visualizables (<strong>Mini-Gantt CPM + Curva S</strong>), auditables con IA y editables
+          con recursos y tarifas antes de volcar a <strong>Microsoft Project Desktop</strong>
+          (<code>formualizer</code> + <strong>Google Gemini MCP</strong>).
         </p>
 
         <div class="cover-toc">
@@ -453,11 +454,11 @@
           <ol>
             <li>Qué es la aplicación y principios de trabajo</li>
             <li>Instalación y puesta en marcha en Windows</li>
-            <li>Las 3 pestañas de la interfaz</li>
-            <li>Flujo completo: de .bc3 / Excel a MS Project</li>
+            <li>Las 3 pestañas y Diagnóstico COM</li>
+            <li>Flujo completo: .bc3 → Gantt/Curva S → Recursos → IA → Project</li>
             <li>Motor de cálculo y criterio ingenieril</li>
             <li>Operación diaria y guía de prompts</li>
-            <li>Referencia rápida (23 tools y 7 recursos)</li>
+            <li>Referencia rápida (26 tools y 7 recursos)</li>
             <li>Resolución de problemas frecuentes</li>
             <li>Anexo A — Caso práctico real (PBL)</li>
             <li>Anexo B — Usar un .bc3 propio de tu empresa</li>
@@ -474,19 +475,19 @@
           </div>
           <div class="cover-meta-card">
             <div class="lbl">Motor de cálculo y formato</div>
-            <div class="val">formualizer (Rust) · FIEBDC-3 (.bc3) y .xlsm/.xlsx</div>
+            <div class="val">formualizer (Rust) · FIEBDC-3 (.bc3/.zip) y .xlsm/.xlsx</div>
           </div>
           <div class="cover-meta-card">
             <div class="lbl">Asistente e integración</div>
-            <div class="val">Google Gemini · FastMCP (23 tools / 7 resources)</div>
+            <div class="val">Google Gemini · FastMCP (26 tools / 7 resources)</div>
           </div>
           <div class="cover-meta-card">
             <div class="lbl">Fecha y versión del repositorio</div>
-            <div class="val">Diciembre 2026 · main (edición con Propuesta EE)</div>
+            <div class="val">Diciembre 2026 · main (v2.0 · 3 bloques completos)</div>
           </div>
         </div>
         <p style="font-size:8pt;color:#64748b;margin-top:12px;text-align:center;">
-          Incluye capturas reales de la interfaz local (<code>http://127.0.0.1:8765</code>) y casos prácticos verificados con datos reales de obra civil.
+          Incluye 8 capturas reales de la interfaz local (<code>http://127.0.0.1:8765</code>) y casos prácticos verificados con datos reales de obra civil.
         </p>
       </div>
     </section>
@@ -498,63 +499,65 @@
       (<code>http://127.0.0.1:8765</code>) que une cuatro piezas:
     </p>
     <ul>
-      <li><strong>Presupuesto origen</strong>: archivos nativos FIEBDC-3 (<code>.bc3</code>) o libros Excel (<code>.xlsx</code> / <code>.xlsm</code>, como la hoja <code>PBL </code>).</li>
-      <li><strong>Motor de cálculo determinista (<code>formualizer</code>)</strong>: evalúa en memoria costes PEM, costes con Costes Indirectos (CI), rendimientos, cuadrillas, duraciones y dependencias sin errores ocultos.</li>
-      <li><strong>Asistente IA (Google Gemini vía MCP)</strong>: interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y ayuda a cuestionar, editar o auditar el plan.</li>
+      <li><strong>Presupuesto origen</strong>: archivos nativos FIEBDC-3 (<code>.bc3</code>, <code>.zip</code> o <code>.bc3.txt</code>) o libros Excel (<code>.xlsx</code> / <code>.xlsm</code>, como la hoja <code>PBL </code>).</li>
+      <li><strong>Motor de cálculo determinista (<code>formualizer</code>)</strong>: evalúa en memoria costes PEM, costes con Costes Indirectos (CI), rendimientos, cuadrillas, CPM, Curva S, tarifas y dependencias sin errores ocultos.</li>
+      <li><strong>Asistente IA (Google Gemini vía MCP)</strong>: interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y ayuda a cuestionar, editar o auditar el plan con sugerencias en 1 clic.</li>
       <li><strong>Microsoft Project Desktop</strong>: recibe y actualiza el archivo <code>.mpp</code> abierto mediante automatización local COM (<code>pywin32</code>).</li>
     </ul>
 
     <div class="diagram-box">
-      <svg viewBox="0 0 820 130" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Flujo de trabajo MSProject_Gemini_Bridge">
+      <svg viewBox="0 0 820 132" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Flujo de trabajo MSProject_Gemini_Bridge">
         <defs>
           <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7" />
           </marker>
         </defs>
-        <rect x="8" y="24" width="118" height="58" rx="8" fill="#0f172a" />
-        <text x="67" y="49" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="700">Archivo .bc3</text>
-        <text x="67" y="65" text-anchor="middle" fill="#cbd5e1" font-size="9.5">o Excel (PBL)</text>
+        <rect x="6" y="24" width="114" height="58" rx="8" fill="#0f172a" />
+        <text x="63" y="48" text-anchor="middle" fill="#ffffff" font-size="10.5" font-weight="700">Archivo .bc3/.zip</text>
+        <text x="63" y="64" text-anchor="middle" fill="#cbd5e1" font-size="9">o Excel (PBL)</text>
 
-        <line x1="126" y1="53" x2="148" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+        <line x1="120" y1="53" x2="140" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
 
-        <rect x="150" y="24" width="122" height="58" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5" />
-        <text x="211" y="49" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">formualizer</text>
-        <text x="211" y="65" text-anchor="middle" fill="#0369a1" font-size="9">Cálculo determinista</text>
+        <rect x="142" y="24" width="116" height="58" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5" />
+        <text x="200" y="48" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">formualizer</text>
+        <text x="200" y="64" text-anchor="middle" fill="#0369a1" font-size="8.8">Cálculo determinista</text>
 
-        <line x1="272" y1="53" x2="294" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+        <line x1="258" y1="53" x2="278" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
 
-        <rect x="296" y="18" width="132" height="70" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5" />
-        <text x="362" y="43" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">Propuesta Editable</text>
-        <text x="362" y="58" text-anchor="middle" fill="#92400e" font-size="9">PROP-XXXX (v1, v2…)</text>
-        <text x="362" y="72" text-anchor="middle" fill="#92400e" font-size="8.5">Alertas + Edición + Undo</text>
+        <rect x="280" y="14" width="166" height="78" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5" />
+        <text x="363" y="36" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">Propuesta Editable</text>
+        <text x="363" y="51" text-anchor="middle" fill="#92400e" font-size="8.6">Mini-Gantt CPM · Curva S</text>
+        <text x="363" y="65" text-anchor="middle" fill="#92400e" font-size="8.6">Recursos/Tarifas · Auditoría IA</text>
+        <text x="363" y="79" text-anchor="middle" fill="#92400e" font-size="8.2">Edición + Undo + CSV</text>
 
-        <path d="M 362 88 C 362 118, 211 118, 211 84" fill="none" stroke="#b45309" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arr)" />
-        <text x="286" y="122" text-anchor="middle" fill="#92400e" font-size="8.5" font-weight="600">Recálculo automático tras cada cambio</text>
+        <path d="M 363 92 C 363 122, 200 122, 200 84" fill="none" stroke="#b45309" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arr)" />
+        <text x="281" y="124" text-anchor="middle" fill="#92400e" font-size="8.4" font-weight="600">Recálculo automático tras cada cambio</text>
 
-        <line x1="428" y1="53" x2="450" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+        <line x1="446" y1="53" x2="466" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
 
-        <rect x="452" y="24" width="114" height="58" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5" />
-        <text x="509" y="49" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">Barrera HITL</text>
-        <text x="509" y="65" text-anchor="middle" fill="#0369a1" font-size="9">confirmado=False → True</text>
+        <rect x="468" y="24" width="110" height="58" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5" />
+        <text x="523" y="48" text-anchor="middle" fill="#0f172a" font-size="10.2" font-weight="700">Barrera HITL</text>
+        <text x="523" y="64" text-anchor="middle" fill="#0369a1" font-size="8.6">confirmado=False → True</text>
 
-        <line x1="566" y1="53" x2="588" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+        <line x1="578" y1="53" x2="598" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
 
-        <rect x="590" y="24" width="108" height="58" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.5" />
-        <text x="644" y="49" text-anchor="middle" fill="#14532d" font-size="10.5" font-weight="700">MS Project</text>
-        <text x="644" y="65" text-anchor="middle" fill="#15803d" font-size="9">WBS + [CBS_TRACE]</text>
+        <rect x="600" y="24" width="114" height="58" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.5" />
+        <text x="657" y="46" text-anchor="middle" fill="#14532d" font-size="10.2" font-weight="700">MS Project</text>
+        <text x="657" y="60" text-anchor="middle" fill="#15803d" font-size="8.3">WBS + Recursos</text>
+        <text x="657" y="72" text-anchor="middle" fill="#15803d" font-size="8.1">BAC + [CBS_TRACE]</text>
 
-        <line x1="698" y1="53" x2="720" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
+        <line x1="714" y1="53" x2="732" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
 
-        <rect x="722" y="24" width="90" height="58" rx="8" fill="#0f172a" />
-        <text x="767" y="47" text-anchor="middle" fill="#ffffff" font-size="9.5" font-weight="700">Control</text>
-        <text x="767" y="61" text-anchor="middle" fill="#cbd5e1" font-size="8.3">CPM · Curva S</text>
-        <text x="767" y="73" text-anchor="middle" fill="#cbd5e1" font-size="8.3">DCMA-14</text>
+        <rect x="734" y="24" width="80" height="58" rx="8" fill="#0f172a" />
+        <text x="774" y="47" text-anchor="middle" fill="#ffffff" font-size="9.5" font-weight="700">Control</text>
+        <text x="774" y="61" text-anchor="middle" fill="#cbd5e1" font-size="8.1">CPM · Curva S</text>
+        <text x="774" y="73" text-anchor="middle" fill="#cbd5e1" font-size="8.1">DCMA-14</text>
       </svg>
     </div>
 
     <div class="callout ok">
       <strong class="tag">Las 3 garantías de seguridad</strong>
-      <strong>1) Cálculo determinista:</strong> ninguna duración, importe BAC, holgura ni índice DCMA-14 lo inventa Gemini; todo se calcula en Python/<code>formualizer</code>.<br/>
+      <strong>1) Cálculo determinista:</strong> ninguna duración, importe BAC, holgura, Curva S ni índice DCMA-14 lo inventa Gemini; todo se calcula en Python/<code>formualizer</code>.<br/>
       <strong>2) Control Humano (HITL):</strong> ninguna mutación en MS Project se aplica sin vista previa (<code>confirmado=False</code>) y clic explícito en <em>Confirmar</em>.<br/>
       <strong>3) Regla 1 (anti-1:1 masivo):</strong> se bloquea volcar más de 15 partidas sueltas como tareas individuales; se agrupan en Elementos de Ejecución (<em>E<sub>k</sub></em>) con trazabilidad <code>[CBS_TRACE:{...}]</code> en <code>Task.Notes</code>.
     </div>
@@ -582,22 +585,22 @@ git pull origin main
 
     <!-- SECCIÓN 3 -->
     <div class="page-break"></div>
-    <h2>3. Las 3 pestañas de la aplicación</h2>
-    <p>En la cabecera verás el indicador <code>MCP listo (23 tools · 7 res)</code> y tres pestañas independientes:</p>
+    <h2>3. Las 3 pestañas de la aplicación y Diagnóstico COM</h2>
+    <p>En la cabecera verás el indicador <code>MCP listo (26 tools · 7 res)</code>, el botón <strong>🩺 Diagnóstico</strong> (chequeo pasivo COM sin lanzar procesos huérfanos, conflicto de privilegios Administrador <code>0x80080005</code>, clave Gemini <code>.env</code>, Excel/<code>formualizer</code> y almacén <code>.bc3</code>) y tres pestañas independientes:</p>
     <table>
       <thead>
         <tr><th style="width:27%;">Pestaña</th><th>Función principal</th></tr>
       </thead>
       <tbody>
         <tr><td><strong>💬 Chat en Lenguaje Natural</strong></td><td>Conversación con Gemini, <em>Acciones rápidas</em>, seguimiento en directo (<strong>🔊 Verborrear LLM</strong>) y tarjetas HITL (resumen legible + botones Confirmar/Cancelar + JSON desplegable).</td></tr>
-        <tr><td><strong>📋 Propuesta BC3 → EE</strong></td><td>Espacio de trabajo para subir un <code>.bc3</code> (o usar Excel), revisar KPIs y alertas, cuestionar elementos en detalle o en el Chat, editar con <strong>Deshacer</strong> y volcar a MS Project con HITL.</td></tr>
-        <tr><td><strong>🛠️ Inspector Técnico MCP</strong></td><td>Ejecución directa en JSON de las <strong>23 herramientas</strong> y lectura de los <strong>7 recursos</strong> sin consumir tokens de Gemini.</td></tr>
+        <tr><td><strong>📋 Propuesta BC3 → EE</strong></td><td>Espacio de trabajo para subir <code>.bc3/.zip/.bc3.txt</code> (o Excel), alternar <strong>Tabla EE</strong>, <strong>Mini-Gantt CPM</strong>, <strong>Curva S Mensual</strong> y <strong>Gantt + Curva S</strong>, gestionar <strong>👷 Recursos y Tarifas</strong>, lanzar <strong>🤖 Auditar propuesta</strong>, editar con <strong>Deshacer</strong>, exportar <strong>📥 CSV</strong> y volcar con HITL.</td></tr>
+        <tr><td><strong>🛠️ Inspector Técnico MCP</strong></td><td>Ejecución directa en JSON de las <strong>26 herramientas</strong> y lectura de los <strong>7 recursos</strong> sin consumir tokens de Gemini.</td></tr>
       </tbody>
     </table>
 
     <figure>
       <img src="img/01_chat_principal.png" alt="Pestaña Chat en Lenguaje Natural de MSProject_Gemini_Bridge" />
-      <figcaption><strong>Figura 1.</strong> Vista principal <em>Chat en Lenguaje Natural</em> con barra de estado Gemini/MCP, selector de modelo, interruptor <em>Verborrear LLM</em> y chips de acciones rápidas.</figcaption>
+      <figcaption><strong>Figura 1.</strong> Vista principal <em>Chat en Lenguaje Natural</em> con barra de estado Gemini/MCP (<code>26 tools · 7 res</code>), botón <em>🩺 Diagnóstico</em>, selector de modelo, interruptor <em>Verborrear LLM</em> y chips de acciones rápidas.</figcaption>
     </figure>
 
     <!-- SECCIÓN 4 -->
@@ -605,15 +608,15 @@ git pull origin main
 
     <h3>Paso 1 — Importar el presupuesto y generar la propuesta</h3>
     <ol>
-      <li>Pulsa <strong>📂 Subir .bc3</strong> para cargar un archivo FIEBDC-3 (se guarda en <code>data/bc3_imports/</code> y se valida autodetectando <code>UTF-8</code>, <code>CP850</code> o <code>CP1252</code>). Si dejas la ruta vacía, se utiliza la hoja Excel indicada (<code>PBL </code> por defecto).</li>
+      <li>Pulsa <strong>📂 Subir .bc3</strong> (o arrastra y suelta el archivo directamente sobre la pestaña <em>drag &amp; drop</em>). Admite <code>.bc3</code>, <code>.zip</code> con un <code>.bc3</code> y <code>.bc3.txt</code>, incluso con nombres Unicode (se guarda en <code>data/bc3_imports/</code> y se autodetecta <code>UTF-8</code>, <code>CP850</code> o <code>CP1252</code>). Si dejas la ruta vacía, usa la hoja Excel indicada (<code>PBL </code> por defecto).</li>
       <li>Opcionalmente rellena <strong>Cap. opcional</strong> (p. ej. <code>02.02.01</code>) para trabajar sobre un solo capítulo.</li>
       <li>Elige el <strong>Criterio de condensación</strong>: <code>subcapitulos_y_lotes</code> (recomendado para Gantt 200+ líneas), <code>subcapitulos</code>, <code>lotes_subcontrata</code>, <code>sistemas_constructivos</code> o <code>zonificacion</code> (usa zonas <code>~M</code> del <code>.bc3</code> si existen).</li>
       <li>Ajusta <strong>Modo red</strong> (<code>constructiva</code>, <code>secuencial</code>, <code>ninguna</code>), <strong>Líneas</strong>, <strong>Plazo (m)</strong> y mantén marcada la casilla <strong>Ing.</strong> (criterio ingenieril: hamacas LOE, banco de rendimientos y cuadrillas automáticas).</li>
       <li>Pulsa <strong>⚡ Generar Propuesta</strong>. Se crea un borrador <code>PROP-XXXX</code> (<code>v1</code>) en <code>data/propuestas/</code> sin tocar MS Project.</li>
     </ol>
 
-    <h3>Paso 2 — Consultar y cuestionar la propuesta</h3>
-    <p>La barra de KPIs muestra <strong>Propuesta/Versión</strong>, <strong>Partidas → EE (Ratio)</strong>, <strong>BAC c/CI · Cobertura %</strong>, <strong>Plazo Red</strong> y <strong>Cuestionamientos</strong>. El panel desplegable lista las 5 alertas automáticas:</p>
+    <h3>Paso 2 — Consultar, visualizar (Mini-Gantt + Curva S) y cuestionar</h3>
+    <p>La barra de KPIs muestra <strong>Propuesta/Versión</strong>, <strong>Partidas → EE (Ratio)</strong>, <strong>BAC c/CI · Cobertura %</strong>, <strong>Plazo Red · críticos</strong> y <strong>Cuestionamientos</strong>. El panel desplegable lista las 5 alertas automáticas:</p>
     <table>
       <thead>
         <tr><th>Alerta</th><th class="ctr">Severidad</th><th>Significado y acción sugerida</th></tr>
@@ -629,10 +632,24 @@ git pull origin main
 
     <figure>
       <img src="img/02_propuesta_bc3_tabla.png" alt="Pestaña Propuesta BC3 a EE con tabla, alertas y panel lateral de detalle" />
-      <figcaption><strong>Figura 2.</strong> Pestaña <em>Propuesta BC3 → EE</em> sobre el capítulo <code>02.02.01</code> (Puente sobre el río Dílar): KPIs, alertas de concentración de coste, tabla filtrable y panel de detalle con justificación ingenieril y contrafactual <code>MAX 41.71d</code> vs <code>SUM 51.18d</code>.</figcaption>
+      <figcaption><strong>Figura 2.</strong> Pestaña <em>Propuesta BC3 → EE</em> sobre el capítulo <code>02.02.01</code> (Puente sobre el río Dílar): KPIs (<code>26 → 10 EE · 7 crít.</code>), alertas de concentración, tabla filtrable con badges <code>🔥</code> y detalle con contrafactual <code>MAX 41.71d</code> vs <code>SUM 51.18d</code> y fechas CPM <code>ES → EF</code>.</figcaption>
     </figure>
 
-    <h3>Paso 3 — Editar la propuesta antes de volcar</h3>
+    <div class="page-break"></div>
+    <h4>Vistas interactivas: Mini-Gantt CPM y Curva S Mensual (100 % offline)</h4>
+    <p>Sobre el panel izquierdo de <strong>Propuesta BC3 → EE</strong> puedes alternar entre <strong>📋 Tabla EE</strong>, <strong>📊 Mini-Gantt CPM</strong>, <strong>📈 Curva S Mensual</strong> y <strong>🪟 Gantt + Curva S</strong>, con filtro <strong>🔥 Solo críticas</strong>, <strong>📏 Holguras</strong>, orden EDT/Inicio (ES), zoom 100–240 %, fecha de referencia <strong>📅</strong> (sincronizada con el volcado HITL) y descarga <strong>📥 CSV</strong> (BOM UTF-8 separada por <code>;</code> para Excel). Todas las vistas se recalculan al instante tras cada edición o <em>Deshacer</em>, incluso con <code>Ing.</code> desactivado.</p>
+
+    <figure>
+      <img src="img/05_propuesta_gantt_curva_s.png" alt="Mini-Gantt CPM interactivo sobre el capítulo 02.02.01" />
+      <figcaption><strong>Figura 3.</strong> Vista combinada (<em>Gantt + Curva S</em>) mostrando el Mini-Gantt CPM de <code>02.02.01</code>: 7 barras rojas de ruta crítica, 3 azules con cola discontinua de holgura total, borde ámbar en predecesoras directas y borde verde en sucesoras directas.</figcaption>
+    </figure>
+
+    <figure>
+      <img src="img/08_propuesta_curva_s.png" alt="Curva S Mensual e histograma de producción en SVG dual" />
+      <figcaption><strong>Figura 4.</strong> Vista <em>Curva S Mensual</em>: histograma <code>EUR/mes</code> (pico M1 en ámbar: <code>431 182 €</code>, ratio <code>1.78× OK</code>), media mensual discontinua, curva acumulada <code>0% → 100%</code> en verde esmeralda y tabla mensual con barras de progreso.</figcaption>
+    </figure>
+
+    <h3>Paso 3 — Editar, planificar recursos y auditar con IA</h3>
     <table>
       <thead>
         <tr><th style="width:26%;">Acción</th><th>Procedimiento en la interfaz</th></tr>
@@ -652,12 +669,30 @@ git pull origin main
       En presupuestos reales (en <code>PBL </code> el código <code>C321b0ac</code> se repite 49 veces), cada ocurrencia tiene un identificador único <code>#orden</code> visible bajo su código para editar sin sobreasignaciones falsas.
     </div>
 
+    <div class="page-break"></div>
+    <h4>Planificación de recursos, maquinaria, tarifas y sobreasignaciones (👷 Recursos y Tarifas)</h4>
+    <p>Extrae mano de obra (tipo 1), maquinaria (tipo 2) y materiales opcionales (tipo 3) desde los descompuestos APU del <code>.bc3</code>; si no hay APU, sintetiza cuadrillas estándar desde el banco ingenieril de los 9 lotes. Permite editar tarifas (<code>€/h</code>) y capacidades máximas, elegir modo de coste (<code>conciliar_bac</code>, <code>solo_horas</code> o <code>coste_recursos</code>), ajustar capacidad al pico y <strong>nivelar sobreasignaciones mediante vínculos <code>FC</code> sin ciclos</strong>.</p>
+
+    <figure>
+      <img src="img/06_propuesta_recursos_tarifas.png" alt="Modal Planificación de Recursos, Tarifas y Sobreasignaciones" />
+      <figcaption><strong>Figura 5.</strong> Modal <em>👷 Planificación de Recursos, Tarifas y Sobreasignaciones</em> sobre <code>02.02.01</code>: 12 recursos activos (20 asignaciones, <code>3 325,1 h</code>), tarifas editables, conciliación <code>Tarifas / Fijo residual = BAC</code> y cero sobreasignaciones.</figcaption>
+    </figure>
+
+    <h4>Auditoría automática DCMA-14 + IA con cambios en 1 clic (🤖 Auditar propuesta)</h4>
+    <p>Evalúa de forma determinista el <strong>Índice de Calidad DCMA-14</strong> (0–100), el pase CPM, la cobertura BAC y la Curva S. Con <code>GEMINI_API_KEY</code> configurada añade un dictamen ejecutivo IA y sugerencias adicionales validadas en seco contra <code>ProposalStore</code> (sin alucinaciones), aplicables individualmente (<strong>⚡ Aplicar en 1 clic</strong>) o en lote, y reversibles con <strong>↩️ Deshacer</strong>.</p>
+
+    <figure>
+      <img src="img/07_propuesta_auditoria_ia.png" alt="Modal Auditoría automática DCMA-14 más IA con cambios en 1 clic" />
+      <figcaption><strong>Figura 6.</strong> Modal <em>🤖 Auditoría automática de propuesta (DCMA-14 + IA)</em>: índice <code>63 / 100</code>, dictamen ejecutivo de ingeniería (<code>gemini-3.6-flash</code>) y sugerencias aplicables en 1 clic.</figcaption>
+    </figure>
+
+    <div class="page-break"></div>
     <h3>Paso 4 — Volcar la propuesta revisada a Microsoft Project (HITL)</h3>
-    <p>Pulsa <strong>🚀 Volcar a MS Project...</strong> para abrir el modal de vista previa obligatoria. Puedes indicar <em>Fecha inicio (ISO)</em>, <em>Tarea resumen padre ID</em>, <em>Predecesora ID</em> y <em>Tipo vínculo global</em> y pulsar <strong>🔄 Recalcular vista previa</strong>. Al pulsar <strong>✅ Confirmar y Volcar en Microsoft Project</strong>, la carga se ejecuta dentro de una transacción <code>OpenUndoTransaction</code> (un único <code>Ctrl+Z</code> en MS Project deshace todo el volcado).</p>
+    <p>Pulsa <strong>🚀 Volcar a MS Project...</strong> para abrir el modal de vista previa obligatoria. La <em>Fecha inicio (ISO)</em> se pre-rellena automáticamente desde el selector <strong>📅</strong> de la vista Gantt/Curva S; puedes ajustar también <em>Tarea resumen padre ID</em>, <em>Predecesora ID</em>, <em>Tipo vínculo global</em>, <strong>Asignar recursos, maquinaria y cuadrillas automáticamente</strong> y el <strong>Modo de coste de recursos</strong> (<code>conciliar_bac</code> / <code>solo_horas</code> / <code>coste_recursos</code>). Al confirmar, la inserción se ejecuta en una única transacción <code>OpenUndoTransaction</code> (con <code>EffortDriven = False</code>, saneamiento COM <code>1101</code> de <code>[ ] , ;</code> y conciliación de <code>FixedCost</code> al 100 % BAC): un solo <code>Ctrl+Z</code> en MS Project deshace todo el volcado.</p>
 
     <figure>
       <img src="img/03_propuesta_modal_hitl.png" alt="Modal de confirmación HITL previo al volcado a Microsoft Project" />
-      <figcaption><strong>Figura 3.</strong> Modal de <em>Confirmación HITL</em> previo al volcado de <code>PROP-0001 (v1)</code> a Microsoft Project: muestra el resumen completo y bloquea la escritura hasta confirmación explícita.</figcaption>
+      <figcaption><strong>Figura 7.</strong> Modal de <em>Confirmación HITL</em> previo al volcado de <code>PROP-0001 (v1)</code> a Microsoft Project: fecha sincronizada, asignación automática de 12 recursos (<code>20 asignaciones · 3 325,12 h</code>) y modo <code>conciliar_bac</code>.</figcaption>
     </figure>
 
     <!-- SECCIÓN 5 -->
@@ -706,23 +741,23 @@ git pull origin main
     </div>
 
     <figure>
-      <img src="img/04_inspector_mcp.png" alt="Pestaña Inspector Técnico MCP con las 23 herramientas y 7 recursos" />
-      <figcaption><strong>Figura 4.</strong> Pestaña <em>Inspector Técnico MCP</em> mostrando las 23 herramientas y 7 recursos disponibles para ejecución JSON directa sin consumir tokens de Gemini.</figcaption>
+      <img src="img/04_inspector_mcp.png" alt="Pestaña Inspector Técnico MCP con las 26 herramientas y 7 recursos" />
+      <figcaption><strong>Figura 8.</strong> Pestaña <em>Inspector Técnico MCP</em> mostrando las 26 herramientas (incluidas <code>planificar_recursos_propuesta</code>, <code>auditar_propuesta_elementos</code> y <code>diagnosticar_entorno_ms_project</code>) y los 7 recursos para ejecución JSON directa sin consumir tokens de Gemini.</figcaption>
     </figure>
 
     <!-- SECCIÓN 7 -->
     <div class="page-break"></div>
-    <h2>7. Referencia rápida (23 herramientas, 7 recursos y archivos locales)</h2>
+    <h2>7. Referencia rápida (26 herramientas, 7 recursos y archivos locales)</h2>
     <table>
       <thead>
         <tr><th style="width:27%;">Grupo</th><th>Herramientas MCP</th><th class="ctr" style="width:14%;">Modo</th></tr>
       </thead>
       <tbody>
         <tr><td><strong>Presupuesto Excel / BC3</strong></td><td><code>buscar_presupuesto_excel</code>, <code>calcular_parametros_tarea_excel</code>, <code>analizar_archivo_bc3</code></td><td class="ctr">Lectura</td></tr>
-        <tr><td><strong>Propuesta editable</strong></td><td><code>proponer_elementos_ejecucion</code>, <code>consultar_propuesta_elementos</code>, <code>editar_propuesta_elementos</code>, <code>volcar_propuesta_ms_project</code></td><td class="ctr">Borrador / HITL</td></tr>
+        <tr><td><strong>Propuesta editable BC3 → EE</strong></td><td><code>proponer_elementos_ejecucion</code>, <code>consultar_propuesta_elementos</code>, <code>editar_propuesta_elementos</code>, <code>planificar_recursos_propuesta</code>, <code>auditar_propuesta_elementos</code>, <code>volcar_propuesta_ms_project</code></td><td class="ctr">Borrador / HITL</td></tr>
         <tr><td><strong>Condensación directa</strong></td><td><code>condensar_elementos_ejecucion_ms_project</code>, <code>importar_capitulo_excel_a_ms_project</code></td><td class="ctr">HITL</td></tr>
         <tr><td><strong>Edición y recursos</strong></td><td><code>crear_tarea_ms_project</code>, <code>crear_hito_ms_project</code>, <code>crear_tarea_resumen_ms_project</code>, <code>actualizar_avance_tareas_ms_project</code>, <code>modificar_tarea_ms_project</code>, <code>vincular_tareas_ms_project</code>, <code>asignar_equipos_ms_project</code></td><td class="ctr">HITL</td></tr>
-        <tr><td><strong>Informes y auditoría</strong></td><td><code>generar_informe_estado_proyecto</code>, <code>analizar_ruta_critica</code>, <code>auditar_calidad_cronograma_ms_project</code>, <code>generar_informe_evolucion_produccion_mensual</code>, <code>consultar_carga_trabajo_recursos</code>, <code>consultar_detalle_asignaciones_recurso</code>, <code>consultar_equipos_y_costes</code></td><td class="ctr">Lectura</td></tr>
+        <tr><td><strong>Informes, auditoría y diagnóstico</strong></td><td><code>generar_informe_estado_proyecto</code>, <code>analizar_ruta_critica</code>, <code>auditar_calidad_cronograma_ms_project</code>, <code>generar_informe_evolucion_produccion_mensual</code>, <code>consultar_carga_trabajo_recursos</code>, <code>consultar_detalle_asignaciones_recurso</code>, <code>consultar_equipos_y_costes</code>, <code>diagnosticar_entorno_ms_project</code></td><td class="ctr">Lectura</td></tr>
       </tbody>
     </table>
     <p><strong>7 recursos de solo lectura:</strong> <code>project://presupuesto/estructura</code> · <code>project://conocimiento/cbs-wbs-evm</code> · <code>project://estado/resumen</code> · <code>project://ruta-critica/analisis</code> · <code>project://produccion/mensual</code> · <code>project://recursos/carga</code> · <code>project://equipos/costes</code>.</p>
@@ -734,7 +769,8 @@ git pull origin main
         <tr><th style="width:27%;">Síntoma / Error</th><th>Causa y solución recomendada</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>msproject_not_running</code></td><td>Abre tu <code>.mpp</code> en MS Project Desktop. Lanza MS Project e <code>Iniciar_Chat_MSProject.bat</code> con el mismo nivel de privilegios (ambos sin Administrador o ambos como Administrador).</td></tr>
+        <tr><td><code>msproject_not_running</code> / <code>0x80080005</code></td><td>Abre tu <code>.mpp</code> en MS Project Desktop y pulsa <strong>🩺 Diagnóstico</strong> en la cabecera para comprobarlo sin procesos huérfanos. Lanza ambos con el mismo nivel de privilegios (no mezclar Administrador y usuario normal).</td></tr>
+        <tr><td>Error COM <code>1101</code> al crear recursos</td><td>Caracteres prohibidos (<code>[ ] , ;</code>, tabuladores) en nombres de recursos del <code>.bc3</code>. Saneados automáticamente en el volcado atómico; evítalos en altas manuales.</td></tr>
         <tr><td>Error <code>503</code> / <code>429</code> Gemini</td><td>Saturación o límite temporal. Espera unos segundos o cambia a <code>gemini-3.5-flash-lite</code> / <code>gemini-2.5-flash-lite</code> en la cabecera.</td></tr>
         <tr><td>Recurso no visible en Gantt</td><td>Si no se indicó <code>tarea_id</code> / nombre, el recurso se crea <em>solo en el catálogo</em> (Hoja de Recursos). Repite indicando explícitamente el ID de tarea.</td></tr>
         <tr><td>Error de fecha COM</td><td>Usa fechas ISO <code>AAAA-MM-DD</code> (p. ej. <code>2027-08-03</code>); la app las adapta automáticamente a las <code>08:00</code> compatibles con MS Project en español.</td></tr>
@@ -831,7 +867,7 @@ git pull origin main
         <ul>
           <li>Abrir primero el archivo <code>.mpp</code> en MS Project.</li>
           <li>Ejecutar <code>Iniciar_Chat_MSProject.bat</code> (mismos privilegios).</li>
-          <li>Entrar en <code>http://127.0.0.1:8765</code>.</li>
+          <li>Entrar en <code>http://127.0.0.1:8765</code> (<strong>🩺 Diagnóstico</strong> si falla COM).</li>
           <li>Si hay error 503 de Gemini → cambiar a <code>gemini-3.5-flash-lite</code>.</li>
           <li>Tras <code>git pull origin main</code> → cerrar y reabrir el <code>.bat</code>.</li>
         </ul>
@@ -839,11 +875,11 @@ git pull origin main
       <div class="cheat-box">
         <h4>2. Secuencia recomendada (BC3 → MS Project)</h4>
         <ul>
-          <li>Pestaña <strong>Propuesta BC3 → EE</strong> → <strong>📂 Subir .bc3</strong>.</li>
-          <li>Criterio: <code>subcapitulos_y_lotes</code> · Red: <code>constructiva</code> · <code>Ing. ✓</code>.</li>
-          <li>Pulsar <strong>⚡ Generar Propuesta</strong> (crea <code>PROP-XXXX</code>).</li>
-          <li>Revisar KPIs, alertas y <strong>🔎 Detalle</strong> (<code>MAX</code> vs <code>SUM</code>).</li>
-          <li>Editar (dividir, fusionar, mover, cuadrillas) → <strong>🚀 Volcar</strong> (HITL).</li>
+          <li>Pestaña <strong>Propuesta BC3 → EE</strong> → <strong>📂 Subir .bc3/.zip</strong> (o <em>drag &amp; drop</em>).</li>
+          <li><code>subcapitulos_y_lotes</code> · <code>constructiva</code> · <code>Ing. ✓</code> → <strong>⚡ Generar</strong>.</li>
+          <li>Revisar <strong>📊 Mini-Gantt CPM</strong>, <strong>📈 Curva S</strong> y <strong>🔎 Detalle</strong>.</li>
+          <li>Ajustar <strong>👷 Recursos y Tarifas</strong> + <strong>🤖 Auditar propuesta</strong> (1 clic).</li>
+          <li>Exportar <strong>📥 CSV</strong> si aplica → <strong>🚀 Volcar</strong> (HITL + recursos).</li>
         </ul>
       </div>
       <div class="cheat-box">
