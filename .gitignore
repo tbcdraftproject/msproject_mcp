@@ -31,3 +31,6 @@ htmlcov/
 # Runtime BC3 uploads & editable proposals
 data/bc3_imports/
 data/propuestas/
+
+# Portable Windows embedded Python runtime
+python_embed/

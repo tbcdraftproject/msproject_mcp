@@ -63,6 +63,12 @@ git pull origin main
 
 Si la ventana de la aplicación estaba abierta, ciérrala antes de volver a iniciarla.
 
+### Despliegue en equipo (Instalador 1 clic y Paquete Portable)
+
+- **Con Python 3.10+ en el puesto (recomendado)**: haz doble clic en **`Instalar_Equipo.bat`** (crea `.venv`, instala dependencias, añade el acceso directo en el Escritorio mediante **`Crear_Acceso_Directo_Escritorio.bat`** y arranca la app). Para recibir mejoras posteriores, usa **`Actualizar_Equipo.bat`**.
+- **Sin Python ni Git (entornos bloqueados por TI)**: el responsable ejecuta **`Generar_Paquete_Portable.bat`** (`scripts/empaquetar_portable_windows.ps1`) en su PC Windows y comparte el `.zip` generado (`dist/MSProject_Gemini_Bridge_Portable.zip`) con Python embebido y DLLs COM listas sin permisos de Administrador. El técnico solo lo descomprime en `C:\Herramientas\` y abre **`Iniciar_Chat_MSProject.bat`**.
+- **Plantilla de entorno**: consulta **`.env.example`** (nunca compartas tu `.env` real).
+
 ### Arranque diario
 
 1. **Abre tu archivo `.mpp` en Microsoft Project** (o un proyecto nuevo en blanco si vas a volcar un presupuesto).

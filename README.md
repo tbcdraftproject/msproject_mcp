@@ -156,6 +156,13 @@ Abre una ventana de escritorio propia en Windows haciendo **doble clic** en `Ini
 - Pestaña **📋 Propuesta BC3 → EE** para subir un `.bc3` (o elegir hoja Excel), alternar vistas **`📋 Tabla EE`**, **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`** y **`🪟 Gantt + Curva S`** (filtro **`🔥 Solo críticas`**, holguras, fecha de referencia sincronizada con el volcado y exportación **`📥 CSV`**), revisar alertas y contrafactuales `MAX`/`SUM`, gestionar **👷 Recursos y Tarifas** (APU `.bc3` + banco de cuadrillas, tarifas, capacidades y nivelación `FC`), lanzar **🤖 Auditar propuesta** (DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic), editar Elementos de Ejecución con deshacer y volcar con confirmación HITL.
 - Pestaña **🛠️ Inspector Técnico MCP** con las 26 herramientas y 7 recursos.
 
+#### Despliegue en equipo (Instalador 1 clic y Paquete Portable)
+
+- **`Instalar_Equipo.bat`**: doble clic sin PowerShell; comprueba Python `>= 3.10` (evita el *stub* de Microsoft Store), crea `.venv`, instala dependencias, crea un acceso directo en el Escritorio (`Crear_Acceso_Directo_Escritorio.bat`, compatible con Escritorios redirigidos a OneDrive) y abre la aplicación.
+- **`Actualizar_Equipo.bat`**: descarga últimos cambios (`git pull --ff-only origin main` si hay `.git`) y sincroniza dependencias en `.venv`.
+- **`.env.example`**: plantilla segura sin claves reales para configurar `GEMINI_API_KEY` y variables opcionales.
+- **`Generar_Paquete_Portable.bat`** (`scripts/empaquetar_portable_windows.ps1`): genera en `dist/MSProject_Gemini_Bridge_Portable.zip` un paquete **100 % portable** con Python `win-amd64` embebido y DLLs COM de `pywin32` (sin necesidad de Python, Git ni permisos de Administrador en los PCs del equipo). `Iniciar_Chat_MSProject.bat` detecta automáticamente `python_embed\python.exe` o `.venv\Scripts\python.exe`.
+
 ### 3. Modo CLI en Consola (`gemini_client`)
 
 ```bash
