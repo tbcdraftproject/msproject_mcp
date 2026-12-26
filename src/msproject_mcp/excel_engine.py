@@ -8,11 +8,14 @@ servidor MCP.
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
 import unicodedata
-from dataclasses import dataclass
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -340,6 +343,8 @@ class _SheetLayout:
     ci_coef_row: int
     ci_coef_col: int
     header_row: int
+    ci_already_included: bool = False
+    detected_ci_factor: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -371,6 +376,8 @@ class ExcelCalculationEngine:
         self._layouts: dict[str, _SheetLayout] = {}
         self._row_index: dict[str, list[_IndexedRow]] = {}
         self._total_raiz_row: dict[str, int] = {}
+        self._cached_budget_values: dict[str, dict[int, tuple[float | None, float | None, float | None]]] = {}
+        self._full_precision_zero: bool = False
         self._build_metadata_index()
 
     @staticmethod
@@ -420,11 +427,133 @@ class ExcelCalculationEngine:
             f"La hoja {hoja!r} no existe en el libro. Hojas disponibles: {sheets}"
         )
 
+    def _inspect_presto_sheet_xml(
+        self,
+        sheet_name: str,
+        layout: _SheetLayout,
+    ) -> tuple[bool, float, dict[int, tuple[float | None, float | None, float | None]]]:
+        """Inspecciona en memoria el XML de una hoja Presto para detectar fullPrecision=0 y factor CI."""
+        full_prec_zero = False
+        ci_counts: dict[str, int] = {}
+        cached_rows: dict[int, tuple[float | None, float | None, float | None]] = {}
+        try:
+            with zipfile.ZipFile(io.BytesIO(self._workbook_bytes)) as zf:
+                names = set(zf.namelist())
+                if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+                    return False, 1.0, {}
+                ns_m = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                calc_pr = wb_root.find("m:calcPr", ns_m)
+                if calc_pr is not None and str(calc_pr.attrib.get("fullPrecision", "")).strip() == "0":
+                    full_prec_zero = True
+
+                rel_id: str | None = None
+                rid_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                for sh_el in wb_root.findall(".//m:sheets/m:sheet", ns_m):
+                    if sh_el.attrib.get("name") == sheet_name:
+                        rel_id = sh_el.attrib.get(rid_attr)
+                        break
+                if not rel_id:
+                    return full_prec_zero, 1.0, {}
+
+                rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                target_path: str | None = None
+                for rel_el in rels_root:
+                    if rel_el.attrib.get("Id") == rel_id:
+                        raw_t = str(rel_el.attrib.get("Target") or "").lstrip("/")
+                        target_path = raw_t if raw_t.startswith("xl/") else f"xl/{raw_t}"
+                        break
+                if not target_path or target_path not in names:
+                    return full_prec_zero, 1.0, {}
+
+                sst: list[str] = []
+                if "xl/sharedStrings.xml" in names:
+                    sst_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    for si in sst_root.findall("m:si", ns_m):
+                        sst.append("".join(t.text or "" for t in si.findall(".//m:t", ns_m)))
+
+                code_col_let = col_index_to_letter(layout.code_col)
+                nat_col_let = col_index_to_letter(layout.nat_col)
+                can_col_let = col_index_to_letter(layout.can_col)
+                pres_col_let = col_index_to_letter(layout.pres_col)
+                imp_col_let = col_index_to_letter(layout.imp_col)
+
+                sh_root = ET.fromstring(zf.read(target_path))
+                ci_re = re.compile(r"^\s*=?\s*(1\.\d+)\s*\*")
+
+                def _parse_num(raw_s: str | None) -> float | None:
+                    if raw_s is None or not str(raw_s).strip():
+                        return None
+                    try:
+                        return float(raw_s)
+                    except ValueError:
+                        return None
+
+                for row_el in sh_root.findall(".//m:sheetData/m:row", ns_m):
+                    rnum_raw = row_el.attrib.get("r")
+                    if not rnum_raw:
+                        continue
+                    rnum = int(rnum_raw)
+                    row_vals: dict[str, str | None] = {}
+                    row_fms: dict[str, str] = {}
+                    for c_el in row_el.findall("m:c", ns_m):
+                        ref = c_el.attrib.get("r") or ""
+                        col_let = "".join(ch for ch in ref if ch.isalpha())
+                        if col_let not in (code_col_let, nat_col_let, can_col_let, pres_col_let, imp_col_let):
+                            continue
+                        t_attr = c_el.attrib.get("t", "")
+                        v_el = c_el.find("m:v", ns_m)
+                        f_el = c_el.find("m:f", ns_m)
+                        val: str | None = None
+                        if v_el is not None and v_el.text is not None:
+                            if t_attr == "s":
+                                idx_s = int(v_el.text)
+                                val = sst[idx_s] if 0 <= idx_s < len(sst) else None
+                            else:
+                                val = v_el.text
+                        elif t_attr == "inlineStr":
+                            val = "".join(x.text or "" for x in c_el.findall(".//m:t", ns_m))
+                        row_vals[col_let] = val
+                        if f_el is not None and f_el.text:
+                            row_fms[col_let] = f_el.text
+
+                    pres_fm = row_fms.get(pres_col_let)
+                    if pres_fm:
+                        m_ci = ci_re.match(pres_fm)
+                        if m_ci:
+                            fac_s = m_ci.group(1)
+                            ci_counts[fac_s] = ci_counts.get(fac_s, 0) + 1
+
+                    if full_prec_zero:
+                        nat_s = str(row_vals.get(nat_col_let) or "").strip()
+                        code_s = str(row_vals.get(code_col_let) or "").strip()
+                        if code_s and nat_s in ("Capítulo", "Partida"):
+                            cached_rows[rnum] = (
+                                _parse_num(row_vals.get(can_col_let)),
+                                _parse_num(row_vals.get(pres_col_let)),
+                                _parse_num(row_vals.get(imp_col_let)),
+                            )
+        except Exception as exc:
+            logger.debug("No se pudo inspeccionar XML de %s: %s", sheet_name, exc)
+            return False, 1.0, {}
+
+        ci_factor = 1.0
+        if ci_counts:
+            best_fac = max(ci_counts.items(), key=lambda kv: kv[1])[0]
+            ci_factor = round(float(best_fac), 4)
+        return full_prec_zero, ci_factor, cached_rows
+
     def _build_metadata_index(self) -> None:
         wb = self._load_workbook()
         self._sheet_names_cache = self._get_sheet_names(wb)
         for sheet_name in self._sheet_names_cache:
             layout = self._detect_layout(wb, sheet_name)
+            if layout.ci_already_included:
+                fp_zero, ci_fac, cached = self._inspect_presto_sheet_xml(sheet_name, layout)
+                if fp_zero:
+                    self._full_precision_zero = True
+                    self._cached_budget_values[sheet_name] = cached
+                layout = replace(layout, detected_ci_factor=ci_fac)
             self._layouts[sheet_name] = layout
             if layout.kind in ("pem", "pbl"):
                 self._index_budget_sheet(wb, sheet_name, layout)
@@ -432,7 +561,7 @@ class ExcelCalculationEngine:
     @staticmethod
     def _detect_layout(wb: fz.Workbook, sheet_name: str) -> _SheetLayout:
         sh = wb.sheet(sheet_name)
-        preview = sh.get_values(fz.RangeAddress(sheet_name, 1, 1, 15, 11))
+        preview = sh.get_values(fz.RangeAddress(sheet_name, 1, 1, 25, 16))
         for r_idx, row_vals in enumerate(preview, start=1):
             norm = [str(v).strip() if v is not None else "" for v in row_vals]
             if (
@@ -476,6 +605,31 @@ class ExcelCalculationEngine:
                     ci_coef_row=5,
                     ci_coef_col=9,
                     header_row=r_idx,
+                )
+            # Detección generalizada para exportaciones Presto "Presupuesto y Mediciones"
+            norm_map: dict[str, int] = {}
+            for col_i, cell_txt in enumerate(norm, start=1):
+                key = _normalize_budget_text(cell_txt)
+                if key and key not in norm_map:
+                    norm_map[key] = col_i
+            required_keys = ("codigo", "nat", "ud", "resumen", "canpres", "pres", "imppres")
+            if all(k in norm_map for k in required_keys):
+                return _SheetLayout(
+                    kind="pem",
+                    code_col=norm_map["codigo"],
+                    nat_col=norm_map["nat"],
+                    ud_col=norm_map["ud"],
+                    resumen_col=norm_map["resumen"],
+                    can_col=norm_map["canpres"],
+                    pres_col=norm_map["pres"],
+                    imp_col=norm_map["imppres"],
+                    ci_precio_col=None,
+                    ci_imp_col=None,
+                    ci_coef_row=r_idx,
+                    ci_coef_col=norm_map["pres"],
+                    header_row=r_idx,
+                    ci_already_included=True,
+                    detected_ci_factor=1.0,
                 )
         return _SheetLayout(
             kind="generic",
@@ -919,6 +1073,8 @@ class ExcelCalculationEngine:
                     f"{_quote_sheet_name(pbl_sheet)}!"
                     f"${col_index_to_letter(pbl_layout.ci_coef_col)}${pbl_layout.ci_coef_row}"
                 )
+            elif layout.ci_already_included:
+                ci_ref = None
             else:
                 ci_ref = (
                     f"{q_target}!${col_index_to_letter(layout.ci_coef_col)}${layout.ci_coef_row}"
@@ -937,51 +1093,75 @@ class ExcelCalculationEngine:
             wb.set_value(calc, 12, 1, "ProduccionDiariaEUR")
 
             wb.set_formula(calc, 2, 2, f"={can_ref}")
-            wb.set_formula(calc, 4, 2, f"={ci_ref}")
+            if ci_ref is not None:
+                wb.set_formula(calc, 4, 2, f"={ci_ref}")
+            else:
+                eff_ci = (
+                    float(params.coef_costes_indirectos)
+                    if params.coef_costes_indirectos is not None
+                    else float(layout.detected_ci_factor or 1.0)
+                )
+                wb.set_value(calc, 4, 2, eff_ci)
             wb.set_value(calc, 9, 2, float(params.num_equipos))
             wb.set_value(calc, 10, 2, float(params.dias_laborables_mes))
 
             if entry.naturaleza == "Capítulo":
-                if pem_entry is not None and pem_sheet is not None:
+                if pem_entry is not None and pem_sheet is not None and not layout.ci_already_included:
                     pem_layout = self._layouts[pem_sheet]
                     pem_imp_ref = (
                         f"{_quote_sheet_name(pem_sheet)}!"
                         f"{col_index_to_letter(pem_layout.imp_col)}{pem_entry.row}"
                     )
                     wb.set_formula(calc, 5, 2, f"={pem_imp_ref}")
+                    wb.set_formula(calc, 3, 2, "=B5")
+                    wb.set_formula(calc, 6, 2, "=ROUND(B3*B4, 2)")
+                    wb.set_formula(calc, 7, 2, "=ROUND(B5*B4, 2)")
+                elif layout.ci_already_included:
+                    imp_ref = f"{q_target}!{col_index_to_letter(layout.imp_col)}{entry.row}"
+                    wb.set_formula(calc, 7, 2, f"=ROUND({imp_ref}, 2)")
+                    wb.set_formula(calc, 6, 2, "=B7")
+                    wb.set_formula(calc, 5, 2, "=ROUND(B7/B4, 2)")
+                    wb.set_formula(calc, 3, 2, "=B5")
                 else:
                     imp_ref = f"{q_target}!{col_index_to_letter(layout.imp_col)}{entry.row}"
                     wb.set_formula(calc, 5, 2, f"={imp_ref}")
-                wb.set_formula(calc, 3, 2, "=B5")
-                wb.set_formula(calc, 6, 2, "=ROUND(B3*B4, 2)")
-                wb.set_formula(calc, 7, 2, "=ROUND(B5*B4, 2)")
-            else:
-                wb.set_formula(calc, 3, 2, f"={pres_ref}")
-                if pem_entry is not None and pem_sheet is not None:
-                    pem_layout = self._layouts[pem_sheet]
-                    pem_imp_ref = (
-                        f"{_quote_sheet_name(pem_sheet)}!"
-                        f"{col_index_to_letter(pem_layout.imp_col)}{pem_entry.row}"
-                    )
-                    wb.set_formula(calc, 5, 2, f"=ROUND({pem_imp_ref}, 2)")
-                else:
-                    wb.set_formula(calc, 5, 2, "=ROUND(B2*B3, 2)")
-
-                if layout.kind == "pbl" and layout.ci_precio_col and layout.ci_imp_col:
-                    pbl_pu_ci = f"{q_target}!{col_index_to_letter(layout.ci_precio_col)}{entry.row}"
-                    pbl_imp_ci = f"{q_target}!{col_index_to_letter(layout.ci_imp_col)}{entry.row}"
-                    wb.set_formula(calc, 6, 2, f"={pbl_pu_ci}")
-                    wb.set_formula(calc, 7, 2, f"=ROUND({pbl_imp_ci}, 2)")
-                elif pbl_entry is not None and pbl_sheet is not None:
-                    pbl_layout = self._layouts[pbl_sheet]
-                    q_pbl = _quote_sheet_name(pbl_sheet)
-                    pbl_pu_ci = f"{q_pbl}!{col_index_to_letter(pbl_layout.ci_precio_col or 9)}{pbl_entry.row}"
-                    pbl_imp_ci = f"{q_pbl}!{col_index_to_letter(pbl_layout.ci_imp_col or 10)}{pbl_entry.row}"
-                    wb.set_formula(calc, 6, 2, f"={pbl_pu_ci}")
-                    wb.set_formula(calc, 7, 2, f"=ROUND({pbl_imp_ci}, 2)")
-                else:
+                    wb.set_formula(calc, 3, 2, "=B5")
                     wb.set_formula(calc, 6, 2, "=ROUND(B3*B4, 2)")
-                    wb.set_formula(calc, 7, 2, "=ROUND(B2*B6, 2)")
+                    wb.set_formula(calc, 7, 2, "=ROUND(B5*B4, 2)")
+            else:
+                if layout.ci_already_included and pbl_sheet is None:
+                    imp_ref = f"{q_target}!{col_index_to_letter(layout.imp_col)}{entry.row}"
+                    wb.set_formula(calc, 6, 2, f"={pres_ref}")
+                    wb.set_formula(calc, 7, 2, f"=ROUND({imp_ref}, 2)")
+                    wb.set_formula(calc, 3, 2, "=ROUND(B6/B4, 4)")
+                    wb.set_formula(calc, 5, 2, "=ROUND(B7/B4, 2)")
+                else:
+                    wb.set_formula(calc, 3, 2, f"={pres_ref}")
+                    if pem_entry is not None and pem_sheet is not None:
+                        pem_layout = self._layouts[pem_sheet]
+                        pem_imp_ref = (
+                            f"{_quote_sheet_name(pem_sheet)}!"
+                            f"{col_index_to_letter(pem_layout.imp_col)}{pem_entry.row}"
+                        )
+                        wb.set_formula(calc, 5, 2, f"=ROUND({pem_imp_ref}, 2)")
+                    else:
+                        wb.set_formula(calc, 5, 2, "=ROUND(B2*B3, 2)")
+
+                    if layout.kind == "pbl" and layout.ci_precio_col and layout.ci_imp_col:
+                        pbl_pu_ci = f"{q_target}!{col_index_to_letter(layout.ci_precio_col)}{entry.row}"
+                        pbl_imp_ci = f"{q_target}!{col_index_to_letter(layout.ci_imp_col)}{entry.row}"
+                        wb.set_formula(calc, 6, 2, f"={pbl_pu_ci}")
+                        wb.set_formula(calc, 7, 2, f"=ROUND({pbl_imp_ci}, 2)")
+                    elif pbl_entry is not None and pbl_sheet is not None:
+                        pbl_layout = self._layouts[pbl_sheet]
+                        q_pbl = _quote_sheet_name(pbl_sheet)
+                        pbl_pu_ci = f"{q_pbl}!{col_index_to_letter(pbl_layout.ci_precio_col or 9)}{pbl_entry.row}"
+                        pbl_imp_ci = f"{q_pbl}!{col_index_to_letter(pbl_layout.ci_imp_col or 10)}{pbl_entry.row}"
+                        wb.set_formula(calc, 6, 2, f"={pbl_pu_ci}")
+                        wb.set_formula(calc, 7, 2, f"=ROUND({pbl_imp_ci}, 2)")
+                    else:
+                        wb.set_formula(calc, 6, 2, "=ROUND(B3*B4, 2)")
+                        wb.set_formula(calc, 7, 2, "=ROUND(B2*B6, 2)")
 
             # Fórmula de duración según modo acordado (Partida física/mes vs Capítulo económico)
             if entry.naturaleza == "Partida":
@@ -1265,6 +1445,8 @@ class ExcelCalculationEngine:
             coef_raw = self._eval_numeric(
                 wb, pbl_sheet, pbl_layout.ci_coef_row, pbl_layout.ci_coef_col
             )
+        elif target_layout.ci_already_included:
+            coef_raw = float(target_layout.detected_ci_factor or 1.0)
         else:
             coef_raw = self._eval_numeric(
                 wb, target_sheet, target_layout.ci_coef_row, target_layout.ci_coef_col
@@ -1344,25 +1526,41 @@ class ExcelCalculationEngine:
             pem_entry = self._find_paired_row(entry, pem_sheet)
             pbl_entry = self._find_paired_row(entry, pbl_sheet)
 
-            can_val = self._eval_numeric(wb, target_sheet, entry.row, target_layout.can_col) or 0.0
-            pu_pem_val = (
-                self._eval_numeric(wb, target_sheet, entry.row, target_layout.pres_col) or 0.0
+            cached_tuple = (
+                self._cached_budget_values.get(target_sheet, {}).get(entry.row)
+                if (target_layout.ci_already_included and self._full_precision_zero)
+                else None
             )
-            if pem_entry is not None and pem_sheet is not None and pem_layout is not None:
-                imp_pem_val = (
-                    self._eval_numeric(wb, pem_sheet, pem_entry.row, pem_layout.imp_col) or 0.0
-                )
+            if cached_tuple is not None:
+                c_can, c_pres, c_imp = cached_tuple
+                can_val = c_can if c_can is not None else (self._eval_numeric(wb, target_sheet, entry.row, target_layout.can_col) or 0.0)
+                pu_raw_val = c_pres if c_pres is not None else (self._eval_numeric(wb, target_sheet, entry.row, target_layout.pres_col) or 0.0)
+                imp_raw_val = c_imp if c_imp is not None else (self._eval_numeric(wb, target_sheet, entry.row, target_layout.imp_col) or 0.0)
             else:
-                imp_pem_val = (
-                    self._eval_numeric(wb, target_sheet, entry.row, target_layout.imp_col) or 0.0
-                )
+                can_val = self._eval_numeric(wb, target_sheet, entry.row, target_layout.can_col) or 0.0
+                pu_raw_val = self._eval_numeric(wb, target_sheet, entry.row, target_layout.pres_col) or 0.0
+                imp_raw_val = self._eval_numeric(wb, target_sheet, entry.row, target_layout.imp_col) or 0.0
+
+            pu_ci_val: float | None = None
+            imp_ci_val: float | None = None
+            if target_layout.ci_already_included and pbl_sheet is None:
+                imp_ci_val = round(imp_raw_val, 2)
+                pu_ci_val = round(pu_raw_val, 4)
+                imp_pem_val = round(imp_ci_val / coef_ci, 2) if coef_ci > 0 else imp_ci_val
+                pu_pem_val = round(pu_ci_val / coef_ci, 4) if coef_ci > 0 else pu_ci_val
+            else:
+                pu_pem_val = pu_raw_val
+                if pem_entry is not None and pem_sheet is not None and pem_layout is not None:
+                    imp_pem_val = (
+                        self._eval_numeric(wb, pem_sheet, pem_entry.row, pem_layout.imp_col) or 0.0
+                    )
+                else:
+                    imp_pem_val = imp_raw_val
 
             if entry.naturaleza == "Capítulo" and imp_pem_val > 0 and pu_pem_val == 0:
                 pu_pem_val = imp_pem_val
 
-            pu_ci_val: float | None = None
-            imp_ci_val: float | None = None
-            if pbl_entry is not None and pbl_sheet is not None and pbl_layout is not None:
+            if imp_ci_val is None and pbl_entry is not None and pbl_sheet is not None and pbl_layout is not None:
                 if pbl_layout.ci_imp_col is not None:
                     imp_ci_val = self._eval_numeric(
                         wb, pbl_sheet, pbl_entry.row, pbl_layout.ci_imp_col
@@ -1776,6 +1974,8 @@ class ExcelCalculationEngine:
                 f"{_quote_sheet_name(pbl_sheet)}!"
                 f"${col_index_to_letter(pbl_layout.ci_coef_col)}${pbl_layout.ci_coef_row}"
             )
+        elif target_layout.ci_already_included:
+            ci_ref = None
         else:
             ci_ref = (
                 f"{q_target}!${col_index_to_letter(target_layout.ci_coef_col)}${target_layout.ci_coef_row}"
@@ -1808,21 +2008,42 @@ class ExcelCalculationEngine:
             pres_ref = f"{q_target}!{col_index_to_letter(target_layout.pres_col)}{op.row}"
 
             wb.set_formula(calc, r, 1, f"={can_ref}")
-            wb.set_formula(calc, r, 3, f"={ci_ref}")
+            if ci_ref is not None:
+                wb.set_formula(calc, r, 3, f"={ci_ref}")
+            else:
+                eff_ci_chap = (
+                    float(coef_costes_indirectos)
+                    if coef_costes_indirectos is not None
+                    else float(target_layout.detected_ci_factor or 1.0)
+                )
+                wb.set_value(calc, r, 3, eff_ci_chap)
 
             if op.naturaleza == "Capítulo":
-                if pem_e is not None and pem_sheet is not None and pem_layout is not None:
-                    pem_imp_ref = (
-                        f"{_quote_sheet_name(pem_sheet)}!"
-                        f"{col_index_to_letter(pem_layout.imp_col)}{pem_e.row}"
-                    )
-                    wb.set_formula(calc, r, 4, f"=ROUND({pem_imp_ref}, 2)")
-                else:
+                if target_layout.ci_already_included and pbl_sheet is None:
                     imp_ref = f"{q_target}!{col_index_to_letter(target_layout.imp_col)}{op.row}"
-                    wb.set_formula(calc, r, 4, f"=ROUND({imp_ref}, 2)")
-                wb.set_formula(calc, r, 2, f"=D{r}")
-                wb.set_formula(calc, r, 5, f"=ROUND(B{r}*C{r}, 4)")
-                wb.set_formula(calc, r, 6, f"=ROUND(D{r}*C{r}, 2)")
+                    wb.set_formula(calc, r, 6, f"=ROUND({imp_ref}, 2)")
+                    wb.set_formula(calc, r, 5, f"=F{r}")
+                    wb.set_formula(calc, r, 4, f"=ROUND(F{r}/C{r}, 2)")
+                    wb.set_formula(calc, r, 2, f"=D{r}")
+                else:
+                    if pem_e is not None and pem_sheet is not None and pem_layout is not None:
+                        pem_imp_ref = (
+                            f"{_quote_sheet_name(pem_sheet)}!"
+                            f"{col_index_to_letter(pem_layout.imp_col)}{pem_e.row}"
+                        )
+                        wb.set_formula(calc, r, 4, f"=ROUND({pem_imp_ref}, 2)")
+                    else:
+                        imp_ref = f"{q_target}!{col_index_to_letter(target_layout.imp_col)}{op.row}"
+                        wb.set_formula(calc, r, 4, f"=ROUND({imp_ref}, 2)")
+                    wb.set_formula(calc, r, 2, f"=D{r}")
+                    wb.set_formula(calc, r, 5, f"=ROUND(B{r}*C{r}, 4)")
+                    wb.set_formula(calc, r, 6, f"=ROUND(D{r}*C{r}, 2)")
+            elif target_layout.ci_already_included and pbl_sheet is None:
+                imp_ref = f"{q_target}!{col_index_to_letter(target_layout.imp_col)}{op.row}"
+                wb.set_formula(calc, r, 5, f"={pres_ref}")
+                wb.set_formula(calc, r, 6, f"=ROUND({imp_ref}, 2)")
+                wb.set_formula(calc, r, 2, f"=ROUND(E{r}/C{r}, 4)")
+                wb.set_formula(calc, r, 4, f"=ROUND(F{r}/C{r}, 2)")
             else:
                 wb.set_formula(calc, r, 2, f"={pres_ref}")
                 if pem_e is not None and pem_sheet is not None and pem_layout is not None:

@@ -242,7 +242,27 @@ def default_recursos_config() -> dict[str, Any]:
     }
 
 
+_SEG_TITLE_KEYWORDS: tuple[str, ...] = (
+    "seguridad",
+    "salud",
+    "residuo",
+    "ambiental",
+    "auscult",
+    "protecciones individuales",
+    "protecciones colectivas",
+    "higiene y bienestar",
+    "prevencion",
+    "primeros auxilios",
+)
+
+
 def _infer_lot_code_for_element(el: dict[str, Any]) -> str:
+    header_haystack = _norm_txt(
+        f"{el.get('nombre_tarea') or ''} {el.get('capitulo_origen_wbs') or ''} "
+        f"{el.get('subcontrata_o_lote') or ''}"
+    )
+    if any(kw in header_haystack for kw in _SEG_TITLE_KEYWORDS):
+        return "LOTE-SEG"
     raw_lot = str(el.get("lot_code") or "").strip().upper()
     if raw_lot in _TRADE_CREW_CATALOG and raw_lot != "LOTE-DEM":
         return raw_lot
@@ -250,8 +270,7 @@ def _infer_lot_code_for_element(el: dict[str, Any]) -> str:
         str(d.get("resumen") or "") for d in (el.get("partidas_detalle") or [])[:12]
     )
     haystack = _norm_txt(
-        f"{el.get('nombre_tarea') or ''} {el.get('subcontrata_o_lote') or ''} "
-        f"{el.get('sistema_constructivo') or ''} {part_summaries}"
+        f"{header_haystack} {el.get('sistema_constructivo') or ''} {part_summaries}"
     )
     for lot_code, _lot_name, keywords in _TRADE_LOT_RULES:
         eff_keywords = (

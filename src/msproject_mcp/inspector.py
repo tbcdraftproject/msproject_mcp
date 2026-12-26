@@ -39,13 +39,14 @@ from google.genai import types
 from mcp import ClientSession
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from msproject_mcp import configure_stderr_logging
 from msproject_mcp import server as mcp_server
 from msproject_mcp.bc3_parser import parse_bc3_file
 from msproject_mcp.diagnostics import collect_environment_diagnostics
+from msproject_mcp.mspdi_exporter import export_proposal_to_mspdi_xml
 from msproject_mcp.gemini_client import (
     DEFAULT_GEMINI_MODEL,
     FALLBACK_GEMINI_MODELS,
@@ -1662,6 +1663,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
             </select>
             <label title="Fecha de inicio de referencia para estimar calendario"><span style="font-size:0.78rem;">📅</span> <input id="propRefStartDate" type="date" value="2027-01-11" onchange="renderProposalWorkspace()" style="width:124px;" /></label>
             <button class="mini-btn" onclick="exportProposalScheduleCsv()" title="Exportar cronograma CPM y Curva S mensual a CSV (Excel)">📥 CSV</button>
+            <button class="mini-btn" onclick="exportProposalMspdiXml()" title="Descargar archivo XML nativo para abrir directamente en Microsoft Project">📥 MS Project (.xml)</button>
           </div>
         </div>
 
@@ -3496,6 +3498,23 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       setPropStatus("CSV exportado con cronograma CPM y Curva S mensual.", "ok");
+    }
+
+    function exportProposalMspdiXml() {
+      if (!propState.summary || !propState.activeId) {
+        setPropStatus("No hay propuesta cargada para exportar a MS Project (.xml).", "warn");
+        return;
+      }
+      const refEl = document.getElementById("propRefStartDate");
+      const fi = (refEl && refEl.value) ? refEl.value.trim() : "2027-01-11";
+      const url = `/api/propuesta/exportar-mspdi?propuesta_id=${encodeURIComponent(propState.activeId)}&fecha_inicio=${encodeURIComponent(fi)}`;
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${propState.summary.propuesta_id}_v${propState.summary.version || 1}_msproject.xml`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setPropStatus("Descargando XML nativo para Microsoft Project (MSPDI)...", "ok");
     }
 
     async function inspectElement(code) {
@@ -5469,6 +5488,39 @@ def create_inspector_app(
         payload["sugerencias_ia_descartadas"] = descartadas
         return JSONResponse(payload)
 
+    async def api_export_mspdi(request: Request) -> Response:
+        qp = request.query_params
+        propuesta_id = str(qp.get("propuesta_id") or "").strip() or None
+        fecha_inicio = str(qp.get("fecha_inicio") or "2027-01-11").strip() or "2027-01-11"
+        asignar_rec = str(qp.get("asignar_recursos") or "1").strip().lower() not in ("0", "false", "no")
+        modo_coste = str(qp.get("modo_coste_recursos") or "").strip() or None
+        store = mcp_server.get_proposal_store()
+        try:
+            xml_str, meta = await asyncio.to_thread(
+                export_proposal_to_mspdi_xml,
+                store,
+                propuesta_id,
+                None,
+                fecha_inicio=fecha_inicio,
+                asignar_recursos=asignar_rec,
+                modo_coste_recursos=modo_coste,
+            )
+        except ValueError as exc:
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=404)
+        except Exception as exc:
+            logger.exception("Error exportando propuesta a MSPDI XML")
+            return JSONResponse(
+                {"status": "error", "message": format_exception_message(exc)},
+                status_code=500,
+            )
+        safe_pid = re.sub(r"[^A-Za-z0-9_-]", "_", str(meta.get("propuesta_id") or "propuesta"))
+        fname = f"{safe_pid}_v{meta.get('version', 1)}_msproject.xml"
+        return Response(
+            content=xml_str.encode("utf-8"),
+            media_type="application/xml; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
     routes = [
         Route("/", endpoint=index, methods=["GET"]),
         Route("/api/config", endpoint=api_config, methods=["GET"]),
@@ -5480,6 +5532,7 @@ def create_inspector_app(
         Route("/api/chat/reset", endpoint=api_chat_reset, methods=["POST"]),
         Route("/api/propuesta/upload-bc3", endpoint=api_upload_bc3, methods=["POST"]),
         Route("/api/propuesta/auditar", endpoint=api_audit_proposal, methods=["POST"]),
+        Route("/api/propuesta/exportar-mspdi", endpoint=api_export_mspdi, methods=["GET"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),
         Route("/api/call-tool", endpoint=api_call_tool, methods=["POST"]),
         Route("/api/read-resource", endpoint=api_read_resource, methods=["POST"]),
