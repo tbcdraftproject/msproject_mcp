@@ -162,6 +162,7 @@ Abre una ventana de escritorio propia en Windows haciendo **doble clic** en `Ini
 - **`Actualizar_Equipo.bat`**: descarga últimos cambios (`git pull --ff-only origin main` si hay `.git`) y sincroniza dependencias en `.venv`.
 - **`.env.example`**: plantilla segura sin claves reales para configurar `GEMINI_API_KEY` y variables opcionales.
 - **`Generar_Paquete_Portable.bat`** (`scripts/empaquetar_portable_windows.ps1`): genera en `dist/MSProject_Gemini_Bridge_Portable.zip` un paquete **100 % portable** con Python `win-amd64` embebido y DLLs COM de `pywin32` (sin necesidad de Python, Git ni permisos de Administrador en los PCs del equipo). `Iniciar_Chat_MSProject.bat` detecta automáticamente `python_embed\python.exe` o `.venv\Scripts\python.exe`.
+- **`scripts/build_windows_installer.py` + `scripts/installer_windows.nsi`**: constructor multiplataforma (Linux/Windows con `makensis` / NSIS) que genera el **instalador ejecutable gráfico `.exe` en español** (`dist/Instalar_MSProject_Gemini_Bridge_v<ver>_Setup.exe`, instalación por usuario en `%LOCALAPPDATA%` sin UAC), el **`.zip` portable equivalente** y `dist/SHA256SUMS.txt` con validación de cabeceras PE `win-amd64`, `.pth` ASCII sin BOM y privacidad (preserva `.env` y `data\propuestas\` al actualizar o desinstalar).
 
 ### 3. Modo CLI en Consola (`gemini_client`)
 

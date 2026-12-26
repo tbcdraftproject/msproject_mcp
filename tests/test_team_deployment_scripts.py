@@ -14,6 +14,8 @@ DEPLOYMENT_FILES = [
     "Crear_Acceso_Directo_Escritorio.bat",
     "Generar_Paquete_Portable.bat",
     "scripts/empaquetar_portable_windows.ps1",
+    "scripts/installer_windows.nsi",
+    "scripts/build_windows_installer.py",
 ]
 
 
@@ -72,3 +74,23 @@ def test_portable_packager_script_guarantees_relocation_and_security() -> None:
     gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "python_embed/" in gitignore
     assert "!.env.example" in gitignore
+
+
+def test_nsis_installer_and_builder_guarantees() -> None:
+    nsi = (REPO_ROOT / "scripts" / "installer_windows.nsi").read_text(encoding="utf-8")
+    assert "Unicode True" in nsi
+    assert "RequestExecutionLevel user" in nsi
+    assert '!insertmacro MUI_LANGUAGE "Spanish"' in nsi
+    assert "MUI_FINISHPAGE_RUN_FUNCTION LaunchApp" in nsi
+    assert "Desinstalar.exe" in nsi
+    # Verifica que no borra recursivamente data\ (preserva .env y data\propuestas\)
+    assert 'RMDir /r "$INSTDIR\\data"' not in nsi
+    assert 'RMDir "$INSTDIR\\data"' in nsi
+
+    builder = (REPO_ROOT / "scripts" / "build_windows_installer.py").read_text(encoding="utf-8")
+    assert "_is_valid_pe" in builder
+    assert "0x8664" in builder
+    assert 'encode("ascii")' in builder
+    assert "pywin32_system32" in builder
+    assert "makensis" in builder
+    assert "SHA256SUMS.txt" in builder
