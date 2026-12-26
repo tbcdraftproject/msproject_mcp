@@ -71,9 +71,8 @@ CRITICAL_PACKAGES: tuple[str, ...] = (
     "cryptography",
 )
 
-FORBIDDEN_NAME_TOKENS: tuple[str, ...] = (
-    "zarzalejo",
-)
+ALLOWED_DATA_EXTENSIONS_NAME: str = SAMPLE_EXCEL_REL.name
+DATA_SENSITIVE_EXTENSIONS: tuple[str, ...] = (".xlsx", ".xlsm", ".bc3", ".xml", ".mpp")
 
 
 def _read_app_version() -> str:
@@ -333,9 +332,13 @@ def _verify_stage_bundle(stage_root: Path) -> None:
             errors.append(f"Archivo prohibido .env detectado: {item}")
         if item.is_file() and low_name.startswith("prop-") and low_name.endswith(".json"):
             errors.append(f"Propuesta privada detectada: {item}")
-        for tok in FORBIDDEN_NAME_TOKENS:
-            if tok in low_name:
-                errors.append(f"Archivo privado ({tok}) detectado: {item}")
+        if (
+            item.is_file()
+            and "python_embed" not in item.parts
+            and item.suffix.lower() in DATA_SENSITIVE_EXTENSIONS
+            and item.name != ALLOWED_DATA_EXTENSIONS_NAME
+        ):
+            errors.append(f"Archivo de proyecto no autorizado detectado: {item.relative_to(stage_root)}")
 
     embed_dir = stage_root / "python_embed"
     so_files = list(embed_dir.rglob("*.so")) + list(embed_dir.rglob("*.so.*"))
