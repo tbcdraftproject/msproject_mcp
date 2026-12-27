@@ -1,6 +1,6 @@
 # MSProject MCP Bridge (`msproject_mcp`)
 
-Servidor **Model Context Protocol (MCP)** para **Microsoft Project** conectado a **Google Gemini** (`gemini-3.8-flash`) y apoyado en un motor de cálculo presupuestario auxiliar en Excel (**`formualizer`** en Rust).
+Servidor **Model Context Protocol (MCP)** para **Microsoft Project** conectado a **Gemini, OpenAI, Anthropic u Ollama** (multi-LLM) y apoyado en un motor de cálculo presupuestario auxiliar en Excel (**`formualizer`** en Rust).
 
 > **Manual para técnicos y planificadores:**
 > - Markdown (lectura en GitHub): [`docs/MANUAL_TECNICO_USUARIO.md`](docs/MANUAL_TECNICO_USUARIO.md)

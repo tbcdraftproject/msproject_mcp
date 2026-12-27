@@ -35,7 +35,6 @@ from typing import Any
 import anyio
 import httpx
 from google import genai
-from google.genai import errors as genai_errors
 from google.genai import types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client

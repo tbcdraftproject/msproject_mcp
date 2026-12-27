@@ -414,7 +414,6 @@ def contents_to_openai_messages(
     auto_seq = 0
 
     def _flush_unclosed_calls() -> None:
-        nonlocal pending_calls
         while pending_calls:
             cid, cname = pending_calls.pop(0)
             messages.append(
@@ -551,7 +550,6 @@ def contents_to_anthropic_messages(
             messages.append({"role": role, "content": ordered})
 
     def _flush_unclosed_calls() -> None:
-        nonlocal pending_calls
         if not pending_calls:
             return
         blocks: list[dict[str, Any]] = []

@@ -13,7 +13,6 @@ import ast
 import datetime as dt
 import hashlib
 import json
-import os
 import re
 import shutil
 import struct

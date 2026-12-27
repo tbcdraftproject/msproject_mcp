@@ -9,9 +9,8 @@ dependencias ``FC/CC/FF/CF`` con retardos, recursos, asignaciones, conciliación
 
 from __future__ import annotations
 
-import math
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from xml.dom import minidom
@@ -378,7 +377,6 @@ def export_proposal_to_mspdi_xml(
                 continue
             dur_u = max(0.0, float(dur_by_uid.get(u, 0.0)))
             es_u = es_days.get(u, 0.0)
-            ef_u = ef_days.get(u, es_u + dur_u)
             t_start = _add_working_days(
                 base_start, es_u, as_finish=False, cal_cfg=cal_cfg, holidays_map=holidays_map
             )
@@ -469,7 +467,6 @@ def export_proposal_to_mspdi_xml(
             continue
         dur_u = dur_by_uid[u]
         es_u = es_days[u]
-        ef_u = ef_days[u]
         if ttype == "hito":
             if es_u > 0.0:
                 s_dt = _add_working_days(

@@ -17,7 +17,6 @@ import json
 import os
 import re
 import sys
-import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -35,7 +34,6 @@ from msproject_mcp.engineering_rules import (
     build_schedule_quality_audit_report,
 )
 from msproject_mcp.analytics import (
-    AggregatedEquipmentCostItem,
     CriticalPathReport,
     EquipmentCostsReport,
     MonthlyBucketAccum,
