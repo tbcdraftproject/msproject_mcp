@@ -497,6 +497,7 @@ def _condensar_core(
     dias_curado_hormigon: float = 7.0,
     factor_climatico_pct: float = 0.0,
     turnos_por_dia: float = 1.0,
+    banco_empresa: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Condensa partidas CBS en Elementos de Ejecución ($E_k$) listos para MS Project."""
     eff_ing = bool(aplicar_criterio_ingenieril)
@@ -507,6 +508,9 @@ def _condensar_core(
         "partidas_con_cuadrillas_multiples": 0,
         "codigos_loe": [],
     }
+    if isinstance(banco_empresa, dict):
+        sup_stats["banco_id"] = banco_empresa.get("bank_id")
+        sup_stats["banco_nombre"] = banco_empresa.get("nombre")
     pure_loe_codes: set[str] = set()
     try:
         rel_default = _normalize_internal_relation(relacion_interna)
@@ -1845,6 +1849,7 @@ def _condensar_core(
                     sp.resumen,
                     float(eff_pu) * float(eff_coef_ci),
                     default_prod_eur=el_prod,
+                    bank=banco_empresa,
                 )
                 m_dur = bank_res.modo_duracion
                 if bank_res.rendimiento_fisico is not None:

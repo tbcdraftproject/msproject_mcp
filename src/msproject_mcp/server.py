@@ -1021,6 +1021,7 @@ def proponer_elementos_ejecucion(
     dias_curado_hormigon: float = 7.0,
     factor_climatico_pct: float = 0.0,
     turnos_por_dia: float = 1.0,
+    banco_id: str | None = None,
 ) -> dict[str, Any]:
     """Importa un presupuesto ``.bc3`` o Excel y crea una propuesta editable de Elementos de Ejecución ($E_k$).
 
@@ -1067,6 +1068,7 @@ def proponer_elementos_ejecucion(
         dias_curado_hormigon: Días de curado FC+Nd en hormigón estructural.
         factor_climatico_pct: Porcentaje adicional por pérdida climática.
         turnos_por_dia: Número de turnos diarios (1 a 3).
+        banco_id: Identificador opcional de banco corporativo de rendimientos, cuadrillas y tarifas.
     """
     try:
         excel_eng: ExcelCalculationEngine | None = None if ruta_bc3 else get_excel_engine_for_path(ruta_excel)
@@ -1110,6 +1112,7 @@ def proponer_elementos_ejecucion(
             dias_curado_hormigon=dias_curado_hormigon,
             factor_climatico_pct=factor_climatico_pct,
             turnos_por_dia=turnos_por_dia,
+            banco_id=banco_id,
         )
     except MSProjectAdapterError as exc:
         return exc.to_error_dict()
@@ -1207,17 +1210,20 @@ def editar_propuesta_elementos(
     turnos_por_dia: float | None = None,
     regenerar_red: bool = False,
     calendario_config: dict[str, Any] | None = None,
+    banco_id: str | None = None,
+    zonas: list[dict[str, Any]] | None = None,
+    retardo_dias: float | None = None,
 ) -> dict[str, Any]:
     """Edita atómicamente una propuesta de Elementos de Ejecución y recalcula con ``formualizer``.
 
     Soporta renombrar, modificar, mover partidas, fusionar, dividir, crear, eliminar,
     ajustar rendimientos/equipos/red, clonar escenarios What-If, configurar calendario
-    laboral y deshacer, con rollback automático ante violaciones de Regla 1 o
-    sobreasignación presupuestaria (>100%).
+    laboral, aplicar banco corporativo, zonificar por tramos y deshacer, con rollback
+    automático ante violaciones de Regla 1 o sobreasignación presupuestaria (>100%).
 
     Args:
         propuesta_id: Identificador de la propuesta (omite para usar la activa).
-        accion: Acción individual (``renombrar``, ``modificar_elemento``, ``mover_partidas``, ``fusionar``, ``dividir``, ``crear_elemento``, ``eliminar_elemento``, ``ajustar_partidas``, ``ajustar_parametros``, ``clonar``, ``configurar_calendario``, ``deshacer``).
+        accion: Acción individual (``renombrar``, ``modificar_elemento``, ``mover_partidas``, ``fusionar``, ``dividir``, ``crear_elemento``, ``eliminar_elemento``, ``ajustar_partidas``, ``ajustar_parametros``, ``clonar``, ``configurar_calendario``, ``aplicar_banco``, ``zonificar``, ``deshacer``).
         operaciones: Lista opcional de operaciones por lote.
         codigo_elemento: Código del EE objetivo.
         codigos_elementos: Lista de códigos de EE para fusionar o eliminar.
@@ -1236,8 +1242,8 @@ def editar_propuesta_elementos(
         ordenes_partidas: Identificadores únicos ``orden_origen`` de partidas.
         factor: Fracción (0..1) a mover o asignar.
         factor_division: Fracción (0..1) enviada al segundo EE al dividir.
-        vinculo_division: Vínculo entre partes al dividir (``FC``, ``CC`` o ``paralelo``).
-        capitulo_padre_wbs: Capítulo WBS padre opcional.
+        vinculo_division: Vínculo entre partes al dividir o zonificar (``FC``, ``CC``, ``FF`` o ``paralelo``).
+        capitulo_padre_wbs: Capítulo WBS padre opcional (o capítulo a zonificar en ``accion='zonificar'``).
         extraer_de_existentes: En ``crear_elemento``, extrae las partidas desde otros EEs.
         rendimientos_por_partida: Mapa ``codigo_o_#orden -> rendimiento``.
         equipos_por_partida: Mapa ``codigo_o_#orden -> num_equipos``.
@@ -1249,6 +1255,9 @@ def editar_propuesta_elementos(
         turnos_por_dia: Turnos diarios de trabajo.
         regenerar_red: Si True recalcula automáticamente todas las precedencias.
         calendario_config: Configuración de calendario laboral (``perfil``, ``jornada_verano``, ``incluir_puentes_convenio``, ``trasladar_domingos``, ``festivos_extra``).
+        banco_id: Identificador del banco corporativo para ``accion='aplicar_banco'``.
+        zonas: Lista de tramos/frentes ``[{'codigo': 'T1', 'nombre': 'Tramo 1', 'peso': 50}, ...]`` para ``accion='zonificar'``.
+        retardo_dias: Decalaje en días entre tramos para ``accion='zonificar'``.
     """
     try:
         store = get_proposal_store()
@@ -1293,6 +1302,9 @@ def editar_propuesta_elementos(
             turnos_por_dia=turnos_por_dia,
             regenerar_red=regenerar_red,
             calendario_config=calendario_config,
+            banco_id=banco_id,
+            zonas=zonas,
+            retardo_dias=retardo_dias,
         )
     except Exception as exc:
         logger.exception("Error inesperado en editar_propuesta_elementos")

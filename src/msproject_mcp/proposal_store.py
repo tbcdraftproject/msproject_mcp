@@ -38,6 +38,7 @@ from msproject_mcp.resource_planner import (
     build_resource_leveling_operations,
     default_recursos_config,
 )
+from msproject_mcp.corporate_bank import CorporateBankStore, DEFAULT_BANK_ID
 from msproject_mcp.work_calendar import (
     default_calendario_config,
     normalize_calendario_config,
@@ -490,6 +491,12 @@ class ProposalStore:
         self._bc3_cache: dict[tuple[str, int], BC3Document] = {}
         self._excel_cache: dict[tuple[str, int, int], ExcelCalculationEngine] = {}
         self._loaded_from_disk: bool = False
+        bank_dir = (self._persist_dir.parent / "bancos_empresa") if self._persist_dir is not None else None
+        self._bank_store = CorporateBankStore(persist_dir=bank_dir)
+
+    @property
+    def bank_store(self) -> CorporateBankStore:
+        return self._bank_store
 
     def _ensure_loaded_from_disk(self) -> None:
         if self._loaded_from_disk:
@@ -937,6 +944,15 @@ class ProposalStore:
             "duracion_estimada_red_dias": dur_net,
             "duracion_estimada_meses": round(dur_net / dm, 2),
             "fecha_inicio_referencia": eff_start,
+            "banco_id": (
+                (prop.get("banco_empresa_snapshot") or {}).get("bank_id")
+                or cfg.get("banco_id")
+                or DEFAULT_BANK_ID
+            ),
+            "banco_nombre": (
+                (prop.get("banco_empresa_snapshot") or {}).get("nombre")
+                or "Estándar Ingeniería (por defecto)"
+            ),
             "calendario": calendario_summary,
             "curva_s": curva_s,
             "supuestos_ingenieriles": plan.get("supuestos_ingenieriles") or {},
@@ -969,6 +985,7 @@ class ProposalStore:
         excel_engine: ExcelCalculationEngine | None,
         elementos_spec: list[dict[str, Any]] | None = None,
         conservar_alcance_origen: bool = False,
+        banco_empresa: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         ruta_bc3 = cfg.get("ruta_bc3")
         ruta_excel = cfg.get("ruta_excel")
@@ -1026,6 +1043,7 @@ class ProposalStore:
             "dias_curado_hormigon": float(cfg.get("dias_curado_hormigon", 7.0)),
             "factor_climatico_pct": float(cfg.get("factor_climatico_pct", 0.0)),
             "turnos_por_dia": float(cfg.get("turnos_por_dia", 1.0)),
+            "banco_empresa": banco_empresa,
         }
         return condensar_cbs_a_elementos_ejecucion(**kwargs)
 
@@ -1077,6 +1095,7 @@ class ProposalStore:
         dias_curado_hormigon: float = 7.0,
         factor_climatico_pct: float = 0.0,
         turnos_por_dia: float = 1.0,
+        banco_id: str | None = None,
     ) -> dict[str, Any]:
         """Genera una nueva propuesta editable sin modificar Microsoft Project."""
         eng_link, spa_link = normalize_link_type(tipo_vinculo)
@@ -1136,8 +1155,26 @@ class ProposalStore:
 
         with self._lock:
             self._ensure_loaded_from_disk()
+            bank_snap: dict[str, Any] | None = None
             try:
-                plan = self._run_condensation(cfg=cfg, excel_engine=excel_engine)
+                if banco_id and str(banco_id).strip():
+                    chosen = self._bank_store.get_bank(str(banco_id).strip())
+                    bank_snap = None if chosen["bank_id"] == DEFAULT_BANK_ID else chosen
+                elif self._bank_store.active_bank_id != DEFAULT_BANK_ID:
+                    bank_snap = self._bank_store.get_bank(None)
+            except ValueError as exc:
+                return {
+                    "status": "error",
+                    "error_code": "bank_not_found",
+                    "message": str(exc),
+                }
+            cfg["banco_id"] = bank_snap["bank_id"] if bank_snap is not None else DEFAULT_BANK_ID
+            try:
+                plan = self._run_condensation(
+                    cfg=cfg,
+                    excel_engine=excel_engine,
+                    banco_empresa=bank_snap,
+                )
             except Exception as exc:
                 return {
                     "status": "error",
@@ -1209,6 +1246,7 @@ class ProposalStore:
                 "creado_en": now_iso,
                 "actualizado_en": now_iso,
                 "config": cfg,
+                "banco_empresa_snapshot": copy.deepcopy(bank_snap),
                 "calendario_config": default_calendario_config(),
                 "fecha_inicio_referencia": "2027-01-11",
                 "recursos_config": default_recursos_config(),
@@ -1259,6 +1297,11 @@ class ProposalStore:
                         "version": p.get("version", 1),
                         "escenario_etiqueta": p.get("escenario_etiqueta"),
                         "clonado_de": p.get("clonado_de"),
+                        "banco_id": (
+                            (p.get("banco_empresa_snapshot") or {}).get("bank_id")
+                            or (p.get("config") or {}).get("banco_id")
+                            or DEFAULT_BANK_ID
+                        ),
                         "calendario_perfil": normalize_calendario_config(p.get("calendario_config"))["perfil"],
                         "fuente": (p.get("plan") or {}).get("fuente"),
                         "origen_identificador": (p.get("plan") or {}).get("origen_identificador"),
@@ -2195,6 +2238,7 @@ class ProposalStore:
                         excel_engine=excel_engine,
                         elementos_spec=specs,
                         conservar_alcance_origen=True,
+                        banco_empresa=new_prop.get("banco_empresa_snapshot"),
                     )
                 except Exception as exc:
                     return {
@@ -2426,6 +2470,380 @@ class ProposalStore:
                 "diferencias_elementos": diffs,
             }
 
+    def aplicar_banco_empresa(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        banco_id: str,
+        excel_engine: ExcelCalculationEngine | None = None,
+    ) -> dict[str, Any]:
+        """Aplica un banco corporativo de rendimientos/cuadrillas/tarifas y recalcula la propuesta."""
+        with self._lock:
+            self._ensure_loaded_from_disk()
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta {propuesta_id!r}."
+                        if propuesta_id
+                        else "No hay ninguna propuesta activa."
+                    ),
+                }
+            pid = prop["propuesta_id"]
+            try:
+                bank = self._bank_store.get_bank(banco_id)
+            except ValueError as exc:
+                return {
+                    "status": "error",
+                    "error_code": "bank_not_found",
+                    "message": str(exc),
+                }
+
+            bank_snap: dict[str, Any] | None = (
+                None if bank["bank_id"] == DEFAULT_BANK_ID else copy.deepcopy(bank)
+            )
+            cand_cfg = copy.deepcopy(prop["config"])
+            cand_cfg["banco_id"] = bank["bank_id"]
+            cand_specs = copy.deepcopy(prop["elementos_spec"])
+
+            try:
+                new_plan = self._run_condensation(
+                    cfg=cand_cfg,
+                    excel_engine=excel_engine,
+                    elementos_spec=cand_specs,
+                    conservar_alcance_origen=True,
+                    banco_empresa=bank_snap,
+                )
+            except Exception as exc:
+                return {
+                    "status": "error",
+                    "error_code": "cbs_condensation_error",
+                    "message": str(exc),
+                }
+            if new_plan.get("status") != "ok":
+                err_out = dict(new_plan)
+                err_out.setdefault("error_code", "cbs_condensation_error")
+                err_out.setdefault("message", err_out.get("mensaje", "Error aplicando banco corporativo."))
+                return err_out
+            _inject_user_notes_into_wbs(new_plan.get("nodos_wbs") or [], cand_specs)
+
+            prev_snapshot = {
+                "config": copy.deepcopy(prop["config"]),
+                "elementos_spec": copy.deepcopy(prop["elementos_spec"]),
+                "recursos_config": copy.deepcopy(
+                    prop.get("recursos_config") or default_recursos_config()
+                ),
+                "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
+            }
+            stack = self._undo_stacks.setdefault(pid, [])
+            stack.append(prev_snapshot)
+            if len(stack) > _MAX_UNDO_DEPTH:
+                del stack[0 : len(stack) - _MAX_UNDO_DEPTH]
+
+            prop["config"] = cand_cfg
+            prop["banco_empresa_snapshot"] = bank_snap
+            prop["plan"] = new_plan
+            prop["version"] = int(prop.get("version", 1)) + 1
+            prop["actualizado_en"] = _utc_now_iso()
+            hist = list(prop.get("historial_cambios") or [])
+            hist.append(
+                {
+                    "version": prop["version"],
+                    "timestamp": prop["actualizado_en"],
+                    "resumen": f"Banco corporativo aplicado: {bank['nombre']} ({bank['bank_id']}).",
+                }
+            )
+            prop["historial_cambios"] = hist[-_MAX_HISTORY_ENTRIES:]
+            self._persist(prop)
+            out = self.build_proposal_summary(prop, limite_elementos=40)
+            out["cambio_aplicado"] = f"Banco corporativo aplicado: {bank['nombre']}."
+            return out
+
+    def zonificar_elementos(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        tramos: list[dict[str, Any]],
+        alcance: Literal["seleccion", "capitulo", "todos_productivos"] = "seleccion",
+        codigos_elementos: list[str] | None = None,
+        capitulo: str | None = None,
+        vinculo_entre_tramos: str = "CC",
+        decalaje_dias: float = 0.0,
+        excel_engine: ExcelCalculationEngine | None = None,
+    ) -> dict[str, Any]:
+        """Reparte elementos productivos en frentes/tramos/fases conservando 100% del BAC y secuencia por tramo."""
+        with self._lock:
+            self._ensure_loaded_from_disk()
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta {propuesta_id!r}."
+                        if propuesta_id
+                        else "No hay ninguna propuesta activa."
+                    ),
+                }
+            pid = prop["propuesta_id"]
+
+            if not isinstance(tramos, list) or len(tramos) < 2:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_zoning_config",
+                    "message": "Debes definir al menos 2 tramos/fases con peso > 0.",
+                }
+            cleaned_tramos: list[dict[str, Any]] = []
+            for idx, tr in enumerate(tramos, start=1):
+                if not isinstance(tr, dict):
+                    continue
+                t_name = str(tr.get("nombre") or f"Tramo {idx}").strip()
+                t_code_raw = str(tr.get("codigo") or f"T{idx}").strip().upper()
+                t_code = re.sub(r"[^A-Z0-9_-]+", "", t_code_raw) or f"T{idx}"
+                peso_raw = float(tr.get("peso") or 0.0)
+                if peso_raw <= 0.0:
+                    return {
+                        "status": "error",
+                        "error_code": "invalid_zoning_config",
+                        "message": f"El peso del tramo {t_name!r} debe ser > 0.",
+                    }
+                cleaned_tramos.append({"codigo": t_code, "nombre": t_name, "peso": peso_raw})
+            if len(cleaned_tramos) < 2:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_zoning_config",
+                    "message": "Debes definir al menos 2 tramos válidos.",
+                }
+            total_peso = sum(t["peso"] for t in cleaned_tramos)
+            weights = [t["peso"] / total_peso for t in cleaned_tramos]
+
+            v_raw = str(vinculo_entre_tramos or "CC").strip().upper()
+            if v_raw in ("PARALELO", "PARALLEL", "NINGUNA"):
+                vinculo_mode = "PARALELO"
+                link_tok = "CC"
+            elif v_raw in ("FC", "FS"):
+                vinculo_mode = "FC"
+                link_tok = "FC"
+            elif v_raw in ("CC", "SS"):
+                vinculo_mode = "CC"
+                link_tok = "CC"
+            elif v_raw == "FF":
+                vinculo_mode = "FF"
+                link_tok = "FF"
+            else:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_zoning_config",
+                    "message": f"vinculo_entre_tramos inválido: {vinculo_entre_tramos!r}. Usa 'CC', 'FC', 'FF' o 'paralelo'.",
+                }
+            lag_val = float(decalaje_dias or 0.0)
+            lag_str = f"+{lag_val:g}d" if lag_val > 0 else (f"{lag_val:g}d" if lag_val < 0 else "")
+
+            plan_els = (prop.get("plan") or {}).get("elementos") or []
+            pure_loe_low = {
+                str(e.get("codigo_elemento") or "").strip().lower()
+                for e in plan_els
+                if _is_pure_loe_element(e)
+            }
+            specs = prop.get("elementos_spec") or []
+            alc_clean = str(alcance or "seleccion").strip().lower()
+            selected_low = {str(c).strip().lower() for c in (codigos_elementos or []) if str(c).strip()}
+            cap_low = str(capitulo or "").strip().lower()
+
+            target_codes: list[str] = []
+            target_low_set: set[str] = set()
+            for sp in specs:
+                sc = str(sp.get("codigo_elemento") or "")
+                sc_l = sc.strip().lower()
+                if sc_l in pure_loe_low:
+                    continue
+                hit = False
+                if alc_clean == "todos_productivos":
+                    hit = True
+                elif alc_clean == "capitulo":
+                    orig_c = str(sp.get("capitulo_origen_wbs") or "").lower()
+                    pad_c = str(sp.get("capitulo_padre_wbs") or "").lower()
+                    if cap_low and (
+                        orig_c == cap_low
+                        or orig_c.startswith(cap_low + ".")
+                        or pad_c == cap_low
+                        or pad_c.startswith(cap_low + ".")
+                    ):
+                        hit = True
+                else:
+                    if sc_l in selected_low:
+                        hit = True
+                if hit:
+                    target_codes.append(sc)
+                    target_low_set.add(sc_l)
+
+            if not target_codes:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_zoning_config",
+                    "message": "No se encontraron Elementos de Ejecución productivos para zonificar con el alcance indicado.",
+                }
+
+            reserved_codes = {str(sp.get("codigo_elemento") or "") for sp in specs}
+            zone_codes: dict[str, list[str]] = {}
+            zone_codes_low: dict[str, list[str]] = {}
+            for orig_c in target_codes:
+                zc_list: list[str] = []
+                for tr in cleaned_tramos:
+                    cand = _unique_code(f"{orig_c}-{tr['codigo']}", reserved_codes)
+                    reserved_codes.add(cand)
+                    zc_list.append(cand)
+                zone_codes[orig_c] = zc_list
+                zone_codes_low[orig_c.strip().lower()] = zc_list
+
+            new_specs: list[dict[str, Any]] = []
+            for sp in specs:
+                orig_c = str(sp.get("codigo_elemento") or "")
+                orig_l = orig_c.strip().lower()
+                if orig_l not in target_low_set:
+                    sp_copy = copy.deepcopy(sp)
+                    new_preds: list[str] = []
+                    for p_raw in sp_copy.get("predecesoras_internas") or []:
+                        p_base, suf = _parse_pred_token(str(p_raw))
+                        pb_l = p_base.strip().lower()
+                        if pb_l in zone_codes_low:
+                            if vinculo_mode == "FC" and lag_val >= 0:
+                                new_preds.append(f"{zone_codes_low[pb_l][-1]}{suf}")
+                            else:
+                                for zc in zone_codes_low[pb_l]:
+                                    new_preds.append(f"{zc}{suf}")
+                        else:
+                            new_preds.append(str(p_raw))
+                    sp_copy["predecesoras_internas"] = _dedupe_preds(new_preds, orig_c)
+                    new_specs.append(sp_copy)
+                    continue
+
+                orig_asigs = sp.get("asignaciones_partidas") or []
+                orig_preds = list(sp.get("predecesoras_internas") or [])
+                running_factors = [0.0 for _ in orig_asigs]
+                n_z = len(cleaned_tramos)
+                for k, tr in enumerate(cleaned_tramos):
+                    wk = weights[k]
+                    zc = zone_codes[orig_c][k]
+                    z_asigs: list[dict[str, Any]] = []
+                    for a_i, asig in enumerate(orig_asigs):
+                        f_orig = float(asig.get("factor", 1.0))
+                        if k < n_z - 1:
+                            fk = round(f_orig * wk, 6)
+                            running_factors[a_i] += fk
+                        else:
+                            fk = round(max(0.0, f_orig - running_factors[a_i]), 6)
+                        if fk > 0.0:
+                            ac = copy.deepcopy(asig)
+                            ac["factor"] = fk
+                            z_asigs.append(ac)
+
+                    z_preds: list[str] = []
+                    for p_raw in orig_preds:
+                        p_base, suf = _parse_pred_token(str(p_raw))
+                        pb_l = p_base.strip().lower()
+                        if pb_l in zone_codes_low:
+                            z_preds.append(f"{zone_codes_low[pb_l][k]}{suf}")
+                        elif k == 0 or vinculo_mode in ("PARALELO", "CC"):
+                            z_preds.append(str(p_raw))
+                    if k > 0 and vinculo_mode != "PARALELO":
+                        prev_zc = zone_codes[orig_c][k - 1]
+                        z_preds.append(f"{prev_zc}:{link_tok}{lag_str}")
+
+                    dur_fija = sp.get("duracion_fija_dias")
+                    new_dur_fija = (
+                        round(max(0.5, float(dur_fija) * wk), 2)
+                        if dur_fija is not None
+                        else None
+                    )
+                    new_specs.append(
+                        {
+                            "codigo_elemento": zc,
+                            "nombre": f"{sp.get('nombre') or orig_c} [{tr['nombre']}]",
+                            "relacion_interna": sp.get("relacion_interna", "paralelo"),
+                            "subcontrata_o_lote": sp.get("subcontrata_o_lote"),
+                            "zona": tr["nombre"],
+                            "sistema_constructivo": sp.get("sistema_constructivo"),
+                            "capitulo_padre_wbs": sp.get("capitulo_padre_wbs"),
+                            "capitulo_origen_wbs": sp.get("capitulo_origen_wbs"),
+                            "es_subdivision_lote": True,
+                            "lot_code": sp.get("lot_code"),
+                            "predecesoras_internas": _dedupe_preds(z_preds, zc),
+                            "num_equipos": sp.get("num_equipos"),
+                            "produccion_diaria_eur": sp.get("produccion_diaria_eur"),
+                            "duracion_fija_dias": new_dur_fija,
+                            "notas_usuario": sp.get("notas_usuario") or "",
+                            "asignaciones_partidas": z_asigs,
+                        }
+                    )
+
+            cand_cfg = copy.deepcopy(prop["config"])
+            bank_snap = prop.get("banco_empresa_snapshot")
+            try:
+                new_plan = self._run_condensation(
+                    cfg=cand_cfg,
+                    excel_engine=excel_engine,
+                    elementos_spec=new_specs,
+                    conservar_alcance_origen=True,
+                    banco_empresa=bank_snap,
+                )
+            except Exception as exc:
+                return {
+                    "status": "error",
+                    "error_code": "cbs_condensation_error",
+                    "message": str(exc),
+                }
+            if new_plan.get("status") != "ok":
+                err_out = dict(new_plan)
+                err_out.setdefault("error_code", "cbs_condensation_error")
+                err_out.setdefault("message", err_out.get("mensaje", "Error aplicando zonificación."))
+                return err_out
+            _inject_user_notes_into_wbs(new_plan.get("nodos_wbs") or [], new_specs)
+
+            prev_snapshot = {
+                "config": copy.deepcopy(prop["config"]),
+                "elementos_spec": copy.deepcopy(prop["elementos_spec"]),
+                "recursos_config": copy.deepcopy(
+                    prop.get("recursos_config") or default_recursos_config()
+                ),
+                "banco_empresa_snapshot": copy.deepcopy(bank_snap),
+            }
+            stack = self._undo_stacks.setdefault(pid, [])
+            stack.append(prev_snapshot)
+            if len(stack) > _MAX_UNDO_DEPTH:
+                del stack[0 : len(stack) - _MAX_UNDO_DEPTH]
+
+            prop["config"] = cand_cfg
+            prop["elementos_spec"] = new_specs
+            prop["plan"] = new_plan
+            prop["version"] = int(prop.get("version", 1)) + 1
+            prop["actualizado_en"] = _utc_now_iso()
+            tr_summary = "/".join(f"{t['codigo']}({round(w * 100)}%)" for t, w in zip(cleaned_tramos, weights))
+            hist = list(prop.get("historial_cambios") or [])
+            hist.append(
+                {
+                    "version": prop["version"],
+                    "timestamp": prop["actualizado_en"],
+                    "resumen": (
+                        f"Zonificación aplicada sobre {len(target_codes)} EE en {len(cleaned_tramos)} tramo(s): "
+                        f"{tr_summary} ({vinculo_mode}{lag_str})."
+                    ),
+                }
+            )
+            prop["historial_cambios"] = hist[-_MAX_HISTORY_ENTRIES:]
+            self._persist(prop)
+            out = self.build_proposal_summary(prop, limite_elementos=120)
+            out["zonificacion_aplicada"] = {
+                "elementos_origen": len(target_codes),
+                "tramos": len(cleaned_tramos),
+                "elementos_generados": len(target_codes) * len(cleaned_tramos),
+                "vinculo_entre_tramos": vinculo_mode,
+                "decalaje_dias": lag_val,
+            }
+            return out
+
     def editar_propuesta(
         self,
         *,
@@ -2463,6 +2881,9 @@ class ProposalStore:
         turnos_por_dia: float | None = None,
         regenerar_red: bool = False,
         calendario_config: dict[str, Any] | None = None,
+        banco_id: str | None = None,
+        zonas: list[dict[str, Any]] | None = None,
+        retardo_dias: float | None = None,
     ) -> dict[str, Any]:
         """Aplica una o varias ediciones atómicas y recalcula determinísticamente con formualizer."""
         if not operaciones and accion:
@@ -2484,6 +2905,30 @@ class ProposalStore:
                 return self.configurar_calendario(
                     propuesta_id=propuesta_id,
                     calendario_config=calendario_config,
+                )
+            if acc_l == "aplicar_banco":
+                return self.aplicar_banco_empresa(
+                    propuesta_id=propuesta_id,
+                    banco_id=str(banco_id or nuevo_nombre or ""),
+                    excel_engine=excel_engine,
+                )
+            if acc_l == "zonificar":
+                alc: Literal["seleccion", "capitulo", "todos_productivos"]
+                if codigos_elementos or codigo_elemento:
+                    alc = "seleccion"
+                elif capitulo_padre_wbs:
+                    alc = "capitulo"
+                else:
+                    alc = "todos_productivos"
+                return self.zonificar_elementos(
+                    propuesta_id=propuesta_id,
+                    tramos=list(zonas or []),
+                    alcance=alc,
+                    codigos_elementos=codigos_elementos or ([codigo_elemento] if codigo_elemento else None),
+                    capitulo=capitulo_padre_wbs,
+                    vinculo_entre_tramos=vinculo_division or "CC",
+                    decalaje_dias=float(retardo_dias or 0.0),
+                    excel_engine=excel_engine,
                 )
         if not operaciones and not accion and calendario_config is not None:
             return self.configurar_calendario(
@@ -2571,7 +3016,13 @@ class ProposalStore:
                 same_plan_inputs = (
                     snap.get("config") == prop.get("config")
                     and snap.get("elementos_spec") == prop.get("elementos_spec")
+                    and snap.get("banco_empresa_snapshot", prop.get("banco_empresa_snapshot")) == prop.get("banco_empresa_snapshot")
                     and prop.get("plan") is not None
+                )
+                snap_bank = (
+                    snap["banco_empresa_snapshot"]
+                    if "banco_empresa_snapshot" in snap
+                    else prop.get("banco_empresa_snapshot")
                 )
                 if same_plan_inputs:
                     new_plan = prop["plan"]
@@ -2582,6 +3033,7 @@ class ProposalStore:
                             excel_engine=excel_engine,
                             elementos_spec=snap["elementos_spec"],
                             conservar_alcance_origen=True,
+                            banco_empresa=snap_bank,
                         )
                     except Exception as exc:
                         stack.append(snap)
@@ -2597,6 +3049,8 @@ class ProposalStore:
                 prop["elementos_spec"] = snap["elementos_spec"]
                 if "recursos_config" in snap:
                     prop["recursos_config"] = copy.deepcopy(snap["recursos_config"])
+                if "banco_empresa_snapshot" in snap:
+                    prop["banco_empresa_snapshot"] = copy.deepcopy(snap["banco_empresa_snapshot"])
                 prop["plan"] = new_plan
                 prop["version"] = int(prop.get("version", 1)) + 1
                 prop["actualizado_en"] = _utc_now_iso()
@@ -2630,6 +3084,7 @@ class ProposalStore:
                 "recursos_config": copy.deepcopy(
                     prop.get("recursos_config") or default_recursos_config()
                 ),
+                "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
             }
             cand_cfg = copy.deepcopy(prop["config"])
             cand_specs = copy.deepcopy(prop["elementos_spec"])
@@ -2652,6 +3107,7 @@ class ProposalStore:
                     excel_engine=excel_engine,
                     elementos_spec=cand_specs,
                     conservar_alcance_origen=True,
+                    banco_empresa=prop.get("banco_empresa_snapshot"),
                 )
             except Exception as exc:
                 return {

@@ -1304,6 +1304,51 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       z-index: 1;
       pointer-events: none;
     }
+    .gantt-row.link-src .gantt-label-col { background: #422006; border-left: 3px solid #f59e0b; }
+    .gantt-row.link-src .gantt-bar { box-shadow: 0 0 0 2px #fbbf24; }
+    .gantt-bar { position: absolute; }
+    .gantt-resize-grip {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 7px;
+      cursor: ew-resize;
+      background: rgba(255, 255, 255, 0.25);
+      border-radius: 0 4px 4px 0;
+    }
+    .gantt-resize-grip:hover { background: rgba(255, 255, 255, 0.65); }
+    .gantt-quick-bar {
+      display: flex;
+      gap: 7px;
+      flex-wrap: wrap;
+      align-items: center;
+      padding: 6px 10px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 6px;
+      font-size: 0.74rem;
+    }
+    .gantt-quick-bar input, .gantt-quick-bar select {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 3px 6px;
+      font-size: 0.74rem;
+    }
+    .bank-tabs { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+    .bank-tab {
+      background: var(--panel-alt);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .bank-tab.active { background: #1e3a5f; color: #f1f5f9; border-color: var(--accent); }
     .scurve-wrap {
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -1601,6 +1646,10 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <label>Líneas <input id="propObjLineas" type="number" min="5" placeholder="auto" /></label>
       <label>Plazo (m) <input id="propPlazoMeses" type="number" min="1" step="0.5" placeholder="auto" /></label>
       <label title="Hamacas LOE, banco de rendimientos y cuadrillas automáticas"><input id="propCriterioIng" type="checkbox" checked /> Ing.</label>
+      <select id="propBancoSelect" title="Banco corporativo de rendimientos, cuadrillas y tarifas" style="max-width:165px;">
+        <option value="estandar_obra_civil">Estándar Ingeniería</option>
+      </select>
+      <button class="secondary" onclick="openCorporateBankModal()" title="Editar, importar o exportar bancos corporativos JSON/CSV">🏦 Banco Empresa</button>
       <button class="primary" onclick="generateProposal()">⚡ Generar Propuesta</button>
       <span style="flex:1;"></span>
       <select id="propSelect" onchange="selectActiveProposal(this.value)" title="Propuesta activa" style="min-width:130px;"></select>
@@ -1633,6 +1682,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <label><input id="propFilterOnlyCritical" type="checkbox" onchange="renderProposalWorkspace()" /> 🔥 Solo críticas</label>
       <button class="secondary" onclick="mergeSelectedElements()">🔗 Fusionar seleccionados</button>
       <button class="secondary" onclick="promptCreateElement()">➕ Nuevo EE</button>
+      <button class="secondary" onclick="openZoningModal()" title="Repartir elementos, capítulo u obra en tramos/frentes/fases con decalaje automático">🗺️ Zonificar / Tramos</button>
       <button class="secondary" onclick="regenerateProposalNetwork()">🕸️ Regenerar Red</button>
       <button id="resPropBtn" class="primary" style="background:#0f766e;" onclick="openProposalResourcesModal()" title="Inspeccionar/editar tarifas, capacidades y resolver sobreasignaciones de recursos (APU .bc3 + banco ingenieril)">👷 Recursos y Tarifas</button>
       <button id="auditPropBtn" class="primary" style="background:#7c3aed;" onclick="openProposalAuditModal()" title="Ejecutar auditoría DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic">🤖 Auditar propuesta</button>
@@ -2013,6 +2063,110 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
             <tr><td colspan="7" style="color:var(--muted);text-align:center;padding:12px;">Crea un clon o elige dos propuestas y pulsa "Comparar".</td></tr>
           </tbody>
         </table>
+      </div>
+    </div>
+  </div>
+
+  <div id="corporateBankModal" class="modal-backdrop">
+    <div class="modal-card wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 style="margin:0;color:#7dd3fc;">🏦 Banco Corporativo de Rendimientos, Cuadrillas y Tarifas</h3>
+        <button class="danger" onclick="closeCorporateBankModal()">Cerrar</button>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;font-size:0.78rem;">
+        <select id="bankModalSelect" onchange="loadCorporateBankDetail(this.value)" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 8px;min-width:220px;"></select>
+        <button class="secondary" onclick="setActiveDefaultCorporateBank()">⭐ Fijar por defecto</button>
+        <button class="primary" onclick="applyCorporateBankToActiveProposal()">⚡ Aplicar a propuesta activa</button>
+        <button class="secondary" onclick="exportCorporateBank('json')">📥 JSON</button>
+        <button class="secondary" onclick="exportCorporateBank('csv')">📥 CSV</button>
+        <input id="bankImportFileInput" type="file" accept=".json,.csv,.txt" style="display:none;" onchange="handleImportCorporateBankFile(event)" />
+        <button class="secondary" onclick="document.getElementById('bankImportFileInput').click()">📂 Importar</button>
+        <button id="bankDeleteBtn" class="danger" onclick="deleteSelectedCorporateBank()" disabled>🗑️ Eliminar</button>
+      </div>
+      <div class="prop-form-grid" style="margin-bottom:10px;">
+        <label>Nombre de plantilla<input id="bankNameInput" type="text" placeholder="Ej: Obra Hidráulica Empresa" /></label>
+        <label>Identificador opcional (slug)<input id="bankIdInput" type="text" placeholder="auto desde nombre" /></label>
+        <label style="grid-column:1 / -1;">Descripción<input id="bankDescInput" type="text" placeholder="Ratios históricos de obra / convenio empresa..." /></label>
+      </div>
+      <div class="bank-tabs">
+        <button id="bankTabLotes" class="bank-tab active" onclick="switchBankTab('lotes')">Lotes de Oficio (€/día y máx. eq.)</button>
+        <button id="bankTabYields" class="bank-tab" onclick="switchBankTab('yields')">Rendimientos Físicos (ud/día)</button>
+        <button id="bankTabCrews" class="bank-tab" onclick="switchBankTab('crews')">Tarifas y Capacidades (€/h)</button>
+      </div>
+      <div id="bankPaneLotes" style="max-height:260px;overflow:auto;margin-bottom:10px;">
+        <table class="prop-table">
+          <thead><tr><th>Lote</th><th>Cuadrilla tipo</th><th>Prod. diaria (€/d)</th><th>Máx. eq./frente</th></tr></thead>
+          <tbody id="bankLotesBody"></tbody>
+        </table>
+      </div>
+      <div id="bankPaneYields" style="display:none;max-height:260px;overflow:auto;margin-bottom:10px;">
+        <div style="margin-bottom:6px;"><button class="mini-btn" onclick="addBankYieldRow()">➕ Añadir regla de rendimiento</button></div>
+        <table class="prop-table">
+          <thead><tr><th>Lote</th><th>Unidad</th><th>Palabras clave (coma)</th><th>Rend. (ud/d)</th><th>Forzar</th><th></th></tr></thead>
+          <tbody id="bankYieldsBody"></tbody>
+        </table>
+      </div>
+      <div id="bankPaneCrews" style="display:none;max-height:260px;overflow:auto;margin-bottom:10px;">
+        <table class="prop-table">
+          <thead><tr><th>Lote</th><th>Código</th><th>Nombre recurso</th><th>Subtipo</th><th>Tarifa (€/h)</th><th>Cap. máx. (ud)</th></tr></thead>
+          <tbody id="bankCrewsBody"></tbody>
+        </table>
+      </div>
+      <div id="bankStatusMsg" style="font-size:0.8rem;margin-bottom:8px;"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="approve" onclick="saveCorporateBank()">💾 Guardar como plantilla de empresa</button>
+        <button class="danger" onclick="closeCorporateBankModal()">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="zoningModal" class="modal-backdrop">
+    <div class="modal-card wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 style="margin:0;color:#7dd3fc;">🗺️ Asistente Visual de Zonificación / Tramos / Fases</h3>
+        <button class="danger" onclick="closeZoningModal()">Cerrar</button>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;font-size:0.78rem;">
+        <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Alcance
+          <select id="zoneAlcanceSelect" onchange="updateZoningScopeUi()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+            <option value="seleccion">Elementos seleccionados (☑)</option>
+            <option value="capitulo">Capítulo completo</option>
+            <option value="todos_productivos">Toda la obra productiva (conserva LOE)</option>
+          </select>
+        </label>
+        <label id="zoneCapWrap" style="display:none;flex-direction:column;gap:3px;color:var(--muted);">Capítulo
+          <select id="zoneCapSelect" onchange="updateZoningPreview()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;"></select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Vínculo entre tramos
+          <select id="zoneLinkSelect" onchange="onZoningLinkChange()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+            <option value="CC">CC — Solapado / escalonado</option>
+            <option value="FC">FC — Secuencial (misma cuadrilla)</option>
+            <option value="paralelo">Paralelo — Simultáneo independiente</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Decalaje (d)
+          <input id="zoneLagInput" type="number" step="1" value="5" style="width:68px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;" />
+        </label>
+        <span style="flex:1;"></span>
+        <button class="mini-btn" onclick="applyZoningPreset(2, [50,50], 'Tramo')">2 Tramos 50/50</button>
+        <button class="mini-btn" onclick="applyZoningPreset(3, [33,33,34], 'Tramo')">3 Tramos 33/33/34</button>
+        <button class="mini-btn" onclick="applyZoningPreset(2, [40,60], 'Fase')">2 Fases 40/60</button>
+        <button class="mini-btn" onclick="applyZoningPreset(4, [25,25,25,25], 'Sector')">4 Sectores 25%</button>
+      </div>
+      <div style="margin-bottom:8px;">
+        <button class="mini-btn" onclick="addZoningRow()">➕ Añadir tramo / frente</button>
+        <span id="zonePreviewInfo" style="margin-left:10px;font-size:0.78rem;color:var(--muted);"></span>
+      </div>
+      <div style="max-height:220px;overflow:auto;margin-bottom:10px;">
+        <table class="prop-table">
+          <thead><tr><th>Código</th><th>Nombre del frente / tramo</th><th>Peso (%)</th><th></th></tr></thead>
+          <tbody id="zoneRowsBody"></tbody>
+        </table>
+      </div>
+      <div id="zoneStatusMsg" style="font-size:0.8rem;margin-bottom:8px;"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="approve" onclick="applyZoningAssistant()">✅ Aplicar zonificación y recalcular</button>
+        <button class="danger" onclick="closeZoningModal()">Cancelar</button>
       </div>
     </div>
   </div>
@@ -2782,6 +2936,9 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       viewMode: "table",
       ganttByCode: {},
       scurveByMonth: {},
+      ganttLinkMode: false,
+      ganttLinkSrc: null,
+      ganttJustDragged: false,
     };
 
     function setPropStatus(msg, kind) {
@@ -2921,6 +3078,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       if (cap) args.codigo_capitulo = cap;
       if (objLineasRaw) args.objetivo_lineas = parseInt(objLineasRaw, 10);
       if (plazoRaw) args.plazo_objetivo_meses = parseFloat(plazoRaw);
+      const bankSel = document.getElementById("propBancoSelect");
+      if (bankSel && bankSel.value) args.banco_id = bankSel.value;
 
       setPropStatus("Generando propuesta determinista en formualizer...", "info");
       const out = await callMcpTool("proponer_elementos_ejecucion", args);
@@ -2938,6 +3097,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     }
 
     async function refreshProposalList(reloadActive, forceId) {
+      refreshCorporateBanksDropdown(false);
       const out = await callMcpTool("consultar_propuesta_elementos", { listar_propuestas: true });
       if (out.status !== "ok") {
         return;
@@ -3330,8 +3490,10 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       }
 
       const selCode = propState.selectedCode || "";
+      const selEl = selCode ? propState.ganttByCode[selCode] : null;
       const selPreds = selCode ? (predSetByCode.get(selCode) || new Set()) : new Set();
       const selSuccs = selCode ? (succSetByCode.get(selCode) || new Set()) : new Set();
+      const linkSrcCode = propState.ganttLinkMode ? (propState.ganttLinkSrc || "") : "";
 
       let maxDay = Number(propState.summary.duracion_estimada_red_dias || 0);
       for (const el of rows) {
@@ -3370,6 +3532,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         const barWidth = Math.max(6, Math.round((ef - es) * pxPerDay));
         const barCls = (el.es_loe ? "loe" : (el.critica ? "critical" : "normal")) + (hasAlert ? " has-alert" : "");
         const rowCls = (c === selCode ? " selected" : "")
+          + (c === linkSrcCode ? " link-src" : "")
           + (selPreds.has(c) ? " pred-rel" : "")
           + (selSuccs.has(c) ? " succ-rel" : "");
         let slackHtml = "";
@@ -3381,7 +3544,10 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         const barLabel = barWidth >= 34 ? `${dur}d` : (el.es_loe && barWidth >= 22 ? "LOE" : "");
         const badge = el.es_loe ? "<span class='badge-loe'>LOE</span>" : (el.critica ? "<span class='badge-crit'>🔥</span>" : "");
         const alertDot = hasAlert ? `<span class='alert-pill'>${el.alertas.length}</span>` : "";
-        rowsHtml += `<div class='gantt-row${rowCls}' onclick="inspectElement('${cEsc}')" onmouseenter="updateGanttHover('${cEsc}')">
+        const gripHtml = (!el.es_loe && !propState.ganttLinkMode)
+          ? `<span class='gantt-resize-grip' title='Arrastra para ajustar duración fija (d)' onmousedown="startGanttBarResize(event, '${cEsc}', ${pxPerDay}, ${dur})"></span>`
+          : "";
+        rowsHtml += `<div class='gantt-row${rowCls}' onclick="onGanttRowClick('${cEsc}')" onmouseenter="updateGanttHover('${cEsc}')">
           <div class='gantt-label-col' title='${cEsc} — ${escapeHtml(el.nombre_tarea || "")}'>
             <div class='gantt-label-title'><strong>${cEsc}</strong>${badge}${alertDot} ${escapeHtml(el.nombre_tarea || "")}</div>
             <div class='gantt-label-meta'>${dur} d · ES d${es} → EF d${ef}${slack > 0 && !el.es_loe ? ` · H+${slack}d` : ""}</div>
@@ -3389,22 +3555,55 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           <div class='gantt-track-col' style='width:${trackPx}px;'>
             ${gridlineHtml}
             ${slackHtml}
-            <div class='gantt-bar ${barCls}' style='left:${barLeft}px;width:${barWidth}px;'>${escapeHtml(barLabel)}</div>
+            <div id='gbar-${cEsc}' class='gantt-bar ${barCls}' style='left:${barLeft}px;width:${barWidth}px;'>${escapeHtml(barLabel)}${gripHtml}</div>
           </div>
         </div>`;
       }
 
-      const initHint = selCode && propState.ganttByCode[selCode]
-        ? `Seleccionado: <strong>${escapeHtml(selCode)}</strong> (borde ámbar = predecesoras, borde verde = sucesoras). Pulsa cualquier barra para editar.`
-        : "Pasa el ratón por una barra para ver fechas/holguras CPM o pulsa para abrir y editar el EE en el panel derecho.";
+      const initHint = propState.ganttLinkMode
+        ? (linkSrcCode
+            ? `🔗 Origen fijado: <strong>${escapeHtml(linkSrcCode)}</strong>. Pulsa ahora la barra <strong>destino</strong> para crear el vínculo.`
+            : "🔗 Modo enlace activo: pulsa primero la barra <strong>predecesora (origen)</strong> y luego la <strong>sucesora (destino)</strong>.")
+        : (selCode && propState.ganttByCode[selCode]
+            ? `Seleccionado: <strong>${escapeHtml(selCode)}</strong> (borde ámbar = predecesoras, borde verde = sucesoras). Arrastra el borde derecho de una barra para ajustar duración.`
+            : "Pasa el ratón por una barra para ver fechas/holguras CPM, arrastra su borde derecho para redimensionar o pulsa para editar.");
+
+      const linkBtnCls = propState.ganttLinkMode ? "mini-btn" : "mini-btn";
+      const linkBtnStyle = propState.ganttLinkMode ? "background:#b45309;color:#fef3c7;border-color:#f59e0b;" : "";
+      const selDurVal = selEl ? Number(selEl.duracion_dias || 0) : "";
+      const selRelVal = selEl ? (selEl.relacion_interna === "secuencial" ? "secuencial" : "paralelo") : "paralelo";
+      const selPredsStr = selEl ? (Array.isArray(selEl.predecesoras_internas) ? selEl.predecesoras_internas.join(", ") : "") : "";
+      const prevLinkType = (document.getElementById("ganttLinkType") || {}).value || "FC";
+      const prevLinkLag = (document.getElementById("ganttLinkLag") || {}).value || "0";
+
+      const quickEditorHtml = selEl && !propState.ganttLinkMode
+        ? `<div id='ganttQuickEditor' class='gantt-quick-bar' style='border-color:#0284c7;'>
+            <strong style='color:#7dd3fc;'>✏️ ${escapeHtml(selCode)}</strong>
+            <label>Dur (d) <input id='gqDurInput' type='number' step='0.5' min='0.5' value='${selDurVal}' style='width:62px;' /></label>
+            <button class='mini-btn' onclick='clearGanttQuickDur()' title='Volver a duración automática'>Auto</button>
+            <label>Eq. <input id='gqEqInput' type='number' step='0.5' min='0.25' placeholder='auto' style='width:58px;' /></label>
+            <label>Rel. <select id='gqRelSelect'><option value='paralelo'${selRelVal === "paralelo" ? " selected" : ""}>MAX</option><option value='secuencial'${selRelVal === "secuencial" ? " selected" : ""}>SUM</option></select></label>
+            <label style='flex:1;min-width:140px;'>Pred. <input id='gqPredInput' type='text' value='${escapeHtml(selPredsStr)}' style='width:calc(100% - 42px);' /></label>
+            <button class='mini-btn' style='background:#059669;color:#fff;border-color:#10b981;' onclick='saveGanttQuickEdit()'>💾 Guardar</button>
+            <button class='mini-btn' onclick="openZoningModalForCode('${escapeHtml(selCode)}')">🗺️ Dividir en tramos</button>
+          </div>`
+        : "";
 
       wrap.innerHTML = `<div class='gantt-wrap'>
+        <div class='gantt-quick-bar'>
+          <button class='${linkBtnCls}' style='${linkBtnStyle}' onclick='toggleGanttLinkMode()'>${propState.ganttLinkMode ? "✖️ Salir enlace" : "🔗 Vincular barras"}</button>
+          <label>Tipo <select id='ganttLinkType'><option value='FC'${prevLinkType === "FC" ? " selected" : ""}>FC</option><option value='CC'${prevLinkType === "CC" ? " selected" : ""}>CC</option><option value='FF'${prevLinkType === "FF" ? " selected" : ""}>FF</option><option value='CF'${prevLinkType === "CF" ? " selected" : ""}>CF</option></select></label>
+          <label>Retardo <input id='ganttLinkLag' type='number' step='1' value='${escapeHtml(prevLinkLag)}' style='width:50px;' /> d</label>
+          <span style='flex:1;'></span>
+          <span style='color:var(--muted);'>Banco: <strong>${escapeHtml((propState.summary && propState.summary.banco_nombre) || "Estándar")}</strong></span>
+        </div>
+        ${quickEditorHtml}
         <div class='gantt-legend'>
           <span><i class='gantt-swatch' style='background:#ef4444;'></i>Ruta crítica</span>
           <span><i class='gantt-swatch' style='background:#0ea5e9;'></i>Con holgura</span>
           <span><i class='gantt-swatch' style='background:rgba(56,189,248,0.22);border:1px dashed #7dd3fc;'></i>Holgura total</span>
           <span><i class='gantt-swatch' style='background:#7c3aed;border:1px dashed #c4b5fd;'></i>LOE / Hamaca</span>
-          <span><i class='gantt-swatch' style='background:#f59e0b;'></i>Predecesora directa</span>
+          <span><i class='gantt-swatch' style='background:#f59e0b;'></i>Predecesora / origen</span>
           <span><i class='gantt-swatch' style='background:#22c55e;'></i>Sucesora directa</span>
           <span style='flex:1;'></span>
           <span><strong>${rows.length}</strong> EE · Horizonte ${Math.round(totalDur * 10) / 10} d (${nMonths} meses)</span>
@@ -3413,14 +3612,14 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         <div class='gantt-scroll'>
           <div class='gantt-grid'>
             <div class='gantt-header-row'>
-              <div class='gantt-label-col'>Elemento de Ejecución (clic edita)</div>
+              <div class='gantt-label-col'>Elemento de Ejecución (clic edita / arrastra)</div>
               <div class='gantt-track-col' style='width:${trackPx}px;'>${tickHtml}</div>
             </div>
             ${rowsHtml}
           </div>
         </div>
       </div>`;
-      if (selCode && propState.ganttByCode[selCode]) {
+      if (selCode && propState.ganttByCode[selCode] && !propState.ganttLinkMode) {
         updateGanttHover(selCode);
       }
     }
@@ -4095,6 +4294,619 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       a.click();
       document.body.removeChild(a);
       setPropStatus(`Descargando Dashboard comparativo (${baseId} vs ${compId})...`, "ok");
+    }
+
+    /* === Edición Directa en Mini-Gantt CPM === */
+    function toggleGanttLinkMode() {
+      propState.ganttLinkMode = !propState.ganttLinkMode;
+      propState.ganttLinkSrc = null;
+      renderProposalGantt();
+    }
+
+    async function onGanttRowClick(code) {
+      if (propState.ganttJustDragged) {
+        propState.ganttJustDragged = false;
+        return;
+      }
+      if (!propState.ganttLinkMode) {
+        await inspectElement(code);
+        return;
+      }
+      if (!propState.ganttLinkSrc) {
+        propState.ganttLinkSrc = code;
+        renderProposalGantt();
+        return;
+      }
+      if (propState.ganttLinkSrc === code) {
+        propState.ganttLinkSrc = null;
+        renderProposalGantt();
+        return;
+      }
+      const srcCode = propState.ganttLinkSrc;
+      const linkType = (document.getElementById("ganttLinkType") || {}).value || "FC";
+      const lagNum = parseFloat((document.getElementById("ganttLinkLag") || {}).value || "0");
+      const lagStr = (Number.isFinite(lagNum) && lagNum !== 0)
+        ? (lagNum > 0 ? `+${lagNum}d` : `${lagNum}d`)
+        : "";
+      const newTok = `${srcCode}:${linkType}${lagStr}`;
+      const tgtEl = (propState.ganttByCode || {})[code];
+      const existing = (tgtEl && Array.isArray(tgtEl.predecesoras_internas)) ? tgtEl.predecesoras_internas.slice() : [];
+      if (!existing.some(p => String(p).toLowerCase().startsWith(srcCode.toLowerCase() + ":") || String(p).toLowerCase() === srcCode.toLowerCase())) {
+        existing.push(newTok);
+      }
+      setPropStatus(`Creando vínculo ${newTok} → ${code}...`, "info");
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "modificar_elemento",
+        codigo_elemento: code,
+        predecesoras_internas: existing,
+      });
+      propState.ganttLinkSrc = null;
+      if (out.status !== "ok") {
+        setPropStatus(`No se pudo crear el vínculo: ${out.message || JSON.stringify(out)}`, "err");
+        renderProposalGantt();
+        return;
+      }
+      applyProposalSummary(out);
+      setPropStatus(`Vínculo creado en Gantt: ${srcCode} → ${code} (${linkType}${lagStr}).`, "ok");
+    }
+
+    async function saveGanttQuickEdit() {
+      const code = propState.selectedCode;
+      if (!propState.activeId || !code) return;
+      const selEl = (propState.ganttByCode || {})[code] || {};
+      const args = {
+        propuesta_id: propState.activeId,
+        accion: "modificar_elemento",
+        codigo_elemento: code,
+      };
+      const durRaw = (document.getElementById("gqDurInput") || {}).value;
+      const durNum = parseFloat(durRaw);
+      if (Number.isFinite(durNum) && durNum > 0 && Math.abs(durNum - Number(selEl.duracion_dias || 0)) >= 0.01) {
+        args.duracion_fija_dias = durNum;
+      }
+      const eqRaw = String((document.getElementById("gqEqInput") || {}).value || "").trim();
+      if (eqRaw) {
+        const eqNum = parseFloat(eqRaw);
+        if (Number.isFinite(eqNum) && eqNum > 0) args.num_equipos = eqNum;
+      }
+      const relVal = (document.getElementById("gqRelSelect") || {}).value;
+      if (relVal) args.relacion_interna = relVal;
+      const predRaw = String((document.getElementById("gqPredInput") || {}).value || "").trim();
+      args.predecesoras_internas = predRaw ? predRaw.split(/[,;]+/).map(s => s.trim()).filter(Boolean) : [];
+      setPropStatus(`Guardando cambios rápidos en ${code}...`, "info");
+      const out = await callMcpTool("editar_propuesta_elementos", args);
+      if (out.status !== "ok") {
+        setPropStatus(`Error editando ${code}: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      applyProposalSummary(out);
+      setPropStatus(`Elemento ${code} actualizado directamente desde Mini-Gantt.`, "ok");
+    }
+
+    async function clearGanttQuickDur() {
+      const code = propState.selectedCode;
+      if (!propState.activeId || !code) return;
+      const out = await callMcpTool("editar_propuesta_elementos", {
+        propuesta_id: propState.activeId,
+        accion: "modificar_elemento",
+        codigo_elemento: code,
+        limpiar_duracion_fija: true,
+      });
+      if (out.status !== "ok") {
+        setPropStatus(`Error restaurando duración automática: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      applyProposalSummary(out);
+      setPropStatus(`Duración automática restaurada para ${code}.`, "ok");
+    }
+
+    function startGanttBarResize(ev, code, pxPerDay, origDur) {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const barEl = document.getElementById(`gbar-${code}`);
+      if (!barEl) return;
+      const startX = ev.clientX;
+      const startW = barEl.getBoundingClientRect().width;
+      const safePx = Math.max(0.2, Number(pxPerDay || 1));
+      let newDur = Number(origDur || 1);
+
+      const onMove = (mEv) => {
+        const dx = mEv.clientX - startX;
+        const rawW = Math.max(6, startW + dx);
+        barEl.style.width = `${Math.round(rawW)}px`;
+        newDur = Math.max(0.5, Math.round((rawW / safePx) * 2) / 2);
+        const textNode = barEl.firstChild;
+        if (textNode && textNode.nodeType === 3) {
+          textNode.nodeValue = rawW >= 34 ? `${newDur}d` : "";
+        }
+      };
+
+      const onUp = async () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        if (Math.abs(newDur - Number(origDur || 0)) >= 0.25 && propState.activeId) {
+          propState.ganttJustDragged = true;
+          setTimeout(() => { propState.ganttJustDragged = false; }, 250);
+          setPropStatus(`Ajustando duración fija de ${code} a ${newDur} d...`, "info");
+          const out = await callMcpTool("editar_propuesta_elementos", {
+            propuesta_id: propState.activeId,
+            accion: "modificar_elemento",
+            codigo_elemento: code,
+            duracion_fija_dias: newDur,
+          });
+          if (out.status !== "ok") {
+            setPropStatus(`Error redimensionando ${code}: ${out.message || JSON.stringify(out)}`, "err");
+            renderProposalGantt();
+            return;
+          }
+          applyProposalSummary(out);
+          setPropStatus(`Duración de ${code} fijada en ${newDur} d desde Mini-Gantt.`, "ok");
+        }
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    }
+
+    /* === Banco Corporativo de Rendimientos, Cuadrillas y Tarifas === */
+    let _currentBankData = null;
+
+    async function refreshCorporateBanksDropdown(forceSelectActive) {
+      try {
+        const res = await fetch("/api/bancos");
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") return;
+        const list = Array.isArray(data.bancos) ? data.bancos : [];
+        const activeId = data.active_bank_id || "estandar_obra_civil";
+        const topSel = document.getElementById("propBancoSelect");
+        const modSel = document.getElementById("bankModalSelect");
+        if (topSel) {
+          const prevTop = topSel.value;
+          topSel.innerHTML = list.map(b =>
+            `<option value="${escapeHtml(b.bank_id)}">${escapeHtml(b.nombre)}${b.es_predefinido ? "" : " ★"}</option>`
+          ).join("");
+          topSel.value = (!forceSelectActive && prevTop && list.some(b => b.bank_id === prevTop)) ? prevTop : activeId;
+        }
+        if (modSel) {
+          const prevMod = modSel.value;
+          modSel.innerHTML = list.map(b =>
+            `<option value="${escapeHtml(b.bank_id)}">${escapeHtml(b.nombre)}${b.es_predefinido ? " (Base)" : " (Empresa)"}${b.bank_id === activeId ? " · Defecto" : ""}</option>`
+          ).join("");
+          modSel.value = (!forceSelectActive && prevMod && list.some(b => b.bank_id === prevMod)) ? prevMod : activeId;
+        }
+      } catch (_err) {
+        // Ignorar fallo transitorio al cargar bancos
+      }
+    }
+
+    function switchBankTab(tab) {
+      ["lotes", "yields", "crews"].forEach(k => {
+        const pane = document.getElementById("bankPane" + k.charAt(0).toUpperCase() + k.slice(1));
+        const btn = document.getElementById("bankTab" + k.charAt(0).toUpperCase() + k.slice(1));
+        if (pane) pane.style.display = (k === tab) ? "block" : "none";
+        if (btn) btn.classList.toggle("active", k === tab);
+      });
+    }
+
+    function _renderBankTables(bank) {
+      const lotesBody = document.getElementById("bankLotesBody");
+      const lotesObj = bank.lotes_oficio || {};
+      lotesBody.innerHTML = Object.keys(lotesObj).sort().map(lc => {
+        const info = lotesObj[lc] || {};
+        return `<tr data-lote="${escapeHtml(lc)}">
+          <td><code>${escapeHtml(lc)}</code></td>
+          <td><input class="bk-desc" type="text" value="${escapeHtml(info.cuadrilla_tipo || "")}" style="width:100%;" /></td>
+          <td><input class="bk-prod" type="number" step="100" min="1" value="${Number(info.prod_diaria_eur || 5000)}" style="width:100px;" /></td>
+          <td><input class="bk-maxeq" type="number" step="1" min="1" value="${Number(info.max_equipos_frente || 2)}" style="width:70px;" /></td>
+        </tr>`;
+      }).join("");
+
+      const yBody = document.getElementById("bankYieldsBody");
+      const yields = Array.isArray(bank.rendimientos_fisicos) ? bank.rendimientos_fisicos : [];
+      yBody.innerHTML = yields.map(y =>
+        `<tr>
+          <td><input class="by-lote" type="text" value="${escapeHtml(y.lote || "LOTE-TIE")}" style="width:92px;" /></td>
+          <td><input class="by-unit" type="text" value="${escapeHtml(y.unidad || "")}" style="width:58px;" /></td>
+          <td><input class="by-kws" type="text" value="${escapeHtml((y.palabras_clave || []).join(", "))}" style="width:100%;" /></td>
+          <td><input class="by-rend" type="number" step="0.5" min="0.1" value="${Number(y.rendimiento_diario || 1)}" style="width:82px;" /></td>
+          <td style="text-align:center;"><input class="by-force" type="checkbox"${y.forzar ? " checked" : ""} /></td>
+          <td><button class="mini-btn" onclick="this.closest('tr').remove()">✕</button></td>
+        </tr>`
+      ).join("");
+
+      const cBody = document.getElementById("bankCrewsBody");
+      const crews = Array.isArray(bank.recursos_cuadrillas) ? bank.recursos_cuadrillas : [];
+      cBody.innerHTML = crews.map(c =>
+        `<tr>
+          <td><input class="bc-lote" type="text" value="${escapeHtml(c.lote || "LOTE-URB")}" style="width:90px;" /></td>
+          <td><input class="bc-cod" type="text" value="${escapeHtml(c.codigo_recurso || "")}" style="width:84px;" /></td>
+          <td><input class="bc-nom" type="text" value="${escapeHtml(c.nombre_recurso || "")}" style="width:100%;" /></td>
+          <td><select class="bc-sub"><option value="mano_obra"${c.subtipo !== "maquinaria" ? " selected" : ""}>MO</option><option value="maquinaria"${c.subtipo === "maquinaria" ? " selected" : ""}>Maq</option></select></td>
+          <td><input class="bc-tar" type="number" step="1" min="0" value="${Number(c.tarifa_estandar || 0)}" style="width:74px;" /></td>
+          <td><input class="bc-maxu" type="number" step="0.5" min="0.1" value="${Number(c.unidades_maximas || 1)}" style="width:70px;" /></td>
+        </tr>`
+      ).join("");
+    }
+
+    function addBankYieldRow() {
+      const yBody = document.getElementById("bankYieldsBody");
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td><input class="by-lote" type="text" value="LOTE-DRE" style="width:92px;" /></td>
+        <td><input class="by-unit" type="text" value="m" style="width:58px;" /></td>
+        <td><input class="by-kws" type="text" value="colector" style="width:100%;" /></td>
+        <td><input class="by-rend" type="number" step="0.5" min="0.1" value="35" style="width:82px;" /></td>
+        <td style="text-align:center;"><input class="by-force" type="checkbox" /></td>
+        <td><button class="mini-btn" onclick="this.closest('tr').remove()">✕</button></td>`;
+      yBody.appendChild(tr);
+    }
+
+    async function loadCorporateBankDetail(bankId) {
+      if (!bankId) return;
+      try {
+        const res = await fetch(`/api/bancos/detalle?bank_id=${encodeURIComponent(bankId)}`);
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") return;
+        const b = data.banco;
+        _currentBankData = b;
+        document.getElementById("bankNameInput").value = b.nombre || "";
+        document.getElementById("bankIdInput").value = b.es_predefinido ? "" : (b.bank_id || "");
+        document.getElementById("bankDescInput").value = b.descripcion || "";
+        document.getElementById("bankDeleteBtn").disabled = Boolean(b.es_predefinido);
+        _renderBankTables(b);
+      } catch (_err) {
+        // Ignorar
+      }
+    }
+
+    async function openCorporateBankModal() {
+      await refreshCorporateBanksDropdown(false);
+      const sel = document.getElementById("bankModalSelect");
+      const topSel = document.getElementById("propBancoSelect");
+      if (topSel && topSel.value && sel) sel.value = topSel.value;
+      document.getElementById("bankStatusMsg").textContent = "";
+      document.getElementById("corporateBankModal").classList.add("open");
+      await loadCorporateBankDetail(sel.value || "estandar_obra_civil");
+    }
+
+    function closeCorporateBankModal() {
+      document.getElementById("corporateBankModal").classList.remove("open");
+    }
+
+    function _collectBankFormPayload() {
+      const lotes_oficio = {};
+      document.querySelectorAll("#bankLotesBody tr").forEach(tr => {
+        const lc = tr.getAttribute("data-lote");
+        if (!lc) return;
+        lotes_oficio[lc] = {
+          cuadrilla_tipo: tr.querySelector(".bk-desc").value.trim(),
+          prod_diaria_eur: parseFloat(tr.querySelector(".bk-prod").value) || 5000,
+          max_equipos_frente: parseInt(tr.querySelector(".bk-maxeq").value, 10) || 2,
+        };
+      });
+      const rendimientos_fisicos = [];
+      document.querySelectorAll("#bankYieldsBody tr").forEach(tr => {
+        const lote = tr.querySelector(".by-lote").value.trim().toUpperCase();
+        const unidad = tr.querySelector(".by-unit").value.trim();
+        const rend = parseFloat(tr.querySelector(".by-rend").value);
+        if (!lote || !unidad || !Number.isFinite(rend) || rend <= 0) return;
+        const kwsRaw = tr.querySelector(".by-kws").value.trim();
+        rendimientos_fisicos.push({
+          lote,
+          unidad,
+          palabras_clave: kwsRaw ? kwsRaw.split(/[,|/]+/).map(s => s.trim()).filter(Boolean) : [],
+          rendimiento_diario: rend,
+          forzar: tr.querySelector(".by-force").checked,
+        });
+      });
+      const recursos_cuadrillas = [];
+      document.querySelectorAll("#bankCrewsBody tr").forEach(tr => {
+        const lote = tr.querySelector(".bc-lote").value.trim().toUpperCase();
+        const cod = tr.querySelector(".bc-cod").value.trim().toUpperCase();
+        const nom = tr.querySelector(".bc-nom").value.trim();
+        if (!cod || !nom) return;
+        const sub = tr.querySelector(".bc-sub").value;
+        recursos_cuadrillas.push({
+          lote,
+          codigo_recurso: cod,
+          nombre_recurso: nom,
+          grupo: sub === "maquinaria" ? "Maquinaria" : "Mano de Obra",
+          subtipo: sub,
+          tarifa_estandar: parseFloat(tr.querySelector(".bc-tar").value) || 0,
+          unidades_maximas: parseFloat(tr.querySelector(".bc-maxu").value) || 1,
+        });
+      });
+      return {
+        bank_id: document.getElementById("bankIdInput").value.trim(),
+        nombre: document.getElementById("bankNameInput").value.trim() || "Plantilla Empresa",
+        descripcion: document.getElementById("bankDescInput").value.trim(),
+        lotes_oficio,
+        rendimientos_fisicos,
+        recursos_cuadrillas,
+      };
+    }
+
+    async function saveCorporateBank() {
+      const msg = document.getElementById("bankStatusMsg");
+      msg.style.color = "var(--muted)";
+      msg.textContent = "Guardando plantilla corporativa...";
+      try {
+        const payload = _collectBankFormPayload();
+        const res = await fetch("/api/bancos", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          msg.style.color = "#f87171";
+          msg.textContent = data.message || "Error guardando banco corporativo.";
+          return;
+        }
+        await refreshCorporateBanksDropdown(false);
+        document.getElementById("bankModalSelect").value = data.banco.bank_id;
+        document.getElementById("propBancoSelect").value = data.banco.bank_id;
+        await loadCorporateBankDetail(data.banco.bank_id);
+        msg.style.color = "#4ade80";
+        msg.textContent = `Plantilla guardada: ${data.banco.nombre} (${data.banco.bank_id}).`;
+      } catch (err) {
+        msg.style.color = "#f87171";
+        msg.textContent = `Error de red: ${err.message || err}`;
+      }
+    }
+
+    async function setActiveDefaultCorporateBank() {
+      const bid = document.getElementById("bankModalSelect").value;
+      const msg = document.getElementById("bankStatusMsg");
+      const res = await fetch("/api/bancos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ solo_activar: true, bank_id: bid }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.status !== "ok") {
+        msg.style.color = "#f87171";
+        msg.textContent = data.message || "No se pudo fijar el banco por defecto.";
+        return;
+      }
+      await refreshCorporateBanksDropdown(true);
+      msg.style.color = "#4ade80";
+      msg.textContent = `Banco por defecto actualizado: ${data.banco.nombre}.`;
+    }
+
+    async function applyCorporateBankToActiveProposal() {
+      if (!propState.activeId) {
+        document.getElementById("bankStatusMsg").textContent = "Genera o selecciona primero una propuesta activa.";
+        return;
+      }
+      const bid = document.getElementById("bankModalSelect").value;
+      const msg = document.getElementById("bankStatusMsg");
+      msg.style.color = "var(--muted)";
+      msg.textContent = "Recalculando propuesta con el banco seleccionado...";
+      const res = await fetch("/api/propuesta/banco", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ propuesta_id: propState.activeId, banco_id: bid }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.status !== "ok") {
+        msg.style.color = "#f87171";
+        msg.textContent = data.message || "Error aplicando banco corporativo.";
+        return;
+      }
+      applyProposalSummary(data);
+      msg.style.color = "#4ade80";
+      msg.textContent = `Banco aplicado a ${data.propuesta_id} v${data.version}: ${data.banco_nombre}.`;
+      setPropStatus(`Banco aplicado: ${data.banco_nombre} (plazo ${data.duracion_estimada_red_dias} d).`, "ok");
+    }
+
+    async function deleteSelectedCorporateBank() {
+      const bid = document.getElementById("bankModalSelect").value;
+      const msg = document.getElementById("bankStatusMsg");
+      const res = await fetch(`/api/bancos?bank_id=${encodeURIComponent(bid)}`, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok || data.status !== "ok") {
+        msg.style.color = "#f87171";
+        msg.textContent = data.message || "No se pudo eliminar.";
+        return;
+      }
+      await refreshCorporateBanksDropdown(true);
+      await loadCorporateBankDetail(document.getElementById("bankModalSelect").value);
+      msg.style.color = "#4ade80";
+      msg.textContent = `Plantilla personalizada '${bid}' eliminada.`;
+    }
+
+    function exportCorporateBank(fmt) {
+      const bid = document.getElementById("bankModalSelect").value || "estandar_obra_civil";
+      const a = document.createElement("a");
+      a.href = `/api/bancos/exportar?bank_id=${encodeURIComponent(bid)}&formato=${encodeURIComponent(fmt)}`;
+      a.download = `${bid}.${fmt}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+
+    async function handleImportCorporateBankFile(ev) {
+      const file = ev.target && ev.target.files ? ev.target.files[0] : null;
+      if (!file) return;
+      const msg = document.getElementById("bankStatusMsg");
+      try {
+        const text = await file.text();
+        const baseName = file.name.replace(/\.(json|csv|txt)$/i, "");
+        const res = await fetch("/api/bancos/importar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ contenido: text, formato: "auto", nombre: baseName }),
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          msg.style.color = "#f87171";
+          msg.textContent = data.message || "Error importando archivo.";
+          return;
+        }
+        await refreshCorporateBanksDropdown(false);
+        document.getElementById("bankModalSelect").value = data.banco.bank_id;
+        await loadCorporateBankDetail(data.banco.bank_id);
+        msg.style.color = "#4ade80";
+        msg.textContent = `Importado correctamente: ${data.banco.nombre} (${data.banco.bank_id}).`;
+      } catch (err) {
+        msg.style.color = "#f87171";
+        msg.textContent = `Error leyendo archivo: ${err.message || err}`;
+      } finally {
+        ev.target.value = "";
+      }
+    }
+
+    /* === Asistente Visual de Zonificación / Tramos / Fases === */
+    let _zoningSingleTargetCode = null;
+
+    function _renderZoningRows(rows) {
+      const body = document.getElementById("zoneRowsBody");
+      body.innerHTML = rows.map(r =>
+        `<tr>
+          <td><input class="zn-cod" type="text" value="${escapeHtml(r.codigo)}" style="width:76px;" oninput="updateZoningPreview()" /></td>
+          <td><input class="zn-nom" type="text" value="${escapeHtml(r.nombre)}" style="width:100%;" /></td>
+          <td><input class="zn-peso" type="number" step="1" min="1" value="${Number(r.peso)}" style="width:76px;" oninput="updateZoningPreview()" /></td>
+          <td><button class="mini-btn" onclick="this.closest('tr').remove(); updateZoningPreview();">✕</button></td>
+        </tr>`
+      ).join("");
+      updateZoningPreview();
+    }
+
+    function applyZoningPreset(n, weights, prefix) {
+      const rows = [];
+      for (let i = 0; i < n; i++) {
+        const shortPref = prefix.charAt(0).toUpperCase();
+        rows.push({ codigo: `${shortPref}${i + 1}`, nombre: `${prefix} ${i + 1}`, peso: weights[i] });
+      }
+      _renderZoningRows(rows);
+    }
+
+    function addZoningRow() {
+      const body = document.getElementById("zoneRowsBody");
+      const idx = body.querySelectorAll("tr").length + 1;
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td><input class="zn-cod" type="text" value="T${idx}" style="width:76px;" oninput="updateZoningPreview()" /></td>
+        <td><input class="zn-nom" type="text" value="Tramo ${idx}" style="width:100%;" /></td>
+        <td><input class="zn-peso" type="number" step="1" min="1" value="25" style="width:76px;" oninput="updateZoningPreview()" /></td>
+        <td><button class="mini-btn" onclick="this.closest('tr').remove(); updateZoningPreview();">✕</button></td>`;
+      body.appendChild(tr);
+      updateZoningPreview();
+    }
+
+    function onZoningLinkChange() {
+      const lk = document.getElementById("zoneLinkSelect").value;
+      const lag = document.getElementById("zoneLagInput");
+      if (lk === "CC") lag.value = "5";
+      else lag.value = "0";
+      lag.disabled = (lk === "paralelo");
+    }
+
+    function updateZoningScopeUi() {
+      const alc = document.getElementById("zoneAlcanceSelect").value;
+      document.getElementById("zoneCapWrap").style.display = alc === "capitulo" ? "flex" : "none";
+      updateZoningPreview();
+    }
+
+    function updateZoningPreview() {
+      const rows = Array.from(document.querySelectorAll("#zoneRowsBody tr"));
+      let sumW = 0;
+      rows.forEach(tr => { sumW += Math.max(0, parseFloat(tr.querySelector(".zn-peso").value) || 0); });
+      const alc = document.getElementById("zoneAlcanceSelect").value;
+      let targetDesc = "";
+      if (alc === "seleccion") {
+        const cnt = _zoningSingleTargetCode ? 1 : propState.checkedCodes.size;
+        targetDesc = _zoningSingleTargetCode ? `${_zoningSingleTargetCode}` : `${cnt} EE marcados`;
+      } else if (alc === "capitulo") {
+        targetDesc = `cap. ${document.getElementById("zoneCapSelect").value || "-"}`;
+      } else {
+        const prod = propState.elements.filter(e => !e.es_loe).length;
+        targetDesc = `${prod} EE productivos`;
+      }
+      document.getElementById("zonePreviewInfo").textContent = `${rows.length} tramo(s) · Suma pesos: ${sumW.toFixed(0)}% (se normaliza al 100%) · Alcance: ${targetDesc}`;
+    }
+
+    function openZoningModalForCode(code) {
+      _zoningSingleTargetCode = code || null;
+      openZoningModal(true);
+    }
+
+    function openZoningModal(keepSingle) {
+      if (!propState.activeId || !propState.summary) {
+        setPropStatus("Genera o selecciona primero una propuesta para zonificar.", "warn");
+        return;
+      }
+      if (!keepSingle) _zoningSingleTargetCode = null;
+      const capSel = document.getElementById("zoneCapSelect");
+      const caps = Array.isArray(propState.summary.capitulos_disponibles) ? propState.summary.capitulos_disponibles : [];
+      capSel.innerHTML = caps.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+      const alcSel = document.getElementById("zoneAlcanceSelect");
+      if (_zoningSingleTargetCode || propState.checkedCodes.size > 0) alcSel.value = "seleccion";
+      else alcSel.value = "todos_productivos";
+      if (!document.querySelectorAll("#zoneRowsBody tr").length) {
+        applyZoningPreset(2, [50, 50], "Tramo");
+      }
+      document.getElementById("zoneStatusMsg").textContent = "";
+      updateZoningScopeUi();
+      onZoningLinkChange();
+      document.getElementById("zoningModal").classList.add("open");
+    }
+
+    function closeZoningModal() {
+      document.getElementById("zoningModal").classList.remove("open");
+    }
+
+    async function applyZoningAssistant() {
+      if (!propState.activeId) return;
+      const msg = document.getElementById("zoneStatusMsg");
+      const tramos = [];
+      document.querySelectorAll("#zoneRowsBody tr").forEach((tr, i) => {
+        const codigo = tr.querySelector(".zn-cod").value.trim() || `T${i + 1}`;
+        const nombre = tr.querySelector(".zn-nom").value.trim() || `Tramo ${i + 1}`;
+        const peso = parseFloat(tr.querySelector(".zn-peso").value) || 0;
+        if (peso > 0) tramos.push({ codigo, nombre, peso });
+      });
+      if (tramos.length < 2) {
+        msg.style.color = "#f87171";
+        msg.textContent = "Define al menos 2 tramos con peso > 0.";
+        return;
+      }
+      const alcance = document.getElementById("zoneAlcanceSelect").value;
+      const codigos = _zoningSingleTargetCode ? [_zoningSingleTargetCode] : Array.from(propState.checkedCodes);
+      if (alcance === "seleccion" && codigos.length === 0) {
+        msg.style.color = "#f87171";
+        msg.textContent = "Marca al menos un EE con ☑ o cambia el alcance a Capítulo / Toda la obra.";
+        return;
+      }
+      msg.style.color = "var(--muted)";
+      msg.textContent = "Zonificando y recalculando red CPM con formualizer...";
+      const payload = {
+        propuesta_id: propState.activeId,
+        tramos,
+        alcance,
+        codigos_elementos: alcance === "seleccion" ? codigos : null,
+        capitulo: alcance === "capitulo" ? document.getElementById("zoneCapSelect").value : null,
+        vinculo_entre_tramos: document.getElementById("zoneLinkSelect").value,
+        decalaje_dias: parseFloat(document.getElementById("zoneLagInput").value) || 0,
+      };
+      const res = await fetch("/api/propuesta/zonificar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || data.status !== "ok") {
+        msg.style.color = "#f87171";
+        msg.textContent = data.message || "Error aplicando zonificación.";
+        return;
+      }
+      _zoningSingleTargetCode = null;
+      propState.checkedCodes.clear();
+      propState.selectedCode = null;
+      applyProposalSummary(data);
+      closeZoningModal();
+      const zInfo = data.zonificacion_aplicada || {};
+      setPropStatus(`Zonificación aplicada: ${zInfo.elementos_origen || 0} EE → ${zInfo.elementos_generados || 0} sub-elementos en ${zInfo.tramos || tramos.length} tramos (100% BAC conservado).`, "ok");
     }
 
     async function inspectElement(code) {
@@ -6426,6 +7238,154 @@ def create_inspector_app(
             headers={"Content-Disposition": f'attachment; filename="{fname}"'},
         )
 
+    async def api_list_banks(_request: Request) -> JSONResponse:
+        store = mcp_server.get_proposal_store()
+        return JSONResponse(store.bank_store.list_banks())
+
+    async def api_bank_detail(request: Request) -> JSONResponse:
+        bid = str(request.query_params.get("bank_id") or "").strip() or None
+        store = mcp_server.get_proposal_store()
+        try:
+            bank = store.bank_store.get_bank(bid)
+            return JSONResponse({"status": "ok", "banco": bank})
+        except ValueError as exc:
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=404)
+
+    async def api_save_or_activate_bank(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"status": "error", "message": "JSON inválido."}, status_code=400)
+        store = mcp_server.get_proposal_store()
+        try:
+            if body.get("solo_activar"):
+                bid = str(body.get("bank_id") or "").strip()
+                bank = store.bank_store.set_active_bank(bid)
+            else:
+                bank = store.bank_store.save_custom_bank(body, activar=bool(body.get("activar", False)))
+            return JSONResponse({"status": "ok", "banco": bank})
+        except ValueError as exc:
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=400)
+
+    async def api_delete_bank(request: Request) -> JSONResponse:
+        bid = str(request.query_params.get("bank_id") or "").strip()
+        if not bid:
+            return JSONResponse({"status": "error", "message": "Falta bank_id."}, status_code=400)
+        store = mcp_server.get_proposal_store()
+        try:
+            out = store.bank_store.delete_custom_bank(bid)
+            return JSONResponse(out)
+        except ValueError as exc:
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=400)
+
+    async def api_export_bank(request: Request) -> Response:
+        qp = request.query_params
+        bid = str(qp.get("bank_id") or "").strip() or "estandar_obra_civil"
+        fmt = str(qp.get("formato") or "json").strip().lower()
+        store = mcp_server.get_proposal_store()
+        try:
+            if fmt == "csv":
+                content, bank = store.bank_store.export_bank_csv(bid)
+                media = "text/csv; charset=utf-8"
+                ext = "csv"
+            else:
+                content, bank = store.bank_store.export_bank_json(bid)
+                media = "application/json; charset=utf-8"
+                ext = "json"
+        except ValueError as exc:
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=404)
+        safe_bid = re.sub(r"[^A-Za-z0-9_-]", "_", str(bank.get("bank_id") or "banco"))
+        return Response(
+            content=content.encode("utf-8"),
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{safe_bid}.{ext}"'},
+        )
+
+    async def api_import_bank(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"status": "error", "message": "JSON inválido."}, status_code=400)
+        contenido = str(body.get("contenido") or "")
+        formato = str(body.get("formato") or "auto")
+        bank_id = str(body.get("bank_id") or "").strip() or None
+        nombre = str(body.get("nombre") or "").strip() or None
+        activar = bool(body.get("activar", False))
+        store = mcp_server.get_proposal_store()
+        try:
+            bank = store.bank_store.import_bank(
+                contenido,
+                formato=formato,
+                bank_id=bank_id,
+                nombre=nombre,
+                activar=activar,
+            )
+            return JSONResponse({"status": "ok", "banco": bank})
+        except Exception as exc:
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=400)
+
+    async def api_apply_proposal_bank(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"status": "error", "message": "JSON inválido."}, status_code=400)
+        propuesta_id = str(body.get("propuesta_id") or "").strip() or None
+        banco_id = str(body.get("banco_id") or "").strip()
+        if not banco_id:
+            return JSONResponse({"status": "error", "message": "Falta banco_id."}, status_code=400)
+        store = mcp_server.get_proposal_store()
+        snap = store.get_proposal_snapshot(propuesta_id)
+        snap_cfg = (snap.get("config") or {}) if snap else {}
+        uses_excel = bool(snap and not snap_cfg.get("ruta_bc3"))
+        excel_eng = (
+            mcp_server.get_excel_engine_for_path(snap_cfg.get("ruta_excel"))
+            if uses_excel
+            else None
+        )
+        out = await asyncio.to_thread(
+            store.aplicar_banco_empresa,
+            propuesta_id=propuesta_id,
+            banco_id=banco_id,
+            excel_engine=excel_eng,
+        )
+        code = 200 if out.get("status") == "ok" else (404 if out.get("error_code") in ("proposal_not_found", "bank_not_found") else 400)
+        return JSONResponse(out, status_code=code)
+
+    async def api_zone_proposal(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"status": "error", "message": "JSON inválido."}, status_code=400)
+        propuesta_id = str(body.get("propuesta_id") or "").strip() or None
+        tramos = body.get("tramos") or []
+        alcance = str(body.get("alcance") or "seleccion").strip().lower()
+        codigos = body.get("codigos_elementos")
+        capitulo = str(body.get("capitulo") or "").strip() or None
+        vinculo = str(body.get("vinculo_entre_tramos") or "CC").strip()
+        decalaje = float(body.get("decalaje_dias") or 0.0)
+        store = mcp_server.get_proposal_store()
+        snap = store.get_proposal_snapshot(propuesta_id)
+        snap_cfg = (snap.get("config") or {}) if snap else {}
+        uses_excel = bool(snap and not snap_cfg.get("ruta_bc3"))
+        excel_eng = (
+            mcp_server.get_excel_engine_for_path(snap_cfg.get("ruta_excel"))
+            if uses_excel
+            else None
+        )
+        out = await asyncio.to_thread(
+            store.zonificar_elementos,
+            propuesta_id=propuesta_id,
+            tramos=tramos,
+            alcance=alcance,  # type: ignore[arg-type]
+            codigos_elementos=codigos,
+            capitulo=capitulo,
+            vinculo_entre_tramos=vinculo,
+            decalaje_dias=decalaje,
+            excel_engine=excel_eng,
+        )
+        code = 200 if out.get("status") == "ok" else (404 if out.get("error_code") == "proposal_not_found" else 400)
+        return JSONResponse(out, status_code=code)
+
     def _inspect_uploaded_excel_sync(saved_path: Path) -> dict[str, Any]:
         eng = ExcelCalculationEngine(saved_path)
         hojas_info: list[dict[str, Any]] = []
@@ -6773,6 +7733,14 @@ def create_inspector_app(
         Route("/api/propuesta/clonar", endpoint=api_clone_proposal, methods=["POST"]),
         Route("/api/propuesta/comparar", endpoint=api_compare_proposals, methods=["GET"]),
         Route("/api/propuesta/exportar-dashboard", endpoint=api_export_dashboard, methods=["GET"]),
+        Route("/api/bancos", endpoint=api_list_banks, methods=["GET"]),
+        Route("/api/bancos", endpoint=api_save_or_activate_bank, methods=["POST"]),
+        Route("/api/bancos", endpoint=api_delete_bank, methods=["DELETE"]),
+        Route("/api/bancos/detalle", endpoint=api_bank_detail, methods=["GET"]),
+        Route("/api/bancos/exportar", endpoint=api_export_bank, methods=["GET"]),
+        Route("/api/bancos/importar", endpoint=api_import_bank, methods=["POST"]),
+        Route("/api/propuesta/banco", endpoint=api_apply_proposal_bank, methods=["POST"]),
+        Route("/api/propuesta/zonificar", endpoint=api_zone_proposal, methods=["POST"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),
         Route("/api/call-tool", endpoint=api_call_tool, methods=["POST"]),
         Route("/api/read-resource", endpoint=api_read_resource, methods=["POST"]),

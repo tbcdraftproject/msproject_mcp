@@ -119,17 +119,53 @@ def resolve_engineering_productivity(
     resumen: str,
     precio_unitario_con_ci: float,
     default_prod_eur: float = 5000.0,
+    bank: dict[str, Any] | None = None,
 ) -> ProductivityResolution:
-    prod_ref, max_eq, crew = _TRADE_BANK.get(lot_code, (float(default_prod_eur), 2, "Cuadrilla genérica"))
+    if isinstance(bank, dict):
+        lot_info = (bank.get("lotes_oficio") or {}).get(lot_code)
+        if isinstance(lot_info, dict):
+            prod_ref = float(lot_info.get("prod_diaria_eur") or default_prod_eur)
+            max_eq = int(lot_info.get("max_equipos_frente") or 2)
+            crew = str(lot_info.get("cuadrilla_tipo") or "Cuadrilla genérica")
+        else:
+            prod_ref, max_eq, crew = _TRADE_BANK.get(lot_code, (float(default_prod_eur), 2, "Cuadrilla genérica"))
+        is_custom_bank = str(bank.get("bank_id") or "") not in ("", "estandar_obra_civil")
+        raw_yields = bank.get("rendimientos_fisicos")
+        yields_iter: list[tuple[str, str, tuple[str, ...], float, bool]] = []
+        if isinstance(raw_yields, list):
+            for item in raw_yields:
+                if not isinstance(item, dict):
+                    continue
+                yields_iter.append(
+                    (
+                        str(item.get("lote") or ""),
+                        _norm(str(item.get("unidad") or "")),
+                        tuple(_norm(str(k)) for k in (item.get("palabras_clave") or []) if str(k).strip()),
+                        float(item.get("rendimiento_diario") or 0.0),
+                        bool(item.get("forzar", False)),
+                    )
+                )
+        else:
+            yields_iter = [(l, _norm(un), kws, r, False) for l, un, kws, r in _PHYSICAL_YIELDS]
+    else:
+        prod_ref, max_eq, crew = _TRADE_BANK.get(lot_code, (float(default_prod_eur), 2, "Cuadrilla genérica"))
+        is_custom_bank = False
+        yields_iter = [(l, _norm(un), kws, r, False) for l, un, kws, r in _PHYSICAL_YIELDS]
+
     u = _norm(unidad)
     txt = _norm(resumen)
-    for lot, unit, kws, rend in _PHYSICAL_YIELDS:
-        if lot != lot_code or unit != u:
+    pu_ci = float(precio_unitario_con_ci or 0.0)
+    for lot, unit, kws, rend, force in yields_iter:
+        if lot != lot_code or unit != u or rend <= 0.0:
             continue
         if kws and not any(k in txt for k in kws):
             continue
-        implied = rend * float(precio_unitario_con_ci or 0.0)
-        if 0.35 * prod_ref <= implied <= 2.8 * prod_ref:
+        implied = rend * pu_ci
+        if force or (is_custom_bank and pu_ci <= 0.0):
+            return ProductivityResolution("banco_ingenieril_fisico", rend, prod_ref, max_eq, crew)
+        lo_mult = 0.10 if is_custom_bank else 0.35
+        hi_mult = 8.0 if is_custom_bank else 2.8
+        if lo_mult * prod_ref <= implied <= hi_mult * prod_ref:
             return ProductivityResolution("banco_ingenieril_fisico", rend, prod_ref, max_eq, crew)
         break
     return ProductivityResolution("banco_ingenieril_oficio_eur", None, prod_ref, max_eq, crew)

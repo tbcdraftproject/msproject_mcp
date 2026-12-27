@@ -436,10 +436,33 @@ def build_proposal_resource_plan(
     bc3_doc: BC3Document | None = None,
     cpm_by_code: dict[str, dict[str, Any]] | None = None,
     config_override: dict[str, Any] | None = None,
+    bank: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construye el plan completo de recursos, tarifas, conciliación BAC y sobreasignaciones."""
     plan = prop.get("plan") or {}
     cfg = prop.get("config") or {}
+    eff_bank = bank if bank is not None else prop.get("banco_empresa_snapshot")
+    crew_catalog_by_lot: dict[str, list[dict[str, Any]]] = dict(_TRADE_CREW_CATALOG)
+    if isinstance(eff_bank, dict) and isinstance(eff_bank.get("recursos_cuadrillas"), list):
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for c_item in eff_bank["recursos_cuadrillas"]:
+            if not isinstance(c_item, dict):
+                continue
+            l_code = str(c_item.get("lote") or "LOTE-URB").strip().upper()
+            grouped.setdefault(l_code, []).append(
+                {
+                    "codigo_recurso": str(c_item.get("codigo_recurso") or "REC").strip().upper(),
+                    "nombre_recurso": str(c_item.get("nombre_recurso") or "Recurso").strip(),
+                    "grupo": str(c_item.get("grupo") or "Mano de Obra").strip(),
+                    "subtipo": str(c_item.get("subtipo") or "mano_obra").strip().lower(),
+                    "tipo_recurso": "trabajo",
+                    "tarifa_estandar": float(c_item.get("tarifa_estandar") or 0.0),
+                    "unidades_maximas": float(c_item.get("unidades_maximas") or 1.0),
+                }
+            )
+        for l_code, items in grouped.items():
+            if items:
+                crew_catalog_by_lot[l_code] = items
     eff_rcfg = _resolve_effective_config(prop, config_override)
     modo_recursos: str = eff_rcfg["modo_recursos"]
     modo_coste: str = eff_rcfg["modo_coste_recursos"]
@@ -639,7 +662,10 @@ def build_proposal_resource_plan(
             ee_apu_used += 1
         elif modo_recursos == "banco_cuadrillas" or (modo_recursos == "auto" and not got_work_from_apu):
             lot_code = _infer_lot_code_for_element(el)
-            crew_defs = _TRADE_CREW_CATALOG.get(lot_code, _TRADE_CREW_CATALOG["LOTE-URB"])
+            crew_defs = crew_catalog_by_lot.get(
+                lot_code,
+                crew_catalog_by_lot.get("LOTE-URB", _TRADE_CREW_CATALOG["LOTE-URB"]),
+            )
             sp = specs_by_code.get(code) or {}
             gov_code = el.get("partida_conductora_codigo")
             gov_det = next((d for d in dets if d.get("codigo") == gov_code), None)
@@ -943,6 +969,16 @@ def build_proposal_resource_plan(
         "excesos_tarifa_sobre_bac_count": excesos_tarifa_count,
         "sobreasignados_count": len(sobreasignaciones),
         "sobreasignaciones_nombres": [s["nombre_recurso"] for s in sobreasignaciones],
+        "banco_id": (
+            eff_bank.get("bank_id")
+            if isinstance(eff_bank, dict) and eff_bank.get("bank_id")
+            else "estandar_obra_civil"
+        ),
+        "banco_nombre": (
+            eff_bank.get("nombre")
+            if isinstance(eff_bank, dict) and eff_bank.get("nombre")
+            else "Estándar Ingeniería (por defecto)"
+        ),
     }
 
     return {
