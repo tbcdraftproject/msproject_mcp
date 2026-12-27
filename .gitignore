@@ -28,8 +28,9 @@ htmlcov/
 *.swp
 *.swo
 
-# Runtime BC3 uploads & editable proposals
+# Runtime BC3/Excel uploads & editable proposals
 data/bc3_imports/
+data/excel_imports/
 data/propuestas/
 
 # Portable Windows embedded Python runtime

@@ -80,6 +80,7 @@ foreach ($FileName in $RootFiles) {
 # Crear estructura de datos limpia (nunca copiar .bc3 ni PROP-*.json privados)
 $DataRoot = Join-Path $StageRoot "data"
 New-Item -ItemType Directory -Force -Path (Join-Path $DataRoot "bc3_imports") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $DataRoot "excel_imports") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $DataRoot "propuestas") | Out-Null
 if ($IncludeSampleExcel) {
     $SampleXlsm = Join-Path $RepoRoot "data\216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm"

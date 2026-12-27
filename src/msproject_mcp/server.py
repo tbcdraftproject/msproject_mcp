@@ -161,6 +161,9 @@ def set_excel_engine(engine: ExcelCalculationEngine | None) -> None:
     _excel_engine_injected = engine is not None
 
 
+_excel_engines_by_path: dict[str, ExcelCalculationEngine] = {}
+
+
 def get_excel_engine() -> ExcelCalculationEngine:
     """Obtiene la instancia activa de ``ExcelCalculationEngine`` (carga diferida)."""
     global _excel_engine
@@ -170,6 +173,28 @@ def get_excel_engine() -> ExcelCalculationEngine:
     if _excel_engine is None or _excel_engine.workbook_path != expected_path:
         _excel_engine = ExcelCalculationEngine(expected_path)
     return _excel_engine
+
+
+def get_excel_engine_for_path(ruta_excel: str | None) -> ExcelCalculationEngine:
+    """Devuelve un ``ExcelCalculationEngine`` para ``ruta_excel`` o el libro por defecto si se omite."""
+    clean = str(ruta_excel or "").strip().strip('"').strip("'")
+    if not clean:
+        return get_excel_engine()
+    resolved = Path(clean).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"No existe el archivo Excel especificado: {resolved}")
+    key = str(resolved)
+    cached = _excel_engines_by_path.get(key)
+    if cached is not None:
+        st = resolved.stat()
+        cached_sig = getattr(cached, "_cached_file_sig", None)
+        if cached_sig == (st.st_mtime_ns, st.st_size):
+            return cached
+    eng = ExcelCalculationEngine(resolved)
+    st = resolved.stat()
+    eng._cached_file_sig = (st.st_mtime_ns, st.st_size)  # type: ignore[attr-defined]
+    _excel_engines_by_path[key] = eng
+    return eng
 
 
 def set_proposal_store(store: ProposalStore | None) -> None:
@@ -953,6 +978,7 @@ def condensar_elementos_ejecucion_ms_project(
 @_trace_mcp_tool
 def proponer_elementos_ejecucion(
     ruta_bc3: str | None = None,
+    ruta_excel: str | None = None,
     hoja: str | None = None,
     codigo_capitulo: str | None = None,
     nombre_capitulo: str | None = None,
@@ -1004,6 +1030,7 @@ def proponer_elementos_ejecucion(
 
     Args:
         ruta_bc3: Ruta local al archivo FIEBDC-3 (``.bc3``).
+        ruta_excel: Ruta local opcional a un libro ``.xlsx`` / ``.xlsm`` alternativo (p. ej. Presto Mediciones).
         hoja: Nombre de hoja Excel alternativa si no se usa ``ruta_bc3``.
         codigo_capitulo: Código de capítulo opcional para acotar el alcance.
         nombre_capitulo: Nombre de capítulo opcional para acotar el alcance.
@@ -1042,10 +1069,11 @@ def proponer_elementos_ejecucion(
         turnos_por_dia: Número de turnos diarios (1 a 3).
     """
     try:
-        excel_eng: ExcelCalculationEngine | None = None if ruta_bc3 else get_excel_engine()
+        excel_eng: ExcelCalculationEngine | None = None if ruta_bc3 else get_excel_engine_for_path(ruta_excel)
         return get_proposal_store().crear_propuesta(
             excel_engine=excel_eng,
             ruta_bc3=ruta_bc3,
+            ruta_excel=ruta_excel,
             hoja=hoja,
             codigo_capitulo=codigo_capitulo,
             nombre_capitulo=nombre_capitulo,
@@ -1218,8 +1246,11 @@ def editar_propuesta_elementos(
     try:
         store = get_proposal_store()
         snap = store.get_proposal_snapshot(propuesta_id)
-        uses_excel = bool(snap and not (snap.get("config") or {}).get("ruta_bc3"))
-        excel_eng: ExcelCalculationEngine | None = get_excel_engine() if uses_excel else None
+        snap_cfg = (snap.get("config") or {}) if snap else {}
+        uses_excel = bool(snap and not snap_cfg.get("ruta_bc3"))
+        excel_eng: ExcelCalculationEngine | None = (
+            get_excel_engine_for_path(snap_cfg.get("ruta_excel")) if uses_excel else None
+        )
         return store.editar_propuesta(
             propuesta_id=propuesta_id,
             excel_engine=excel_eng,
@@ -1533,8 +1564,9 @@ def planificar_recursos_propuesta(
         excel_eng: ExcelCalculationEngine | None = None
         if str(accion or "").strip().lower() == "nivelar_sobreasignaciones":
             snap = store.get_proposal_snapshot(propuesta_id)
-            if snap and not (snap.get("config") or {}).get("ruta_bc3"):
-                excel_eng = get_excel_engine()
+            snap_cfg = (snap.get("config") or {}) if snap else {}
+            if snap and not snap_cfg.get("ruta_bc3"):
+                excel_eng = get_excel_engine_for_path(snap_cfg.get("ruta_excel"))
         return store.planificar_recursos(
             propuesta_id=propuesta_id,
             accion=accion,

@@ -431,7 +431,7 @@
 </head>
 <body>
   <div class="screen-bar">
-    <div class="brand">MSProject_Gemini_Bridge · Manual Operativo para Técnicos (Versión Imprimible A4)</div>
+    <div class="brand">MSProject_Gemini_Bridge · Manual Operativo para Técnicos (v2.1 · A4)</div>
     <button onclick="window.print()">🖨️ Imprimir / Guardar PDF</button>
   </div>
 
@@ -439,7 +439,7 @@
     <!-- PORTADA -->
     <section class="cover">
       <div>
-        <div class="cover-kicker">Documentación Técnica Operativa · Edición v2.0</div>
+        <div class="cover-kicker">Documentación Técnica Operativa · Edición v2.1</div>
         <h1>Manual de Uso para Técnicos<br/>MSProject_Gemini_Bridge</h1>
         <p class="subtitle">
           Guía práctica para técnicos de obra y planificadores: cómo transformar presupuestos
@@ -483,7 +483,7 @@
           </div>
           <div class="cover-meta-card">
             <div class="lbl">Fecha y versión del repositorio</div>
-            <div class="val">Diciembre 2026 · main (v2.0 · 3 bloques completos)</div>
+            <div class="val">Diciembre 2026 · main (v2.1 · Presto, MSPDI XML e Instalador .exe)</div>
           </div>
         </div>
         <p style="font-size:8pt;color:#64748b;margin-top:12px;text-align:center;">
@@ -499,10 +499,10 @@
       (<code>http://127.0.0.1:8765</code>) que une cuatro piezas:
     </p>
     <ul>
-      <li><strong>Presupuesto origen</strong>: archivos nativos FIEBDC-3 (<code>.bc3</code>, <code>.zip</code> o <code>.bc3.txt</code>) o libros Excel (<code>.xlsx</code> / <code>.xlsm</code>, como la hoja <code>PBL </code>).</li>
+      <li><strong>Presupuesto origen</strong>: archivos nativos FIEBDC-3 (<code>.bc3</code>, <code>.zip</code> o <code>.bc3.txt</code>) o libros Excel (<code>.xlsx</code> / <code>.xlsm</code>, tanto la hoja <code>PBL </code> como exportaciones <strong>Presto «Presupuesto y Mediciones»</strong> con CI embebido y <code>fullPrecision="0"</code>).</li>
       <li><strong>Motor de cálculo determinista (<code>formualizer</code>)</strong>: evalúa en memoria costes PEM, costes con Costes Indirectos (CI), rendimientos, cuadrillas, CPM, Curva S, tarifas y dependencias sin errores ocultos.</li>
-      <li><strong>Asistente IA (Google Gemini vía MCP)</strong>: interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y ayuda a cuestionar, editar o auditar el plan con sugerencias en 1 clic.</li>
-      <li><strong>Microsoft Project Desktop</strong>: recibe y actualiza el archivo <code>.mpp</code> abierto mediante automatización local COM (<code>pywin32</code>).</li>
+      <li><strong>Asistente IA (Google Gemini vía MCP)</strong>: interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y ayuda a cuestionar, editar o auditar tanto propuestas como archivos <code>.xml</code> MSPDI sin abrir MS Project.</li>
+      <li><strong>Microsoft Project Desktop</strong>: recibe y actualiza el archivo <code>.mpp</code> abierto mediante automatización local COM (<code>pywin32</code>), o importa directamente el <code>.xml</code> MSPDI exportado.</li>
     </ul>
 
     <div class="diagram-box">
@@ -513,8 +513,8 @@
           </marker>
         </defs>
         <rect x="6" y="24" width="114" height="58" rx="8" fill="#0f172a" />
-        <text x="63" y="48" text-anchor="middle" fill="#ffffff" font-size="10.5" font-weight="700">Archivo .bc3/.zip</text>
-        <text x="63" y="64" text-anchor="middle" fill="#cbd5e1" font-size="9">o Excel (PBL)</text>
+        <text x="63" y="48" text-anchor="middle" fill="#ffffff" font-size="10.2" font-weight="700">.bc3 / Presto xlsx</text>
+        <text x="63" y="64" text-anchor="middle" fill="#cbd5e1" font-size="8.8">o .xml MSPDI</text>
 
         <line x1="120" y1="53" x2="140" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
 
@@ -528,7 +528,7 @@
         <text x="363" y="36" text-anchor="middle" fill="#0f172a" font-size="10.5" font-weight="700">Propuesta Editable</text>
         <text x="363" y="51" text-anchor="middle" fill="#92400e" font-size="8.6">Mini-Gantt CPM · Curva S</text>
         <text x="363" y="65" text-anchor="middle" fill="#92400e" font-size="8.6">Recursos/Tarifas · Auditoría IA</text>
-        <text x="363" y="79" text-anchor="middle" fill="#92400e" font-size="8.2">Edición + Undo + CSV</text>
+        <text x="363" y="79" text-anchor="middle" fill="#92400e" font-size="8.2">Undo · CSV · MS Project .xml</text>
 
         <path d="M 363 92 C 363 122, 200 122, 200 84" fill="none" stroke="#b45309" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arr)" />
         <text x="281" y="124" text-anchor="middle" fill="#92400e" font-size="8.4" font-weight="600">Recálculo automático tras cada cambio</text>
@@ -536,8 +536,8 @@
         <line x1="446" y1="53" x2="466" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
 
         <rect x="468" y="24" width="110" height="58" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5" />
-        <text x="523" y="48" text-anchor="middle" fill="#0f172a" font-size="10.2" font-weight="700">Barrera HITL</text>
-        <text x="523" y="64" text-anchor="middle" fill="#0369a1" font-size="8.6">confirmado=False → True</text>
+        <text x="523" y="48" text-anchor="middle" fill="#0f172a" font-size="10.2" font-weight="700">HITL / XML</text>
+        <text x="523" y="64" text-anchor="middle" fill="#0369a1" font-size="8.6">COM o MSPDI v14</text>
 
         <line x1="578" y1="53" x2="598" y2="53" stroke="#0284c7" stroke-width="2.2" marker-end="url(#arr)" />
 
@@ -565,10 +565,15 @@
     <!-- SECCIÓN 2 -->
     <h2>2. Requisitos, instalación y puesta en marcha en Windows</h2>
     <ul>
-      <li><strong>Windows</strong> con <strong>Microsoft Project Desktop</strong>, <strong>Python 3.10+</strong> y <strong>Git</strong>.</li>
+      <li><strong>Instalador ejecutable <code>.exe</code> o <code>.zip</code> portable (recomendado):</strong> no requiere Python, Git ni permisos de Administrador. MS Project Desktop es opcional si solo vas a generar o auditar archivos <code>.xml</code> MSPDI.</li>
       <li>Clave de API de <strong>Google Gemini (<code>GEMINI_API_KEY</code>)</strong> (<code>aistudio.google.com/apikey</code>).</li>
     </ul>
-    <p><strong>Instalación inicial (solo la primera vez, PowerShell):</strong></p>
+    <div class="callout info">
+      <strong class="tag">Instalación en equipo (v2.1 · sin Python ni Admin)</strong>
+      <strong>Ejecutable gráfico (<code>.exe</code>):</strong> doble clic en <code>Instalar_MSProject_Gemini_Bridge_v0.1.0_Setup.exe</code> (instala en <code>%LOCALAPPDATA%\MSProject_Gemini_Bridge</code> con Python 3.12 embebido, DLLs COM de <code>pywin32</code>, accesos directos y desinstalador). Si SmartScreen muestra <em>«Windows protegió su PC»</em>, pulsa <em>Más información → Ejecutar de todas formas</em>. Al actualizar encima se preservan <code>.env</code>, <code>data\propuestas\</code>, <code>data\bc3_imports\</code> y <code>data\excel_imports\</code>.<br/>
+      <strong>Alternativa <code>.zip</code>:</strong> descomprimir <code>MSProject_Gemini_Bridge_v0.1.0_Portable_Windows.zip</code> en <code>C:\Herramientas\</code> y abrir <code>Iniciar_Chat_MSProject.bat</code>. Para compilar nuevos paquetes: <code>python3 scripts/build_windows_installer.py</code> (NSIS) o <code>Generar_Paquete_Portable.bat</code>.
+    </div>
+    <p><strong>Instalación desde código fuente (con Python 3.10+ y Git, PowerShell):</strong></p>
     <pre><code>cd C:\Users\bsevi\msproject_mcp
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -e .</code></pre>
@@ -577,8 +582,8 @@ python -m venv .venv
 git pull origin main
 .\Iniciar_Chat_MSProject.bat</code></pre>
     <ol>
-      <li>Abre primero tu archivo <code>.mpp</code> en Microsoft Project (o un proyecto en blanco si vas a volcar un presupuesto).</li>
-      <li>Ejecuta <code>Iniciar_Chat_MSProject.bat</code> (doble clic). Se abrirá la ventana en <code>http://127.0.0.1:8765</code>.</li>
+      <li>Abre primero tu archivo <code>.mpp</code> en Microsoft Project (si vas a volcar por COM).</li>
+      <li>Abre el acceso directo <strong>MSProject Gemini Bridge</strong> o ejecuta <code>Iniciar_Chat_MSProject.bat</code> (<code>http://127.0.0.1:8765</code>).</li>
       <li>Si aparece <em>Falta clave Gemini</em>, pulsa <strong>🔑 Clave API</strong>, pega tu clave <code>AIza...</code> y pulsa <strong>Guardar en .env</strong>.</li>
       <li>El selector de modelo usa <code>gemini-3.6-flash</code> por defecto; ante saturación (503) cambia automáticamente a los modelos de respaldo (<code>gemini-3.5-flash-lite</code>, <code>gemini-3.8-flash</code>, <code>gemini-2.5-flash-lite</code>).</li>
     </ol>
@@ -593,7 +598,7 @@ git pull origin main
       </thead>
       <tbody>
         <tr><td><strong>💬 Chat en Lenguaje Natural</strong></td><td>Conversación con Gemini, <em>Acciones rápidas</em>, seguimiento en directo (<strong>🔊 Verborrear LLM</strong>) y tarjetas HITL (resumen legible + botones Confirmar/Cancelar + JSON desplegable).</td></tr>
-        <tr><td><strong>📋 Propuesta BC3 → EE</strong></td><td>Espacio de trabajo para subir <code>.bc3/.zip/.bc3.txt</code> (o Excel), alternar <strong>Tabla EE</strong>, <strong>Mini-Gantt CPM</strong>, <strong>Curva S Mensual</strong> y <strong>Gantt + Curva S</strong>, gestionar <strong>👷 Recursos y Tarifas</strong>, lanzar <strong>🤖 Auditar propuesta</strong>, editar con <strong>Deshacer</strong>, exportar <strong>📥 CSV</strong> y volcar con HITL.</td></tr>
+        <tr><td><strong>📋 Propuesta BC3 → EE</strong></td><td>Espacio de trabajo para subir <code>.bc3</code> o <strong>Excel Presto (<code>.xlsx/.xlsm</code>)</strong>, alternar <strong>Tabla EE</strong>, <strong>Mini-Gantt CPM</strong>, <strong>Curva S Mensual</strong> y <strong>Gantt + Curva S</strong>, gestionar <strong>👷 Recursos y Tarifas</strong>, lanzar <strong>🤖 Auditar propuesta</strong> o <strong>🔍 Auditar XML (.xml)</strong> sin COM, editar con <strong>Deshacer</strong>, exportar <strong>📥 CSV</strong> o <strong>📥 MS Project (.xml)</strong> y volcar con HITL.</td></tr>
         <tr><td><strong>🛠️ Inspector Técnico MCP</strong></td><td>Ejecución directa en JSON de las <strong>26 herramientas</strong> y lectura de los <strong>7 recursos</strong> sin consumir tokens de Gemini.</td></tr>
       </tbody>
     </table>
@@ -637,7 +642,7 @@ git pull origin main
 
     <div class="page-break"></div>
     <h4>Vistas interactivas: Mini-Gantt CPM y Curva S Mensual (100 % offline)</h4>
-    <p>Sobre el panel izquierdo de <strong>Propuesta BC3 → EE</strong> puedes alternar entre <strong>📋 Tabla EE</strong>, <strong>📊 Mini-Gantt CPM</strong>, <strong>📈 Curva S Mensual</strong> y <strong>🪟 Gantt + Curva S</strong>, con filtro <strong>🔥 Solo críticas</strong>, <strong>📏 Holguras</strong>, orden EDT/Inicio (ES), zoom 100–240 %, fecha de referencia <strong>📅</strong> (sincronizada con el volcado HITL) y descarga <strong>📥 CSV</strong> (BOM UTF-8 separada por <code>;</code> para Excel). Todas las vistas se recalculan al instante tras cada edición o <em>Deshacer</em>, incluso con <code>Ing.</code> desactivado.</p>
+    <p>Sobre el panel izquierdo de <strong>Propuesta BC3 → EE</strong> puedes subir <strong><code>.bc3</code> / Excel Presto (<code>.xlsx/.xlsm</code>)</strong> mediante <em>drag &amp; drop</em> (con detección automática de hoja y CI embebido), alternar entre <strong>📋 Tabla EE</strong>, <strong>📊 Mini-Gantt CPM</strong>, <strong>📈 Curva S Mensual</strong> y <strong>🪟 Gantt + Curva S</strong>, con filtro <strong>🔥 Solo críticas</strong>, <strong>📏 Holguras</strong>, orden EDT/Inicio (ES), zoom 100–240 %, fecha de referencia <strong>📅</strong> (sincronizada con el volcado HITL) y descargas <strong>📥 CSV</strong> y <strong>📥 MS Project (.xml)</strong> (MSPDI <code>SaveVersion=14</code> listo para abrir con <em>Archivo → Abrir → Formato XML</em>). Además, <strong>🔍 Auditar XML (.xml)</strong> permite auditar cualquier <code>.xml</code> MSPDI externo (DCMA-14, Curva S, ruta crítica, recursos y dictamen IA) sin tener Microsoft Project abierto.</p>
 
     <figure>
       <img src="img/05_propuesta_gantt_curva_s.png" alt="Mini-Gantt CPM interactivo sobre el capítulo 02.02.01" />
@@ -761,7 +766,7 @@ git pull origin main
       </tbody>
     </table>
     <p><strong>7 recursos de solo lectura:</strong> <code>project://presupuesto/estructura</code> · <code>project://conocimiento/cbs-wbs-evm</code> · <code>project://estado/resumen</code> · <code>project://ruta-critica/analisis</code> · <code>project://produccion/mensual</code> · <code>project://recursos/carga</code> · <code>project://equipos/costes</code>.</p>
-    <p><strong>Rutas locales:</strong> <code>.env</code> (clave API), <code>data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm</code> (ejemplo), <code>data/bc3_imports/</code> (archivos subidos, local), <code>data/propuestas/</code> (borradores <code>PROP-XXXX.json</code>, local).</p>
+    <p><strong>Rutas locales y módulos v2.1:</strong> <code>.env</code> (clave API), <code>data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm</code> (ejemplo), <code>data/bc3_imports/</code> (<code>.bc3</code> subidos), <code>data/excel_imports/</code> (Excel Presto subidos), <code>data/propuestas/</code> (borradores <code>PROP-XXXX.json</code>), <code>mspdi_exporter.py</code> (<code>GET /api/propuesta/exportar-mspdi</code>), <code>mspdi_auditor.py</code> (<code>POST /api/propuesta/auditar-xml</code>), <code>scripts/build_windows_installer.py</code> + <code>installer_windows.nsi</code> (instalador <code>.exe</code> NSIS).</p>
 
     <h2>8. Resolución de problemas frecuentes en Windows</h2>
     <table>
@@ -865,21 +870,21 @@ git pull origin main
       <div class="cheat-box">
         <h4>1. Arranque diario (Windows)</h4>
         <ul>
-          <li>Abrir primero el archivo <code>.mpp</code> en MS Project.</li>
-          <li>Ejecutar <code>Iniciar_Chat_MSProject.bat</code> (mismos privilegios).</li>
+          <li>Instalador <code>.exe</code> (sin Python/Admin) o <code>Iniciar_Chat_MSProject.bat</code>.</li>
+          <li>Abrir <code>.mpp</code> en MS Project si vas a volcar por COM.</li>
           <li>Entrar en <code>http://127.0.0.1:8765</code> (<strong>🩺 Diagnóstico</strong> si falla COM).</li>
           <li>Si hay error 503 de Gemini → cambiar a <code>gemini-3.5-flash-lite</code>.</li>
-          <li>Tras <code>git pull origin main</code> → cerrar y reabrir el <code>.bat</code>.</li>
+          <li>Tras actualizar → cerrar y reabrir la aplicación.</li>
         </ul>
       </div>
       <div class="cheat-box">
-        <h4>2. Secuencia recomendada (BC3 → MS Project)</h4>
+        <h4>2. Secuencia recomendada (BC3/Excel → MS Project)</h4>
         <ul>
-          <li>Pestaña <strong>Propuesta BC3 → EE</strong> → <strong>📂 Subir .bc3/.zip</strong> (o <em>drag &amp; drop</em>).</li>
+          <li><strong>Propuesta BC3 → EE</strong> → <strong>📂 Subir .bc3 / Excel</strong> (o <em>drag &amp; drop</em> <code>.bc3/.xlsx/.xlsm</code>).</li>
           <li><code>subcapitulos_y_lotes</code> · <code>constructiva</code> · <code>Ing. ✓</code> → <strong>⚡ Generar</strong>.</li>
           <li>Revisar <strong>📊 Mini-Gantt CPM</strong>, <strong>📈 Curva S</strong> y <strong>🔎 Detalle</strong>.</li>
           <li>Ajustar <strong>👷 Recursos y Tarifas</strong> + <strong>🤖 Auditar propuesta</strong> (1 clic).</li>
-          <li>Exportar <strong>📥 CSV</strong> si aplica → <strong>🚀 Volcar</strong> (HITL + recursos).</li>
+          <li><strong>📥 CSV</strong> / <strong>📥 MS Project (.xml)</strong> / <strong>🚀 Volcar</strong> · Externos: <strong>🔍 Auditar XML</strong>.</li>
         </ul>
       </div>
       <div class="cheat-box">

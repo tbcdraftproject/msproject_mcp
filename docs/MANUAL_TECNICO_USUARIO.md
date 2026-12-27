@@ -1,6 +1,6 @@
-# Manual de Uso para Técnicos — MSProject_Gemini_Bridge
+# Manual de Uso para Técnicos — MSProject_Gemini_Bridge (v2.1)
 
-Guía operativa para técnicos de obra y planificadores que utilicen **MSProject_Gemini_Bridge** en Windows para transformar presupuestos **FIEBDC-3 (`.bc3`)** o **Excel** en cronogramas editables de **Microsoft Project**, auditar su calidad y gestionar su seguimiento diario con asistencia de **Google Gemini**.
+Guía operativa para técnicos de obra y planificadores que utilicen **MSProject_Gemini_Bridge** en Windows para transformar presupuestos **FIEBDC-3 (`.bc3`)** o **Excel / Presto «Presupuesto y Mediciones» (`.xlsx`/`.xlsm`)** en cronogramas editables de **Microsoft Project**, exportar/auditar archivos **`.xml` MSPDI** sin COM y gestionar su seguimiento diario con asistencia de **Google Gemini**.
 
 ---
 
@@ -8,18 +8,18 @@ Guía operativa para técnicos de obra y planificadores que utilicen **MSProject
 
 **MSProject_Gemini_Bridge** es una aplicación de escritorio web local (`http://127.0.0.1:8765`) que conecta cuatro piezas:
 
-1. **Presupuesto origen**: ficheros nativos FIEBDC-3 (`.bc3`) o libros Excel (`.xlsx` / `.xlsm`, p. ej. la hoja `PBL `).
+1. **Presupuesto origen**: ficheros nativos FIEBDC-3 (`.bc3`) o libros Excel (`.xlsx` / `.xlsm`, tanto la plantilla `PBL ` como exportaciones **Presto «Presupuesto y Mediciones»** con `CanPres`/`Pres`/`ImpPres`, CI embebido y `fullPrecision="0"`).
 2. **Motor de cálculo determinista (`formualizer`)**: evalúa en memoria costes PEM, costes con Costes Indirectos (CI), rendimientos, cuadrillas, duraciones y dependencias sin errores ocultos.
-3. **Asistente IA (Google Gemini vía MCP)**: interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y te ayuda a cuestionar, ajustar o auditar el cronograma.
-4. **Microsoft Project Desktop**: recibe y actualiza el plan `.mpp` activo mediante automatización local COM (`pywin32`).
+3. **Asistente IA (Google Gemini vía MCP)**: interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y te ayuda a cuestionar, ajustar o auditar el cronograma (incluyendo auditoría directa de `.xml` MSPDI sin abrir MS Project).
+4. **Microsoft Project Desktop**: recibe y actualiza el plan `.mpp` activo mediante automatización local COM (`pywin32`), o bien importa directamente el **`.xml` MSPDI** generado por la app.
 
 ```mermaid
 flowchart LR
-    A["Archivo .bc3 o Excel"] --> B["Motor Determinista (formualizer)"]
+    A["Archivo .bc3, Excel Presto o .xml"] --> B["Motor Determinista (formualizer / MSPDI)"]
     B --> C["Propuesta Editable (PROP-XXXX)"]
     C --> D["Consulta, Alertas y Edición"]
     D --> C
-    D --> E["Vista Previa HITL (confirmado=False)"]
+    D --> E["Vista Previa HITL (confirmado=False) / Exportar .xml"]
     E -->|"Confirmación explícita"| F["MS Project Desktop (.mpp)"]
     F --> G["Seguimiento, CPM, Curva S y DCMA-14"]
 ```
@@ -41,12 +41,22 @@ flowchart LR
 
 ### Requisitos previos
 
-- **Windows** con **Microsoft Project Desktop** instalado.
-- **Python 3.10 o superior**.
-- **Git** instalado.
+- **Windows** con **Microsoft Project Desktop** instalado (opcional si solo vas a generar o auditar archivos `.xml` MSPDI).
+- **Instalador ejecutable `.exe` o `.zip` portable**: **no** requiere Python, Git ni permisos de Administrador.
+- **Instalación desde código fuente**: **Python 3.10+** y **Git**.
 - Una clave gratuita o de pago de **Google Gemini (`GEMINI_API_KEY`)**, obtenible en `https://aistudio.google.com/apikey`.
 
-### Instalación inicial (solo la primera vez, en PowerShell)
+### Instalación recomendada para el equipo (Instalador ejecutable `.exe` y `.zip` portable)
+
+- **Instalador gráfico `.exe` (recomendado)**: haz doble clic en **`Instalar_MSProject_Gemini_Bridge_v0.1.0_Setup.exe`**. Se instala por usuario en `%LOCALAPPDATA%\MSProject_Gemini_Bridge` (sin UAC ni Administrador) con Python 3.12 embebido, DLLs COM de `pywin32`, dependencias fijadas y accesos directos en Escritorio y Menú Inicio (incluyendo desinstalador).
+  - *Aviso de Windows SmartScreen*: al ser un instalador interno sin firma comercial, si aparece *«Windows protegió su PC»*, pulsa **Más información → Ejecutar de todas formas**.
+  - *Actualizaciones seguras*: al ejecutar una nueva versión encima se actualizan `python_embed\` y `src\msproject_mcp\`, **preservando siempre** tu archivo `.env` y las carpetas `data\propuestas\`, `data\bc3_imports\` y `data\excel_imports\`.
+- **Paquete portable `.zip`** (si el correo o Teams bloquea `.exe`): descomprime `MSProject_Gemini_Bridge_v0.1.0_Portable_Windows.zip` en `C:\Herramientas\` y abre **`Iniciar_Chat_MSProject.bat`**.
+- **Con Python 3.10+ en el puesto (desde repo Git)**: haz doble clic en **`Instalar_Equipo.bat`** (crea `.venv`, instala dependencias, añade el acceso directo con **`Crear_Acceso_Directo_Escritorio.bat`** y arranca la app). Para actualizar usa **`Actualizar_Equipo.bat`**.
+- **Generar nuevos paquetes**: el responsable puede usar **`Generar_Paquete_Portable.bat`** en Windows o `python3 scripts/build_windows_installer.py` (con NSIS / `makensis` y `scripts/installer_windows.nsi`) para compilar un nuevo `.exe` y `.zip` con `SHA256SUMS.txt`.
+- **Plantilla de entorno**: consulta **`.env.example`** (nunca compartas tu `.env` real).
+
+### Instalación inicial manual (desde código fuente, PowerShell)
 
 ```powershell
 cd C:\Users\bsevi\msproject_mcp
@@ -63,16 +73,10 @@ git pull origin main
 
 Si la ventana de la aplicación estaba abierta, ciérrala antes de volver a iniciarla.
 
-### Despliegue en equipo (Instalador 1 clic y Paquete Portable)
-
-- **Con Python 3.10+ en el puesto (recomendado)**: haz doble clic en **`Instalar_Equipo.bat`** (crea `.venv`, instala dependencias, añade el acceso directo en el Escritorio mediante **`Crear_Acceso_Directo_Escritorio.bat`** y arranca la app). Para recibir mejoras posteriores, usa **`Actualizar_Equipo.bat`**.
-- **Sin Python ni Git (entornos bloqueados por TI)**: el responsable ejecuta **`Generar_Paquete_Portable.bat`** (`scripts/empaquetar_portable_windows.ps1`) en su PC Windows y comparte el `.zip` generado (`dist/MSProject_Gemini_Bridge_Portable.zip`) con Python embebido y DLLs COM listas sin permisos de Administrador. El técnico solo lo descomprime en `C:\Herramientas\` y abre **`Iniciar_Chat_MSProject.bat`**.
-- **Plantilla de entorno**: consulta **`.env.example`** (nunca compartas tu `.env` real).
-
 ### Arranque diario
 
-1. **Abre tu archivo `.mpp` en Microsoft Project** (o un proyecto nuevo en blanco si vas a volcar un presupuesto).
-2. Haz doble clic en **`Iniciar_Chat_MSProject.bat`** (o ejecuta `.\.venv\Scripts\msproject-chat.exe` en PowerShell).
+1. **Abre tu archivo `.mpp` en Microsoft Project** (o un proyecto nuevo en blanco si vas a volcar un presupuesto por COM).
+2. Abre el acceso directo **`MSProject Gemini Bridge`** del Escritorio o haz doble clic en **`Iniciar_Chat_MSProject.bat`** (o ejecuta `.\.venv\Scripts\msproject-chat.exe` en PowerShell).
 3. Se abrirá automáticamente una ventana independiente apuntando a `http://127.0.0.1:8765`.
 4. **Primera configuración de la clave API**: si arriba ves el aviso `Falta clave Gemini`, pulsa **`🔑 Clave API`**, pega tu clave `AIza...` y pulsa **`Guardar en .env`**. Se guardará localmente en el archivo `.env` para futuras sesiones.
 5. **Selector de modelo Gemini**: en la cabecera puedes elegir entre `gemini-3.6-flash` (recomendado por defecto), `gemini-3.8-flash`, `gemini-3.5-flash-lite` y `gemini-2.5-flash-lite`. Si el modelo seleccionado devuelve errores temporales de saturación (503), el orquestador cambia automáticamente al siguiente modelo de respaldo.
@@ -86,7 +90,7 @@ En la parte superior verás el estado del servidor (badge **`MCP listo (26 tools
 | Pestaña | Para qué sirve |
 | :--- | :--- |
 | **`💬 Chat en Lenguaje Natural`** | Conversar con Gemini para analizar el proyecto, cuestionar una propuesta, pedir informes o preparar cambios en MS Project. Incluye **Acciones rápidas** (chips clicables), historial de sesión, botón **`Nueva conversación`** y el interruptor **`🔊 Verborrear LLM`** (activo por defecto: muestra en tiempo real qué está pensando la IA, qué herramientas MCP ejecuta y cuánto tarda). Cada operación de escritura genera una tarjeta **HITL** con resumen legible, botones **Confirmar y aplicar en MS Project** / **Cancelar** y detalle JSON desplegable. |
-| **`📋 Propuesta BC3 → EE`** | Entorno interactivo de trabajo para subir un `.bc3` (o elegir una hoja Excel), generar una propuesta de Elementos de Ejecución sin tocar MS Project, alternar entre **`📋 Tabla EE`**, **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`** y **`🪟 Gantt + Curva S`**, revisar sus KPIs y alertas, gestionar **`👷 Recursos y Tarifas`** (APU `.bc3` + banco de cuadrillas, tarifas, capacidades y nivelación), lanzar **`🤖 Auditar propuesta`** (DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic), editar partidas/duraciones/dependencias, exportar **`📥 CSV`** y volcar el resultado final con confirmación HITL. |
+| **`📋 Propuesta BC3 → EE`** | Entorno interactivo de trabajo para subir un `.bc3` o **Excel Presto (`.xlsx`/`.xlsm`)**, generar una propuesta de Elementos de Ejecución sin tocar MS Project, alternar entre **`📋 Tabla EE`**, **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`** y **`🪟 Gantt + Curva S`**, revisar sus KPIs y alertas, gestionar **`👷 Recursos y Tarifas`** (APU `.bc3` + banco de cuadrillas, tarifas, capacidades y nivelación), lanzar **`🤖 Auditar propuesta`** o **`🔍 Auditar XML (.xml)`** (auditoría directa DCMA-14 + Curva S de cualquier `.xml` MSPDI sin COM), editar partidas/duraciones/dependencias, exportar **`📥 CSV`** o **`📥 MS Project (.xml)`** y volcar el resultado final con confirmación HITL. |
 | **`🛠️ Inspector Técnico MCP`** | Panel para ejecutar manualmente cualquiera de las **26 herramientas** y leer los **7 recursos** directamente por JSON (útil para diagnósticos o consultas precisas **sin consumir tokens de Gemini**). |
 
 ![Vista principal Chat en Lenguaje Natural](img/01_chat_principal.png)
@@ -101,8 +105,8 @@ Este flujo se realiza en la pestaña **`📋 Propuesta BC3 → EE`** (y puede co
 ### Paso 1 — Importar el presupuesto y generar la propuesta
 
 1. **Origen de datos**:
-   - **Archivo `.bc3` nativo**: pulsa **`📂 Subir .bc3`** (o arrastra y suelta el archivo directamente sobre la pestaña *drag & drop*). Admite **`.bc3`**, paquetes **`.zip`** con un `.bc3` en su interior y archivos **`.bc3.txt`** (incluyendo nombres con caracteres Unicode como guiones largos `–`). Se guarda en `data/bc3_imports/`, se autodetecta su codificación (`UTF-8`, `CP850` o `CP1252`) y se valida al instante (capítulos, partidas, importe con CI y zonas `~M` / BIM si existen). También puedes pegar una ruta local (con o sin comillas) en el campo `Ruta .bc3 (vacío = Excel)`.
-   - **Libro Excel**: deja vacío el campo de ruta `.bc3` e indica la hoja en `Hoja Excel` (por defecto `PBL `).
+   - **Archivo `.bc3` nativo o Excel Presto (`.xlsx`/`.xlsm`)**: pulsa **`📂 Subir .bc3 / Excel`** (o arrastra y suelta el archivo directamente sobre la pestaña *drag & drop*). Admite **`.bc3`**, **`.xlsx`/`.xlsm`** (incluyendo exportaciones **Presto «Presupuesto y Mediciones»** con detección automática de `CanPres`/`Pres`/`ImpPres`, CI embebido `=1.xx*` y `<calcPr fullPrecision="0"/>`), paquetes **`.zip`** y archivos **`.bc3.txt`**. Los `.bc3` se guardan en `data/bc3_imports/` y los Excel subidos en `data/excel_imports/`; al subir un Excel se detecta automáticamente la hoja presupuestaria recomendada y se rellena la lista desplegable `Hoja Excel`.
+   - **Libro Excel por defecto**: deja vacío el campo de ruta e indica la hoja en `Hoja Excel` (por defecto `PBL `).
 2. **Alcance opcional**: en `Cap. opcional` puedes acotar a un único capítulo (p. ej. `02.02.01`). Si lo dejas vacío, procesa el presupuesto completo.
 3. **Criterio de condensación** (`subcapitulos_y_lotes` recomendado):
 
@@ -227,6 +231,11 @@ Pulsa **`🤖 Auditar propuesta`** para ejecutar una revisión técnica previa a
 ![Modal Auditoría automática de propuesta DCMA-14 más IA](img/07_propuesta_auditoria_ia.png)
 *Figura 6. Modal `🤖 Auditoría automática de propuesta (DCMA-14 + IA)`: índice de calidad `63 / 100`, dictamen ejecutivo IA (`gemini-3.6-flash`) y sugerencias validadas aplicables en 1 clic.*
 
+#### Exportación nativa y auditoría directa de MS Project XML (`.xml` MSPDI sin COM)
+
+- **Exportar sin abrir MS Project (`📥 MS Project (.xml)`)**: en la barra de vistas de **Propuesta BC3 → EE**, pulsa **`📥 MS Project (.xml)`** (`GET /api/propuesta/exportar-mspdi`). Genera un archivo **MSPDI** (`SaveVersion=14`, calendario L–V `08:00–13:00` y `14:00–17:00`, vínculos `FC/CC/FF/CF` con retardos, recursos, `<Work>`, `FixedCost` conciliado y notas `[CBS_TRACE]`). En MS Project Desktop basta abrirlo mediante **Archivo → Abrir → Formato XML (\*.xml) → Como un proyecto nuevo** y pulsar **Establecer línea base**.
+- **Auditar un `.xml` externo (`🔍 Auditar XML (.xml)`)**: pulsa **`🔍 Auditar XML (.xml)`** (o arrastra un `.xml` directamente sobre la pestaña **Propuesta BC3 → EE**) para lanzar `POST /api/propuesta/auditar-xml` sin necesidad de conexión COM en Windows. Calcula **DCMA-14**, pase CPM ligero (si faltan holguras/críticas), **Curva S mensual**, **ruta crítica**, **principales recursos** y un dictamen opcional con Gemini (con fallback determinista si no hay clave API).
+
 ---
 
 ### Paso 4 — Volcar la propuesta revisada a Microsoft Project
@@ -340,14 +349,18 @@ En la pestaña **`💬 Chat en Lenguaje Natural`** puedes copiar o adaptar estos
 - `project://recursos/carga` — Ocupación, capacidad y sobreasignaciones.
 - `project://equipos/costes` — Equipos asociados, tarifas y costes por tarea.
 
-### Archivos y carpetas locales
+### Archivos, módulos clave y endpoints web locales
 
 | Ruta | Contenido |
 | :--- | :--- |
 | `.env` | Clave `GEMINI_API_KEY` y variables locales (no se sube a Git). |
 | `data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm` | Libro presupuestario Excel de ejemplo incluido. |
 | `data/bc3_imports/` | Archivos `.bc3` subidos desde la pestaña `Propuesta BC3 → EE` (local, ignorado en Git). |
+| `data/excel_imports/` | Libros Excel Presto (`.xlsx`/`.xlsm`) subidos desde la web (local, ignorado en Git). |
 | `data/propuestas/` | Borradores persistidos `PROP-XXXX.json` (local, ignorado en Git). |
+| `src/msproject_mcp/mspdi_exporter.py` | Exportador nativo XML MSPDI (`SaveVersion=14`) servido en `GET /api/propuesta/exportar-mspdi`. |
+| `src/msproject_mcp/mspdi_auditor.py` | Auditor directo de `.xml` MSPDI sin COM servido en `POST /api/propuesta/auditar-xml`. |
+| `scripts/build_windows_installer.py` + `scripts/installer_windows.nsi` | Constructor multiplataforma del instalador `.exe` NSIS en español y `.zip` portable. |
 
 ### Variables de entorno opcionales
 
@@ -454,8 +467,8 @@ Ejemplo mínimo válido de estructura `.bc3`:
 
 | Bloque | Recordatorio clave |
 | :--- | :--- |
-| **1. Arranque diario** | Abrir `.mpp` en MS Project → ejecutar `Iniciar_Chat_MSProject.bat` (mismos privilegios) → `http://127.0.0.1:8765` → usar **`🩺 Diagnóstico`** si falla COM. Tras `git pull origin main`, cerrar y reabrir el `.bat`. |
-| **2. Flujo BC3 → Project** | Pestaña **Propuesta BC3 → EE** → `📂 Subir .bc3`/`.zip` (o *drag & drop*) → `⚡ Generar Propuesta` → **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`**, **`👷 Recursos y Tarifas`**, **`🤖 Auditar propuesta`** → editar / `📥 CSV` → `🚀 Volcar a MS Project...` (HITL). |
+| **1. Arranque diario** | Instalador `.exe` (o `Iniciar_Chat_MSProject.bat`, mismos privilegios si usas COM) → `http://127.0.0.1:8765` → **`🩺 Diagnóstico`** si falla COM. |
+| **2. Flujo BC3/Excel → Project** | **Propuesta BC3 → EE** → `📂 Subir .bc3 / Excel` (*drag & drop* `.bc3`/`.xlsx`/`.xlsm`/`.zip`) → `⚡ Generar Propuesta` → **`📊 Mini-Gantt CPM`**, **`📈 Curva S`**, **`👷 Recursos y Tarifas`**, **`🤖 Auditar propuesta`** → `📥 CSV` / `📥 MS Project (.xml)` / `🚀 Volcar` (HITL). Para auditar un `.xml` externo sin COM: **`🔍 Auditar XML (.xml)`**. |
 | **3. Vínculos y fechas** | `EE-01:FC`, `EE-01:FC+7d` (curado), `EE-02:CC+3d`, `EE-03:FF`, `EE-04:CF`, `EE-05:FC-2d`. Fechas siempre en ISO `AAAA-MM-DD`. |
 | **4. Las 5 alertas** | `cobertura_parcial` (alta) · `duracion_elevada` (media, >44 d) · `concentracion_coste` (media, >15 % BAC) · `fallback_produccion_eur` (baja) · `hamacas_loe` (info). |
 | **5. Seguridad** | Sin clic en **Confirmar**, MS Project no se modifica. Regla 1 bloquea >15 tareas 1:1. Duplicados se editan por `#orden`. Asignar equipo requiere `tarea_id`/nombre. Un solo `Ctrl+Z` revierte un volcado en MS Project. |

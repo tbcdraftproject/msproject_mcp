@@ -483,6 +483,7 @@ class ProposalStore:
         self._active_id: str | None = None
         self._seq_counter: int = 0
         self._bc3_cache: dict[tuple[str, int], BC3Document] = {}
+        self._excel_cache: dict[tuple[str, int, int], ExcelCalculationEngine] = {}
         self._loaded_from_disk: bool = False
 
     def _ensure_loaded_from_disk(self) -> None:
@@ -541,6 +542,19 @@ class ProposalStore:
             self._bc3_cache.pop(old_k, None)
         self._bc3_cache[key] = doc
         return doc
+
+    def _load_excel_cached(self, ruta_excel: str) -> ExcelCalculationEngine:
+        p = Path(ruta_excel).expanduser().resolve()
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        cached = self._excel_cache.get(key)
+        if cached is not None:
+            return cached
+        eng = ExcelCalculationEngine(p)
+        for old_k in [k for k in self._excel_cache if k[0] == str(p) and k[1:] != (st.st_mtime_ns, st.st_size)]:
+            self._excel_cache.pop(old_k, None)
+        self._excel_cache[key] = eng
+        return eng
 
     def _get_proposal(self, propuesta_id: str | None) -> dict[str, Any] | None:
         self._ensure_loaded_from_disk()
@@ -935,11 +949,16 @@ class ProposalStore:
         conservar_alcance_origen: bool = False,
     ) -> dict[str, Any]:
         ruta_bc3 = cfg.get("ruta_bc3")
+        ruta_excel = cfg.get("ruta_excel")
         bc3_doc: BC3Document | None = None
         eff_excel: ExcelCalculationEngine | None = excel_engine
         if ruta_bc3:
             bc3_doc = self._load_bc3_cached(str(ruta_bc3))
             eff_excel = None
+        elif ruta_excel:
+            expected_xl = Path(str(ruta_excel)).expanduser().resolve()
+            if eff_excel is None or eff_excel.workbook_path.resolve() != expected_xl:
+                eff_excel = self._load_excel_cached(str(expected_xl))
 
         kwargs: dict[str, Any] = {
             "excel_engine": eff_excel,
@@ -993,6 +1012,7 @@ class ProposalStore:
         *,
         excel_engine: ExcelCalculationEngine | None = None,
         ruta_bc3: str | None = None,
+        ruta_excel: str | None = None,
         hoja: str | None = None,
         codigo_capitulo: str | None = None,
         nombre_capitulo: str | None = None,
@@ -1043,6 +1063,11 @@ class ProposalStore:
             clean_bc3 = str(ruta_bc3).strip().strip('"').strip("'")
             if clean_bc3:
                 resolved_bc3 = str(Path(clean_bc3).expanduser().resolve())
+        resolved_excel: str | None = None
+        if not resolved_bc3 and ruta_excel:
+            clean_xl = str(ruta_excel).strip().strip('"').strip("'")
+            if clean_xl:
+                resolved_excel = str(Path(clean_xl).expanduser().resolve())
 
         cfg: dict[str, Any] = {
             "ruta_bc3": resolved_bc3,
@@ -1084,6 +1109,8 @@ class ProposalStore:
             "factor_climatico_pct": float(factor_climatico_pct),
             "turnos_por_dia": float(turnos_por_dia),
         }
+        if resolved_excel is not None:
+            cfg["ruta_excel"] = resolved_excel
 
         with self._lock:
             self._ensure_loaded_from_disk()

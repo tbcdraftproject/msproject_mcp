@@ -75,6 +75,7 @@ Section "Instalacion principal" SecMain
   File /r "${STAGE_DIR}\*.*"
 
   CreateDirectory "$INSTDIR\data\bc3_imports"
+  CreateDirectory "$INSTDIR\data\excel_imports"
   CreateDirectory "$INSTDIR\data\propuestas"
 
   ; Accesos directos en Escritorio y Menu Inicio
@@ -127,8 +128,9 @@ Section "Uninstall"
   Delete "$INSTDIR\BUILD_INFO.json"
   Delete "$INSTDIR\Desinstalar.exe"
 
-  ; Preservar .env, data\propuestas\ y data\bc3_imports\ si contienen datos del usuario
+  ; Preservar .env, data\propuestas, data\bc3_imports y data\excel_imports si contienen datos del usuario
   RMDir "$INSTDIR\data\bc3_imports"
+  RMDir "$INSTDIR\data\excel_imports"
   RMDir "$INSTDIR\data\propuestas"
   RMDir "$INSTDIR\data"
   RMDir "$INSTDIR"

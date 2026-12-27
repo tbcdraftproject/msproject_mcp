@@ -46,6 +46,8 @@ from msproject_mcp import configure_stderr_logging
 from msproject_mcp import server as mcp_server
 from msproject_mcp.bc3_parser import parse_bc3_file
 from msproject_mcp.diagnostics import collect_environment_diagnostics
+from msproject_mcp.excel_engine import ExcelCalculationEngine
+from msproject_mcp.mspdi_auditor import audit_mspdi_xml_bytes
 from msproject_mcp.mspdi_exporter import export_proposal_to_mspdi_xml
 from msproject_mcp.gemini_client import (
     DEFAULT_GEMINI_MODEL,
@@ -1576,10 +1578,11 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
 
   <section id="proposalView">
     <div class="prop-toolbar">
-      <input id="bc3FileInput" type="file" accept=".bc3,.BC3,.zip,.txt" style="position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none;" onchange="uploadBc3File(event)" />
-      <label for="bc3FileInput" class="secondary" style="display:inline-flex;align-items:center;cursor:pointer;margin:0;color:var(--text);">📂 Subir .bc3 / .zip</label>
-      <input id="propRutaBc3" type="text" placeholder="Ruta local .bc3 o arrastra aquí el archivo" style="width:240px;" />
-      <input id="propHoja" type="text" value="PBL " placeholder="Hoja Excel" style="width:90px;" title="Hoja Excel si no se indica .bc3" />
+      <input id="bc3FileInput" type="file" accept=".bc3,.BC3,.xlsx,.XLSX,.xlsm,.XLSM,.zip,.txt" style="position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none;" onchange="uploadBc3File(event)" />
+      <label for="bc3FileInput" class="secondary" style="display:inline-flex;align-items:center;cursor:pointer;margin:0;color:var(--text);">📂 Subir .bc3 / Excel</label>
+      <input id="propRutaBc3" type="text" placeholder="Ruta .bc3/.xlsx/.xlsm o arrastra archivo aquí" style="width:250px;" />
+      <input id="propHoja" type="text" value="PBL " list="propHojaList" placeholder="Hoja Excel" style="width:105px;" title="Hoja Excel si no se indica .bc3" />
+      <datalist id="propHojaList"></datalist>
       <input id="propCapitulo" type="text" placeholder="Cap. opcional" style="width:90px;" title="Ej: 02.02.01" />
       <select id="propCriterio" title="Criterio de condensación">
         <option value="subcapitulos_y_lotes" selected>subcapitulos_y_lotes</option>
@@ -1631,12 +1634,14 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button class="secondary" onclick="regenerateProposalNetwork()">🕸️ Regenerar Red</button>
       <button id="resPropBtn" class="primary" style="background:#0f766e;" onclick="openProposalResourcesModal()" title="Inspeccionar/editar tarifas, capacidades y resolver sobreasignaciones de recursos (APU .bc3 + banco ingenieril)">👷 Recursos y Tarifas</button>
       <button id="auditPropBtn" class="primary" style="background:#7c3aed;" onclick="openProposalAuditModal()" title="Ejecutar auditoría DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic">🤖 Auditar propuesta</button>
+      <input id="xmlAuditFileInput" type="file" accept=".xml,.XML" style="display:none;" onchange="handleXmlAuditFile(event)" />
+      <button id="auditXmlBtn" class="secondary" onclick="openXmlAuditPicker()" title="Auditar directamente un archivo Microsoft Project XML (.xml MSPDI) sin abrir MS Project">🔍 Auditar XML (.xml)</button>
       <span style="flex:1;"></span>
       <button class="approve" onclick="openDumpProposalModal()">🚀 Volcar a MS Project...</button>
     </div>
 
     <div class="prop-status-bar">
-      <span id="propStatusMsg" style="color:var(--muted);">Sube un archivo .bc3 o pulsa "Generar Propuesta" sobre la hoja Excel actual.</span>
+      <span id="propStatusMsg" style="color:var(--muted);">Sube un archivo .bc3 o Excel Presto (.xlsx/.xlsm), arrastra un .xml para auditarlo o pulsa "Generar Propuesta".</span>
       <span id="propPaginationInfo" style="color:var(--muted);"></span>
     </div>
 
@@ -1854,6 +1859,34 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <details style="margin-top:8px;">
         <summary style="cursor:pointer;color:var(--accent);font-size:0.82rem;">Ver indicadores DCMA-14 y hallazgos constructivos</summary>
         <div id="auditDcmaDetails" style="margin-top:8px;"></div>
+      </details>
+    </div>
+  </div>
+
+  <div id="xmlAuditModal" class="modal-backdrop">
+    <div class="modal-card wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 style="margin:0;color:#7dd3fc;">🔍 Auditoría directa de MS Project XML (MSPDI sin COM)</h3>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <label style="font-size:0.8rem;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="xmlAuditUseAiChk" type="checkbox" checked /> Incluir crítica con IA Gemini
+          </label>
+          <button class="secondary" onclick="triggerXmlAuditFileDialog()">📂 Elegir otro .xml</button>
+          <button id="xmlAuditRerunBtn" class="secondary" onclick="rerunLastXmlAudit()" disabled>🔄 Re-auditar</button>
+          <button class="danger" onclick="closeXmlAuditModal()">Cerrar</button>
+        </div>
+      </div>
+      <div id="xmlAuditStatusBanner" class="audit-apply-banner ok" style="display:none;"></div>
+      <div id="xmlAuditKpisBox" class="audit-kpis"></div>
+      <div id="xmlAuditDictamenBox" class="audit-dictamen">Selecciona o arrastra un archivo <code>.xml</code> (MSPDI) para auditar su red DCMA-14, ruta crítica, recursos y Curva S sin abrir Microsoft Project.</div>
+      <div id="xmlAuditSCurveBox" style="margin-top:10px;"></div>
+      <details open style="margin-top:10px;">
+        <summary style="cursor:pointer;color:var(--accent);font-size:0.82rem;">Indicadores DCMA-14, hallazgos y recomendaciones</summary>
+        <div id="xmlAuditDcmaDetails" style="margin-top:8px;"></div>
+      </details>
+      <details style="margin-top:8px;">
+        <summary style="cursor:pointer;color:var(--accent);font-size:0.82rem;">Ver ruta crítica y principales recursos del XML</summary>
+        <div id="xmlAuditExtraDetails" style="margin-top:8px;"></div>
       </details>
     </div>
   </div>
@@ -2647,6 +2680,46 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
 
     async function uploadBc3FileObject(file) {
       if (!file) return;
+      const lowerName = String(file.name || "").toLowerCase();
+      if (lowerName.endsWith(".xml")) {
+        await auditUploadedXmlFileObject(file);
+        return;
+      }
+      if (lowerName.endsWith(".xlsx") || lowerName.endsWith(".xlsm")) {
+        setPropStatus(`Subiendo y analizando Excel ${file.name}...`, "info");
+        try {
+          const buf = await file.arrayBuffer();
+          const res = await fetch(`/api/propuesta/upload-excel?filename=${encodeURIComponent(file.name)}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: buf,
+          });
+          const data = await res.json();
+          if (!res.ok || data.status !== "ok") {
+            setPropStatus(`Error subiendo Excel: ${data.message || "archivo inválido"}`, "err");
+            return;
+          }
+          document.getElementById("propRutaBc3").value = data.ruta_excel;
+          const dl = document.getElementById("propHojaList");
+          if (dl) {
+            dl.innerHTML = (data.hojas || [])
+              .map(h => `<option value="${escapeHtml(h.nombre)}">${h.es_presupuesto ? `${h.total_partidas} part. · ${Number(h.total_con_ci || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} €` : "no presupuestaria"}</option>`)
+              .join("");
+          }
+          if (data.hoja_recomendada) {
+            document.getElementById("propHoja").value = data.hoja_recomendada;
+          }
+          const rec = (data.hojas || []).find(h => h.nombre === data.hoja_recomendada) || {};
+          const ciTag = rec.ci_embebido ? ` · CI embebido ×${rec.coef_ci}` : (rec.coef_ci ? ` · CI ×${rec.coef_ci}` : "");
+          setPropStatus(
+            `Excel validado: ${data.source_name} · hoja '${data.hoja_recomendada || ""}' (${rec.total_capitulos || 0} cap., ${rec.total_partidas || 0} partidas, ${Number(rec.total_con_ci || 0).toLocaleString("es-ES", { minimumFractionDigits: 2 })} EUR c/CI${ciTag}). Pulsa "Generar Propuesta".`,
+            "ok"
+          );
+        } catch (err) {
+          setPropStatus(`Error de red subiendo Excel: ${String(err)}`, "err");
+        }
+        return;
+      }
       setPropStatus(`Subiendo y validando ${file.name}...`, "info");
       try {
         const buf = await file.arrayBuffer();
@@ -2696,7 +2769,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     })();
 
     async function generateProposal() {
-      const rutaBc3 = document.getElementById("propRutaBc3").value.trim().replace(/^["']+|["']+$/g, "");
+      const rutaInput = document.getElementById("propRutaBc3").value.trim().replace(/^["']+|["']+$/g, "");
       const hoja = document.getElementById("propHoja").value.trim();
       const cap = document.getElementById("propCapitulo").value.trim();
       const crit = document.getElementById("propCriterio").value;
@@ -2710,8 +2783,15 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         modo_red: modoRed,
         aplicar_criterio_ingenieril: ing,
       };
-      if (rutaBc3) args.ruta_bc3 = rutaBc3;
-      else if (hoja) args.hoja = hoja;
+      const lowerRuta = rutaInput.toLowerCase();
+      if (lowerRuta.endsWith(".xlsx") || lowerRuta.endsWith(".xlsm")) {
+        args.ruta_excel = rutaInput;
+        if (hoja) args.hoja = hoja;
+      } else if (rutaInput) {
+        args.ruta_bc3 = rutaInput;
+      } else if (hoja) {
+        args.hoja = hoja;
+      }
       if (cap) args.codigo_capitulo = cap;
       if (objLineasRaw) args.objetivo_lineas = parseInt(objLineasRaw, 10);
       if (plazoRaw) args.plazo_objetivo_meses = parseFloat(plazoRaw);
@@ -4548,6 +4628,204 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       await runProposalAudit();
     }
 
+    const xmlAuditState = {
+      lastFile: null,
+      data: null,
+    };
+
+    function openXmlAuditPicker() {
+      if (xmlAuditState.data) {
+        document.getElementById("xmlAuditModal").classList.add("open");
+        return;
+      }
+      triggerXmlAuditFileDialog();
+    }
+
+    function triggerXmlAuditFileDialog() {
+      const inp = document.getElementById("xmlAuditFileInput");
+      if (inp) inp.click();
+    }
+
+    function closeXmlAuditModal() {
+      document.getElementById("xmlAuditModal").classList.remove("open");
+    }
+
+    async function handleXmlAuditFile(ev) {
+      const file = ev && ev.target && ev.target.files ? ev.target.files[0] : null;
+      if (!file) return;
+      try {
+        await auditUploadedXmlFileObject(file);
+      } finally {
+        ev.target.value = "";
+      }
+    }
+
+    async function rerunLastXmlAudit() {
+      if (!xmlAuditState.lastFile) {
+        triggerXmlAuditFileDialog();
+        return;
+      }
+      await auditUploadedXmlFileObject(xmlAuditState.lastFile);
+    }
+
+    async function auditUploadedXmlFileObject(file) {
+      if (!file) return;
+      xmlAuditState.lastFile = file;
+      const useAi = Boolean(document.getElementById("xmlAuditUseAiChk").checked);
+      const model = document.getElementById("modelSelect").value;
+      const modal = document.getElementById("xmlAuditModal");
+      modal.classList.add("open");
+      document.getElementById("xmlAuditRerunBtn").disabled = false;
+      document.getElementById("xmlAuditStatusBanner").style.display = "none";
+      document.getElementById("xmlAuditKpisBox").innerHTML = "";
+      document.getElementById("xmlAuditSCurveBox").innerHTML = "";
+      document.getElementById("xmlAuditDcmaDetails").innerHTML = "";
+      document.getElementById("xmlAuditExtraDetails").innerHTML = "";
+      document.getElementById("xmlAuditDictamenBox").innerHTML = useAi
+        ? `Auditando <strong>${escapeHtml(file.name)}</strong> (DCMA-14, Curva S y dictamen IA Gemini)...`
+        : `Auditando <strong>${escapeHtml(file.name)}</strong> (DCMA-14 y Curva S determinista)...`;
+      setPropStatus(`Auditando archivo XML ${file.name}...`, "info");
+
+      try {
+        const buf = await file.arrayBuffer();
+        const url = `/api/propuesta/auditar-xml?filename=${encodeURIComponent(file.name)}&usar_ia=${useAi ? "1" : "0"}&model=${encodeURIComponent(model || "")}`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: buf,
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          document.getElementById("xmlAuditDictamenBox").innerHTML =
+            `<span style="color:#fca5a5;">Error auditando XML: ${escapeHtml(data.message || res.statusText)}</span>`;
+          setPropStatus(`Error auditando XML: ${data.message || "archivo inválido"}`, "err");
+          return;
+        }
+        renderXmlAuditResult(data);
+        setPropStatus(`XML auditado: ${data.source_name} · DCMA-14 ${data.indice_calidad_global}/100 (${data.calificacion}).`, "ok");
+      } catch (err) {
+        document.getElementById("xmlAuditDictamenBox").innerHTML =
+          `<span style="color:#fca5a5;">Error de red: ${escapeHtml(String(err))}</span>`;
+        setPropStatus(`Error de red auditando XML: ${String(err)}`, "err");
+      }
+    }
+
+    function renderXmlAuditSCurveSvg(curvaS, sym) {
+      const serie = Array.isArray(curvaS && curvaS.serie_mensual) ? curvaS.serie_mensual : [];
+      if (!serie.length) return `<div style="color:var(--muted);font-size:0.8rem;">Sin importes suficientes en el XML para generar Curva S mensual.</div>`;
+      const W = 760, H = 200, padL = 56, padR = 44, padT = 16, padB = 30;
+      const cw = W - padL - padR, ch = H - padT - padB;
+      const maxM = Math.max(1, ...serie.map(s => Number(s.coste_mensual || 0)));
+      const step = cw / serie.length;
+      let parts = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;">`;
+      for (let i = 0; i <= 4; i++) {
+        const y = padT + ch - (i / 4) * ch;
+        const val = Math.round(((i / 4) * maxM) / 1000);
+        parts += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + cw}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.2)" stroke-width="1" />`;
+        parts += `<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" font-size="10" fill="#94a3b8" text-anchor="end">${val}k</text>`;
+        parts += `<text x="${padL + cw + 6}" y="${(y + 4).toFixed(1)}" font-size="10" fill="#34d399" text-anchor="start">${i * 25}%</text>`;
+      }
+      let pathD = "";
+      let dots = "";
+      const labelEvery = Math.max(1, Math.ceil(serie.length / 12));
+      serie.forEach((s, i) => {
+        const bx = padL + i * step + 2;
+        const bw = Math.max(3, step - 4);
+        const bh = (Number(s.coste_mensual || 0) / maxM) * ch;
+        const by = padT + ch - bh;
+        const cx = padL + i * step + step / 2;
+        const cy = padT + ch - (Number(s.acumulado_pct || 0) / 100) * ch;
+        const isPeak = s.etiqueta === curvaS.mes_pico;
+        pathD += (i === 0 ? "M" : "L") + `${cx.toFixed(1)},${cy.toFixed(1)} `;
+        dots += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="2.5" fill="#34d399" />`;
+        parts += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${isPeak ? "#f59e0b" : "#38bdf8"}" opacity="0.82"><title>${escapeHtml(s.etiqueta)}: ${Number(s.coste_mensual || 0).toLocaleString("es-ES", { minimumFractionDigits: 2 })} ${escapeHtml(sym)} (${s.acumulado_pct}% acum.)</title></rect>`;
+        if (i % labelEvery === 0 || i === serie.length - 1) {
+          parts += `<text x="${cx.toFixed(1)}" y="${padT + ch + 16}" font-size="9.5" fill="#94a3b8" text-anchor="middle">${escapeHtml(String(s.etiqueta || "").replace(/^20/, ""))}</text>`;
+        }
+      });
+      parts += `<path d="${pathD}" fill="none" stroke="#34d399" stroke-width="2" />${dots}</svg>`;
+      return parts;
+    }
+
+    function renderXmlAuditResult(data) {
+      xmlAuditState.data = data;
+      const sym = data.simbolo_moneda || "€";
+      const score = Number(data.indice_calidad_global || 0);
+      const scoreColor = score >= 85 ? "#4ade80" : (score >= 65 ? "#fbbf24" : "#f87171");
+      const cs = data.curva_s || {};
+      const datesLabel = (data.fecha_inicio && data.fecha_fin) ? `${data.fecha_inicio} → ${data.fecha_fin}` : "sin fechas explícitas";
+      document.getElementById("xmlAuditKpisBox").innerHTML = `
+        <div class="audit-kpi"><div class="kpi-label">Índice Calidad DCMA-14</div><div class="kpi-val" style="color:${scoreColor};">${score} / 100 · ${escapeHtml(data.calificacion || "")}</div></div>
+        <div class="audit-kpi"><div class="kpi-label">Plazo y Ventana</div><div class="kpi-val">${data.duracion_total_dias ?? 0} d (${data.duracion_total_meses ?? 0} m)<div style="font-size:0.72rem;color:var(--muted);font-weight:400;">${escapeHtml(datesLabel)}</div></div></div>
+        <div class="audit-kpi"><div class="kpi-label">Coste · Tareas / Críticas</div><div class="kpi-val">${Number(data.coste_total || 0).toLocaleString("es-ES", { minimumFractionDigits: 2 })} ${escapeHtml(sym)}<div style="font-size:0.72rem;color:var(--muted);font-weight:400;">${data.total_tareas_hoja ?? 0} hojas · ${data.total_hitos ?? 0} hitos · ${data.elementos_criticos_count ?? 0} crít.</div></div></div>
+        <div class="audit-kpi"><div class="kpi-label">Curva S Pico / Prom.</div><div class="kpi-val">${cs.ratio_pico_promedio != null ? cs.ratio_pico_promedio + "×" : "—"}<div style="font-size:0.72rem;color:var(--muted);font-weight:400;">${cs.mes_pico ? `Pico ${escapeHtml(cs.mes_pico)}: ${Number(cs.coste_pico_mensual || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} ${escapeHtml(sym)}` : "—"}</div></div></div>
+      `;
+
+      const dict = data.dictamen_ia || {};
+      const srcBadge = dict.fuente === "ia_gemini"
+        ? `<span class="audit-pill ia">🤖 IA Gemini (${escapeHtml(dict.modelo_usado || "")})</span>`
+        : `<span class="audit-pill det">⚙️ Motor Determinista</span>`;
+      const warnHtml = data.aviso_ia
+        ? `<div style="margin-top:6px;padding:5px 8px;border-radius:6px;background:#451a03;color:#fde68a;font-size:0.78rem;">ℹ️ ${escapeHtml(data.aviso_ia)}</div>`
+        : "";
+      const strengths = Array.isArray(dict.puntos_fuertes) && dict.puntos_fuertes.length
+        ? `<div style="margin-top:6px;"><strong style="color:#86efac;">Puntos fuertes:</strong> ${dict.puntos_fuertes.map(x => escapeHtml(x)).join(" · ")}</div>`
+        : "";
+      const risks = Array.isArray(dict.riesgos_clave) && dict.riesgos_clave.length
+        ? `<div style="margin-top:4px;"><strong style="color:#fca5a5;">Riesgos clave:</strong> ${dict.riesgos_clave.map(x => escapeHtml(x)).join(" · ")}</div>`
+        : "";
+      document.getElementById("xmlAuditDictamenBox").innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;">
+          <strong>${escapeHtml(data.project_name || data.source_name || "")} <span style="color:var(--muted);font-weight:400;">(${escapeHtml(data.source_name || "")})</span></strong>
+          ${srcBadge}
+        </div>
+        <div>${escapeHtml(dict.resumen_ejecutivo || "")}</div>
+        ${strengths}${risks}${warnHtml}
+      `;
+
+      document.getElementById("xmlAuditSCurveBox").innerHTML =
+        `<div style="font-size:0.8rem;color:var(--muted);margin-bottom:4px;"><strong>Curva S mensual</strong> (${cs.total_meses || 0} meses · media ${Number(cs.coste_promedio_mensual || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} ${escapeHtml(sym)}/mes)</div>` +
+        renderXmlAuditSCurveSvg(cs, sym);
+
+      const inds = Array.isArray(data.indicadores_dcma) ? data.indicadores_dcma : [];
+      let dcmaHtml = `<table class="dcma-table"><thead><tr><th>ID</th><th>Indicador</th><th>Valor</th><th>Umbral</th><th>Estado</th><th>Ejemplos</th></tr></thead><tbody>`;
+      for (const ind of inds) {
+        dcmaHtml += `<tr>
+          <td><code>${escapeHtml(ind.id || "")}</code></td>
+          <td>${escapeHtml(ind.nombre || "")}</td>
+          <td>${ind.valor}${escapeHtml(ind.unidad || "")}</td>
+          <td>${ind.umbral}${escapeHtml(ind.unidad || "")}</td>
+          <td style="color:${ind.cumple ? "#86efac" : "#fca5a5"};">${ind.cumple ? "OK" : "FALLA"}</td>
+          <td style="font-size:0.74rem;color:var(--muted);">${escapeHtml((ind.ejemplos || []).slice(0, 3).join(" | "))}</td>
+        </tr>`;
+      }
+      dcmaHtml += `</tbody></table>`;
+      const findings = Array.isArray(data.hallazgos_ingenieriles) ? data.hallazgos_ingenieriles : [];
+      if (findings.length) {
+        dcmaHtml += `<div style="margin-top:8px;"><strong>Hallazgos ingenieriles (${findings.length}):</strong><ul style="margin:4px 0 0 18px;padding:0;">` +
+          findings.map(f => `<li style="margin-bottom:3px;"><span class="audit-pill ${escapeHtml(f.severidad || "media")}">${escapeHtml(f.severidad || "")}</span> <strong>${escapeHtml(f.codigo || "")}</strong>: ${escapeHtml(f.descripcion || "")}</li>`).join("") +
+          `</ul></div>`;
+      }
+      document.getElementById("xmlAuditDcmaDetails").innerHTML = dcmaHtml;
+
+      const crits = Array.isArray(data.tareas_criticas) ? data.tareas_criticas : [];
+      const recs = Array.isArray(data.top_recursos) ? data.top_recursos : [];
+      let extraHtml = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;">`;
+      extraHtml += `<div><strong style="font-size:0.82rem;">Ruta crítica (top ${crits.length})</strong><table class="dcma-table"><thead><tr><th>WBS</th><th>Tarea</th><th>Dur</th><th>Coste</th></tr></thead><tbody>`;
+      for (const t of crits.slice(0, 20)) {
+        extraHtml += `<tr><td><code>${escapeHtml(t.wbs || String(t.task_id))}</code></td><td>${escapeHtml(t.nombre || "")}</td><td>${t.duracion_dias}d</td><td>${Number(t.coste || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} ${escapeHtml(sym)}</td></tr>`;
+      }
+      if (!crits.length) extraHtml += `<tr><td colspan="4" style="color:var(--muted);">Sin tareas críticas detectadas.</td></tr>`;
+      extraHtml += `</tbody></table></div>`;
+      extraHtml += `<div><strong style="font-size:0.82rem;">Principales recursos (${data.total_recursos || 0} total · ${data.total_asignaciones || 0} asig.)</strong><table class="dcma-table"><thead><tr><th>Recurso</th><th>Grupo</th><th>Horas</th><th>Coste</th></tr></thead><tbody>`;
+      for (const r of recs) {
+        extraHtml += `<tr><td>${escapeHtml(r.nombre_recurso || "")}</td><td style="color:var(--muted);">${escapeHtml(r.grupo || r.tipo_recurso || "")}</td><td>${Number(r.horas_trabajo || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })}h</td><td>${Number(r.coste_total || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 })} ${escapeHtml(sym)}</td></tr>`;
+      }
+      if (!recs.length) extraHtml += `<tr><td colspan="4" style="color:var(--muted);">Sin recursos asignados en el XML.</td></tr>`;
+      extraHtml += `</tbody></table></div></div>`;
+      document.getElementById("xmlAuditExtraDetails").innerHTML = extraHtml;
+    }
+
     loadConfig();
     loadSchema();
   </script>
@@ -4561,11 +4839,13 @@ def create_inspector_app(
     orchestrator_factory: Callable[[str], Any] | None = None,
     dotenv_path: Path | None = None,
     bc3_upload_dir: Path | None = None,
+    excel_upload_dir: Path | None = None,
     ai_proposal_auditor: Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] | None = None,
 ) -> Starlette:
     """Crea la aplicación ASGI de Chat en lenguaje natural + Inspector Técnico MCP."""
     target_env_file = dotenv_path or _DEFAULT_DOTENV_PATH
     target_bc3_dir = bc3_upload_dir or (_REPO_ROOT / "data" / "bc3_imports")
+    target_excel_dir = excel_upload_dir or (_REPO_ROOT / "data" / "excel_imports")
     quota_controller = GeminiQuotaController()
     cache_manager = ContextCacheManager()
     chat_sessions: dict[str, list[Any]] = {}
@@ -5521,6 +5801,334 @@ def create_inspector_app(
             headers={"Content-Disposition": f'attachment; filename="{fname}"'},
         )
 
+    def _inspect_uploaded_excel_sync(saved_path: Path) -> dict[str, Any]:
+        eng = ExcelCalculationEngine(saved_path)
+        hojas_info: list[dict[str, Any]] = []
+        recommended: str | None = None
+        best_score = -1
+        for sh_name in eng.list_sheets():
+            layout = eng._layouts.get(sh_name)
+            is_budget = bool(layout is not None and layout.kind in ("pem", "pbl"))
+            entry: dict[str, Any] = {
+                "nombre": sh_name,
+                "es_presupuesto": is_budget,
+                "tipo_layout": layout.kind if layout is not None else "otro",
+                "ci_embebido": bool(layout.ci_already_included) if layout is not None else False,
+                "coef_ci": 1.0,
+                "total_capitulos": 0,
+                "total_partidas": 0,
+                "total_con_ci": 0.0,
+            }
+            if is_budget:
+                caps = eng.buscar_presupuesto(hoja=sh_name, naturaleza="capitulos", limite=5000)
+                parts = eng.buscar_presupuesto(hoja=sh_name, naturaleza="partidas", limite=5000)
+                coef_ci = float(parts.get("coef_costes_indirectos") or caps.get("coef_costes_indirectos") or 1.0)
+                total_ci = round(sum(float(it.get("coste") or 0.0) for it in (parts.get("items") or [])), 2)
+                n_caps = int(caps.get("total_coincidencias") or 0)
+                n_parts = int(parts.get("total_coincidencias") or 0)
+                entry.update(
+                    {
+                        "coef_ci": round(coef_ci, 4),
+                        "total_capitulos": n_caps,
+                        "total_partidas": n_parts,
+                        "total_con_ci": total_ci,
+                    }
+                )
+                score = n_parts * 10 + (1000 if layout and layout.kind == "pbl" else 0) + (500 if layout and layout.ci_already_included else 0)
+                if score > best_score:
+                    best_score = score
+                    recommended = sh_name
+            hojas_info.append(entry)
+        if recommended is None:
+            raise ValueError(
+                "El archivo Excel no contiene ninguna hoja presupuestaria BC3/Presto reconocible "
+                "(se esperan columnas Código, Nat, Ud, Resumen, CanPres, Pres, ImpPres)."
+            )
+        return {"hojas": hojas_info, "hoja_recomendada": recommended}
+
+    async def api_upload_excel(request: Request) -> JSONResponse:
+        ct = (request.headers.get("content-type") or "").lower()
+        raw_filename = (
+            request.query_params.get("filename")
+            or request.headers.get("x-filename")
+            or "presupuesto.xlsx"
+        )
+        raw_bytes = b""
+        try:
+            if "application/json" in ct:
+                body = await request.json()
+                if not isinstance(body, dict):
+                    return JSONResponse(
+                        {"status": "error", "message": "Se esperaba un objeto JSON."},
+                        status_code=400,
+                    )
+                if isinstance(body.get("filename"), str) and body["filename"].strip():
+                    raw_filename = body["filename"].strip()
+                b64 = body.get("content_base64")
+                if not isinstance(b64, str) or not b64.strip():
+                    return JSONResponse(
+                        {"status": "error", "message": "Falta 'content_base64'."},
+                        status_code=400,
+                    )
+                raw_bytes = base64.b64decode(b64.strip(), validate=True)
+            else:
+                raw_bytes = await request.body()
+        except Exception as exc:
+            return JSONResponse(
+                {"status": "error", "message": f"Error leyendo archivo Excel subido: {exc}"},
+                status_code=400,
+            )
+
+        if not raw_bytes:
+            return JSONResponse(
+                {"status": "error", "message": "El archivo Excel está vacío."},
+                status_code=400,
+            )
+
+        raw_filename = unquote(str(raw_filename))
+
+        # Si es un .zip contenedor (no un .xlsx/.xlsm con xl/workbook.xml), extraer el primer Excel interno
+        if raw_bytes[:4] == b"PK\x03\x04" and zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                    names = zf.namelist()
+                    if "xl/workbook.xml" not in names:
+                        xl_members = [
+                            info
+                            for info in zf.infolist()
+                            if not info.is_dir()
+                            and "__MACOSX/" not in info.filename
+                            and info.filename.lower().endswith((".xlsx", ".xlsm"))
+                        ]
+                        if not xl_members:
+                            return JSONResponse(
+                                {
+                                    "status": "error",
+                                    "message": "El archivo .zip no contiene ningún fichero .xlsx ni .xlsm.",
+                                },
+                                status_code=400,
+                            )
+                        raw_bytes = zf.read(xl_members[0])
+                        raw_filename = Path(xl_members[0].filename).name
+            except Exception as exc:
+                return JSONResponse(
+                    {"status": "error", "message": f"Error abriendo contenedor ZIP/Excel: {exc}"},
+                    status_code=400,
+                )
+
+        base_name = Path(str(raw_filename)).name
+        ext = Path(base_name).suffix.lower()
+        if ext not in (".xlsx", ".xlsm"):
+            ext = ".xlsx"
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(base_name).stem).strip("._") or "presupuesto"
+        safe_name = f"{safe_stem}{ext}"
+
+        target_excel_dir.mkdir(parents=True, exist_ok=True)
+        saved_path = (target_excel_dir / safe_name).resolve()
+        saved_path.write_bytes(raw_bytes)
+        try:
+            info = await asyncio.to_thread(_inspect_uploaded_excel_sync, saved_path)
+        except Exception as exc:
+            with suppress(OSError):
+                saved_path.unlink()
+            return JSONResponse(
+                {"status": "error", "error_code": "excel_parse_error", "message": str(exc)},
+                status_code=400,
+            )
+
+        return JSONResponse(
+            {
+                "status": "ok",
+                "ruta_excel": str(saved_path),
+                "source_name": safe_name,
+                "hoja_recomendada": info["hoja_recomendada"],
+                "hojas": info["hojas"],
+            }
+        )
+
+    async def _invoke_gemini_xml_audit(
+        report: dict[str, Any],
+        requested_model: str,
+        api_key: str,
+    ) -> tuple[dict[str, Any], str]:
+        dossier = {
+            "proyecto": report.get("project_name"),
+            "archivo": report.get("source_name"),
+            "indice_calidad_global": report.get("indice_calidad_global"),
+            "calificacion": report.get("calificacion"),
+            "duracion_total_dias": report.get("duracion_total_dias"),
+            "coste_total": report.get("coste_total"),
+            "total_tareas_hoja": report.get("total_tareas_hoja"),
+            "total_hitos": report.get("total_hitos"),
+            "elementos_criticos_count": report.get("elementos_criticos_count"),
+            "curva_s": {
+                k: v
+                for k, v in (report.get("curva_s") or {}).items()
+                if k != "serie_mensual"
+            },
+            "dcma_incumplidos": [i for i in (report.get("indicadores_dcma") or []) if not i.get("cumple")],
+            "hallazgos_ingenieriles": report.get("hallazgos_ingenieriles") or [],
+            "top_criticas": (report.get("tareas_criticas") or [])[:15],
+        }
+        prompt = (
+            "Eres un ingeniero jefe de planificación de obra civil (PMBOK, DCMA-14, EVM). "
+            "Analiza el siguiente resumen de auditoría de un archivo Microsoft Project XML (MSPDI) "
+            "y devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown):\n"
+            "{\n"
+            '  "resumen_ejecutivo": "diagnóstico conciso en español (máx 3 frases)",\n'
+            '  "puntos_fuertes": ["..."],\n'
+            '  "riesgos_clave": ["..."]\n'
+            "}\n\n"
+            f"AUDITORIA_XML:\n{json.dumps(dossier, ensure_ascii=False)}"
+        )
+        client = genai.Client(api_key=api_key)
+        candidates = [requested_model]
+        for fb in FALLBACK_GEMINI_MODELS:
+            if fb not in candidates:
+                candidates.append(fb)
+        last_exc: BaseException | None = None
+        for cand_model in candidates:
+            try:
+                cfg_kwargs: dict[str, Any] = {"response_mime_type": "application/json"}
+                t_cfg = resolve_thinking_config(cand_model)
+                if t_cfg is not None:
+                    cfg_kwargs["thinking_config"] = t_cfg
+                config = types.GenerateContentConfig(**cfg_kwargs)
+
+                async def _call(m: str = cand_model, c: types.GenerateContentConfig = config) -> Any:
+                    return await client.aio.models.generate_content(
+                        model=m,
+                        contents=prompt,
+                        config=c,
+                    )
+
+                resp = await quota_controller.execute_with_retry(
+                    _call,
+                    estimated_tokens=max(512, len(prompt) // 4),
+                    overload_fail_fast=OVERLOAD_FAIL_FAST_ATTEMPTS,
+                )
+                raw_txt = getattr(resp, "text", None) or ""
+                parsed = _parse_ai_json_payload(raw_txt)
+                return parsed, cand_model
+            except ModelOverloadedError as exc:
+                last_exc = exc.original
+                continue
+            except Exception as exc:
+                last_exc = exc
+                if _is_model_not_found(exc):
+                    continue
+                raise
+        raise last_exc or RuntimeError("Ningún modelo Gemini respondió a la auditoría XML.")
+
+    async def api_audit_mspdi_xml(request: Request) -> JSONResponse:
+        ct = (request.headers.get("content-type") or "").lower()
+        qp = request.query_params
+        raw_filename = qp.get("filename") or request.headers.get("x-filename") or "cronograma.xml"
+        usar_ia = str(qp.get("usar_ia") or "1").strip().lower() not in ("0", "false", "no")
+        req_model = str(qp.get("model") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        dur_max = 44.0
+        holg_max = 44.0
+        raw_bytes = b""
+        try:
+            if "application/json" in ct:
+                body = await request.json()
+                if not isinstance(body, dict):
+                    return JSONResponse(
+                        {"status": "error", "message": "Se esperaba un objeto JSON."},
+                        status_code=400,
+                    )
+                if isinstance(body.get("filename"), str) and body["filename"].strip():
+                    raw_filename = body["filename"].strip()
+                if "usar_ia" in body:
+                    usar_ia = bool(body["usar_ia"])
+                if isinstance(body.get("model"), str) and body["model"].strip():
+                    req_model = body["model"].strip()
+                if body.get("duracion_maxima_dias") is not None:
+                    dur_max = float(body["duracion_maxima_dias"])
+                if body.get("holgura_maxima_dias") is not None:
+                    holg_max = float(body["holgura_maxima_dias"])
+                b64 = body.get("content_base64")
+                if not isinstance(b64, str) or not b64.strip():
+                    return JSONResponse(
+                        {"status": "error", "message": "Falta 'content_base64'."},
+                        status_code=400,
+                    )
+                raw_bytes = base64.b64decode(b64.strip(), validate=True)
+            else:
+                raw_bytes = await request.body()
+        except Exception as exc:
+            return JSONResponse(
+                {"status": "error", "message": f"Error leyendo XML subido: {exc}"},
+                status_code=400,
+            )
+
+        clean_name = Path(unquote(str(raw_filename))).name or "cronograma.xml"
+        try:
+            report = await asyncio.to_thread(
+                audit_mspdi_xml_bytes,
+                raw_bytes,
+                source_name=clean_name,
+                duracion_maxima_dias=dur_max,
+                holgura_maxima_dias=holg_max,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"status": "error", "error_code": "xml_parse_error", "message": str(exc)},
+                status_code=400,
+            )
+        except Exception as exc:
+            logger.exception("Error auditando XML MSPDI")
+            return JSONResponse(
+                {"status": "error", "message": format_exception_message(exc)},
+                status_code=500,
+            )
+
+        score = float(report.get("indice_calidad_global") or 0.0)
+        grade = str(report.get("calificacion") or "")
+        n_find = len(report.get("hallazgos_ingenieriles") or [])
+        strengths: list[str] = []
+        risks: list[str] = []
+        if score >= 85:
+            strengths.append(f"Calidad DCMA-14 destacada ({score}/100)")
+        elif score < 65:
+            risks.append(f"Calidad DCMA-14 baja ({score}/100)")
+        if int(report.get("total_recursos") or 0) > 0:
+            strengths.append(f"{report['total_recursos']} recurso(s) y {report.get('total_asignaciones', 0)} asignación(es) modelados")
+        for f in (report.get("hallazgos_ingenieriles") or [])[:3]:
+            risks.append(f"{f.get('codigo')}: {f.get('descripcion')}")
+        dictamen: dict[str, Any] = {
+            "fuente": "motor_determinista",
+            "modelo_usado": None,
+            "resumen_ejecutivo": (
+                f"Auditoría MSPDI completada sobre {clean_name}: {score}/100 ({grade}), "
+                f"{report.get('total_tareas_hoja', 0)} tareas hoja, plazo {report.get('duracion_total_dias', 0)} d "
+                f"y {n_find} hallazgo(s) ingenieril(es)."
+            ),
+            "puntos_fuertes": strengths,
+            "riesgos_clave": risks,
+        }
+        aviso_ia: str | None = None
+        if usar_ia:
+            api_key = _current_api_key()
+            if not api_key:
+                aviso_ia = "Sin GEMINI_API_KEY configurada: se muestra únicamente el dictamen determinista DCMA-14."
+            else:
+                try:
+                    ai_out, model_used = await _invoke_gemini_xml_audit(report, req_model, api_key)
+                    dictamen = {
+                        "fuente": "ia_gemini",
+                        "modelo_usado": model_used,
+                        "resumen_ejecutivo": str(ai_out.get("resumen_ejecutivo") or dictamen["resumen_ejecutivo"]),
+                        "puntos_fuertes": [str(x) for x in (ai_out.get("puntos_fuertes") or strengths)][:6],
+                        "riesgos_clave": [str(x) for x in (ai_out.get("riesgos_clave") or risks)][:6],
+                    }
+                except Exception as exc:
+                    aviso_ia = f"Fallback determinista (Gemini no disponible): {format_exception_message(exc)}"
+
+        report["dictamen_ia"] = dictamen
+        report["aviso_ia"] = aviso_ia
+        return JSONResponse(report)
+
     routes = [
         Route("/", endpoint=index, methods=["GET"]),
         Route("/api/config", endpoint=api_config, methods=["GET"]),
@@ -5531,7 +6139,9 @@ def create_inspector_app(
         Route("/api/chat/confirm", endpoint=api_chat_confirm, methods=["POST"]),
         Route("/api/chat/reset", endpoint=api_chat_reset, methods=["POST"]),
         Route("/api/propuesta/upload-bc3", endpoint=api_upload_bc3, methods=["POST"]),
+        Route("/api/propuesta/upload-excel", endpoint=api_upload_excel, methods=["POST"]),
         Route("/api/propuesta/auditar", endpoint=api_audit_proposal, methods=["POST"]),
+        Route("/api/propuesta/auditar-xml", endpoint=api_audit_mspdi_xml, methods=["POST"]),
         Route("/api/propuesta/exportar-mspdi", endpoint=api_export_mspdi, methods=["GET"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),
         Route("/api/call-tool", endpoint=api_call_tool, methods=["POST"]),
