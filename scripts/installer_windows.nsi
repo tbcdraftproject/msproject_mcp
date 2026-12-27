@@ -38,7 +38,7 @@ BrandingText "${APP_NAME} v${APP_VERSION} (${GIT_COMMIT})"
 
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "Bienvenido al instalador de ${APP_NAME}"
-!define MUI_WELCOMEPAGE_TEXT "Este asistente instalara ${APP_NAME} v${APP_VERSION} (commit ${GIT_COMMIT}) en tu equipo Windows.$\r$\n$\r$\nIncluye todo lo necesario sin requerir Python, Git ni permisos de Administrador:$\r$\n  - Python 3.12 embebido (x64) con pywin32 COM para Microsoft Project$\r$\n  - Motor presupuestario Excel/formualizer (BC3 y Presto Mediciones)$\r$\n  - Exportador nativo XML MSPDI (.xml), Mini-Gantt CPM y Curva S$\r$\n  - Chat en lenguaje natural con Google Gemini y 26 herramientas MCP$\r$\n$\r$\nSi ya tienes una version previa, se conservaran tu archivo .env y la carpeta data\propuestas\.$\r$\n$\r$\nHaz clic en Siguiente para continuar."
+!define MUI_WELCOMEPAGE_TEXT "Este asistente instalara ${APP_NAME} v${APP_VERSION} (commit ${GIT_COMMIT}) en tu equipo Windows.$\r$\n$\r$\nIncluye todo lo necesario sin requerir Python, Git ni permisos de Administrador:$\r$\n  - Python 3.12 embebido (x64) con pywin32 COM para Microsoft Project$\r$\n  - Motor presupuestario Excel/formualizer (BC3 y Presto Mediciones)$\r$\n  - Exportador nativo XML MSPDI (.xml), Mini-Gantt CPM y Curva S$\r$\n  - Chat multi-LLM (Gemini, OpenAI/ChatGPT, Claude y Ollama) y 26 herramientas MCP$\r$\n$\r$\nSi ya tienes una version previa, se conservaran tu archivo .env y las carpetas data\propuestas\ y data\bancos_empresa\.$\r$\n$\r$\nHaz clic en Siguiente para continuar."
 
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Abrir ${APP_NAME} ahora"
@@ -77,6 +77,7 @@ Section "Instalacion principal" SecMain
   CreateDirectory "$INSTDIR\data\bc3_imports"
   CreateDirectory "$INSTDIR\data\excel_imports"
   CreateDirectory "$INSTDIR\data\propuestas"
+  CreateDirectory "$INSTDIR\data\bancos_empresa"
 
   ; Accesos directos en Escritorio y Menu Inicio
   SetOutPath "$INSTDIR"
@@ -128,10 +129,11 @@ Section "Uninstall"
   Delete "$INSTDIR\BUILD_INFO.json"
   Delete "$INSTDIR\Desinstalar.exe"
 
-  ; Preservar .env, data\propuestas, data\bc3_imports y data\excel_imports si contienen datos del usuario
+  ; Preservar .env, data\propuestas, data\bancos_empresa, data\bc3_imports y data\excel_imports si contienen datos del usuario
   RMDir "$INSTDIR\data\bc3_imports"
   RMDir "$INSTDIR\data\excel_imports"
   RMDir "$INSTDIR\data\propuestas"
+  RMDir "$INSTDIR\data\bancos_empresa"
   RMDir "$INSTDIR\data"
   RMDir "$INSTDIR"
 

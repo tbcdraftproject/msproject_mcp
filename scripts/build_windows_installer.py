@@ -215,6 +215,7 @@ def _copy_clean_sources(stage_root: Path) -> None:
     (data_root / "bc3_imports").mkdir(parents=True, exist_ok=True)
     (data_root / "excel_imports").mkdir(parents=True, exist_ok=True)
     (data_root / "propuestas").mkdir(parents=True, exist_ok=True)
+    (data_root / "bancos_empresa").mkdir(parents=True, exist_ok=True)
     sample_xlsm = REPO_ROOT / SAMPLE_EXCEL_REL
     if sample_xlsm.is_file():
         shutil.copy2(sample_xlsm, data_root / sample_xlsm.name)
