@@ -431,7 +431,7 @@
 </head>
 <body>
   <div class="screen-bar">
-    <div class="brand">MSProject_Gemini_Bridge · Manual Operativo para Técnicos (v2.4 · A4)</div>
+    <div class="brand">MSProject_Gemini_Bridge · Manual Operativo para Técnicos (v2.5 · A4)</div>
     <button onclick="window.print()">🖨️ Imprimir / Guardar PDF</button>
   </div>
 
@@ -439,7 +439,7 @@
     <!-- PORTADA -->
     <section class="cover">
       <div>
-        <div class="cover-kicker">Documentación Técnica Operativa · Edición v2.4</div>
+        <div class="cover-kicker">Documentación Técnica Operativa · Edición v2.5</div>
         <h1>Manual de Uso para Técnicos<br/>MSProject_Gemini_Bridge</h1>
         <p class="subtitle">
           Guía práctica para técnicos de obra y planificadores: cómo transformar presupuestos
@@ -483,7 +483,7 @@
           </div>
           <div class="cover-meta-card">
             <div class="lbl">Fecha y versión del repositorio</div>
-            <div class="val">Diciembre 2026 · main (v2.4 · Soporte Multi-LLM Nativo)</div>
+            <div class="val">Diciembre 2026 · main (v2.5 · Multi-LLM y Riesgo Monte Carlo/PERT)</div>
           </div>
         </div>
         <p style="font-size:8pt;color:#64748b;margin-top:12px;text-align:center;">
@@ -642,7 +642,7 @@ git pull origin main
 
     <div class="page-break"></div>
     <h4>Vistas interactivas: Mini-Gantt CPM y Curva S Mensual (100 % offline)</h4>
-    <p>Sobre el panel izquierdo de <strong>Propuesta BC3 → EE</strong> puedes subir <strong><code>.bc3</code> / Excel Presto (<code>.xlsx/.xlsm</code>)</strong> mediante <em>drag &amp; drop</em> (con detección automática de hoja y CI embebido), alternar entre <strong>📋 Tabla EE</strong>, <strong>📊 Mini-Gantt CPM</strong>, <strong>📈 Curva S Mensual</strong> y <strong>🪟 Gantt + Curva S</strong>, con filtro <strong>🔥 Solo críticas</strong>, <strong>📏 Holguras</strong>, orden EDT/Inicio (ES), zoom 100–240 %, fecha de referencia <strong>📅</strong> (sincronizada con el volcado HITL), selector <strong>🗓️ Calendario</strong> (festivos España / 17 CCAA / convenio 24 y 31 dic / verano / locales, exportados como <code>&lt;Exceptions&gt;</code> MSPDI disjuntas) y descargas <strong>📥 CSV</strong>, <strong>📥 MS Project (.xml)</strong> y <strong>📄 Dashboard (.html)</strong> (informe ejecutivo 100% offline). Además, <strong>🔀 Escenarios What-If</strong> permite clonar y comparar escenarios lado a lado (plazo, Curva S superpuesta, ruta crítica y DCMA-14) y <strong>🔍 Auditar XML (.xml)</strong> audita cualquier <code>.xml</code> MSPDI externo sin abrir Microsoft Project.</p>
+    <p>Sobre el panel izquierdo de <strong>Propuesta BC3 → EE</strong> puedes subir <strong><code>.bc3</code> / Excel Presto (<code>.xlsx/.xlsm</code>)</strong> mediante <em>drag &amp; drop</em> (con detección automática de hoja y CI embebido), alternar entre <strong>📋 Tabla EE</strong>, <strong>📊 Mini-Gantt CPM</strong>, <strong>📈 Curva S Mensual</strong> y <strong>🪟 Gantt + Curva S</strong>, con filtro <strong>🔥 Solo críticas</strong>, <strong>📏 Holguras</strong>, orden EDT/Inicio (ES), zoom 100–240 %, fecha de referencia <strong>📅</strong> (sincronizada con el volcado HITL), selector <strong>🗓️ Calendario</strong> (festivos España / 17 CCAA / convenio 24 y 31 dic / verano / locales, exportados como <code>&lt;Exceptions&gt;</code> MSPDI disjuntas) y descargas <strong>📥 CSV</strong>, <strong>📥 MS Project (.xml)</strong> y <strong>📄 Dashboard (.html)</strong> (informe ejecutivo 100% offline). Además, <strong>🔀 Escenarios What-If</strong> permite clonar y comparar escenarios lado a lado (plazo, Curva S superpuesta, ruta crítica y DCMA-14), <strong>🎲 Riesgo Monte Carlo</strong> ejecuta simulación cuantitativa Beta-PERT/Triangular de plazo y coste (percentiles P50/P80/P90, fechas reales, contingencia, JCL, amenazas subcríticas y Tornado Spearman con overrides por elemento) y <strong>🔍 Auditar XML (.xml)</strong> audita cualquier <code>.xml</code> MSPDI externo sin abrir Microsoft Project.</p>
 
     <figure>
       <img src="img/05_propuesta_gantt_curva_s.png" alt="Mini-Gantt CPM interactivo sobre el capítulo 02.02.01" />
@@ -766,7 +766,7 @@ git pull origin main
       </tbody>
     </table>
     <p><strong>7 recursos de solo lectura:</strong> <code>project://presupuesto/estructura</code> · <code>project://conocimiento/cbs-wbs-evm</code> · <code>project://estado/resumen</code> · <code>project://ruta-critica/analisis</code> · <code>project://produccion/mensual</code> · <code>project://recursos/carga</code> · <code>project://equipos/costes</code>.</p>
-    <p><strong>Rutas locales y módulos v2.4:</strong> <code>.env</code> (claves API), <code>data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm</code> (ejemplo), <code>data/bc3_imports/</code> (<code>.bc3</code> subidos), <code>data/excel_imports/</code> (Excel Presto subidos), <code>data/propuestas/</code> (borradores <code>PROP-XXXX.json</code>), <code>data/bancos_empresa/</code> (plantillas JSON de empresa), <code>llm_providers.py</code> (OpenAI/ChatGPT, Anthropic/Claude, Ollama + <code>GET /api/config/ollama-models</code>), <code>mspdi_exporter.py</code> (<code>GET /api/propuesta/exportar-mspdi</code>), <code>mspdi_auditor.py</code> (<code>POST /api/propuesta/auditar-xml</code>), <code>work_calendar.py</code> (<code>GET /api/propuesta/calendarios</code>, <code>POST /api/propuesta/calendario</code>), <code>dashboard_exporter.py</code> (<code>GET /api/propuesta/exportar-dashboard</code>), <code>corporate_bank.py</code> (<code>/api/bancos*</code>, <code>POST /api/propuesta/banco</code>), Zonificación (<code>POST /api/propuesta/zonificar</code>), What-If (<code>POST /api/propuesta/clonar</code>, <code>GET /api/propuesta/comparar</code>), <code>scripts/build_windows_installer.py</code> + <code>installer_windows.nsi</code> (instalador <code>.exe</code> NSIS).</p>
+    <p><strong>Rutas locales y módulos v2.5:</strong> <code>.env</code> (claves API), <code>data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm</code> (ejemplo), <code>data/bc3_imports/</code> (<code>.bc3</code> subidos), <code>data/excel_imports/</code> (Excel Presto subidos), <code>data/propuestas/</code> (borradores <code>PROP-XXXX.json</code>), <code>data/bancos_empresa/</code> (plantillas JSON de empresa), <code>llm_providers.py</code> (OpenAI/ChatGPT, Anthropic/Claude, Ollama + <code>GET /api/config/ollama-models</code>), <code>risk_simulator.py</code> (Monte Carlo / Beta-PERT + <code>/api/propuesta/riesgo/{perfiles,configurar,simular}</code>), <code>mspdi_exporter.py</code> (<code>GET /api/propuesta/exportar-mspdi</code>), <code>mspdi_auditor.py</code> (<code>POST /api/propuesta/auditar-xml</code>), <code>work_calendar.py</code> (<code>GET /api/propuesta/calendarios</code>, <code>POST /api/propuesta/calendario</code>), <code>dashboard_exporter.py</code> (<code>GET /api/propuesta/exportar-dashboard</code>), <code>corporate_bank.py</code> (<code>/api/bancos*</code>, <code>POST /api/propuesta/banco</code>), Zonificación (<code>POST /api/propuesta/zonificar</code>), What-If (<code>POST /api/propuesta/clonar</code>, <code>GET /api/propuesta/comparar</code>), <code>scripts/build_windows_installer.py</code> + <code>installer_windows.nsi</code> (instalador <code>.exe</code> NSIS).</p>
 
     <h2>8. Resolución de problemas frecuentes en Windows</h2>
     <table>

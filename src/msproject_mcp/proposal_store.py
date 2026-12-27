@@ -44,6 +44,11 @@ from msproject_mcp.work_calendar import (
     normalize_calendario_config,
     summarize_calendar_window,
 )
+from msproject_mcp.risk_simulator import (
+    default_riesgo_config,
+    normalize_riesgo_config,
+    simulate_proposal_monte_carlo,
+)
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.proposal_store")
 
@@ -512,6 +517,8 @@ class ProposalStore:
                     continue
                 data.setdefault("recursos_config", default_recursos_config())
                 data.setdefault("calendario_config", default_calendario_config())
+                data.setdefault("riesgo_config", default_riesgo_config())
+                data.setdefault("ultima_simulacion_riesgo", None)
                 data.setdefault("fecha_inicio_referencia", "2027-01-11")
                 data.setdefault("escenario_etiqueta", None)
                 data.setdefault("clonado_de", None)
@@ -954,6 +961,25 @@ class ProposalStore:
                 or "Estándar Ingeniería (por defecto)"
             ),
             "calendario": calendario_summary,
+            "riesgo_config": normalize_riesgo_config(prop.get("riesgo_config")),
+            "riesgo_resumen": (
+                {
+                    "p50_dias": (prop["ultima_simulacion_riesgo"].get("plazo") or {}).get("p50_dias"),
+                    "p80_dias": (prop["ultima_simulacion_riesgo"].get("plazo") or {}).get("p80_dias"),
+                    "p90_dias": (prop["ultima_simulacion_riesgo"].get("plazo") or {}).get("p90_dias"),
+                    "fecha_fin_p80": (prop["ultima_simulacion_riesgo"].get("plazo") or {}).get("fecha_fin_p80"),
+                    "p50_eur": (prop["ultima_simulacion_riesgo"].get("coste") or {}).get("p50_eur"),
+                    "p80_eur": (prop["ultima_simulacion_riesgo"].get("coste") or {}).get("p80_eur"),
+                    "p90_eur": (prop["ultima_simulacion_riesgo"].get("coste") or {}).get("p90_eur"),
+                    "contingencia_p80_pct": (prop["ultima_simulacion_riesgo"].get("coste") or {}).get(
+                        "contingencia_p80_pct"
+                    ),
+                }
+                if isinstance(prop.get("ultima_simulacion_riesgo"), dict)
+                and int(prop["ultima_simulacion_riesgo"].get("version") or -1) == int(prop.get("version", 1))
+                and prop["ultima_simulacion_riesgo"].get("status") == "ok"
+                else None
+            ),
             "curva_s": curva_s,
             "supuestos_ingenieriles": plan.get("supuestos_ingenieriles") or {},
             "observaciones_cuestionables": obs[:40],
@@ -1250,6 +1276,8 @@ class ProposalStore:
                 "calendario_config": default_calendario_config(),
                 "fecha_inicio_referencia": "2027-01-11",
                 "recursos_config": default_recursos_config(),
+                "riesgo_config": default_riesgo_config(),
+                "ultima_simulacion_riesgo": None,
                 "catalogo_partidas_origen": catalog,
                 "elementos_spec": elementos_spec,
                 "plan": plan,
@@ -1286,8 +1314,9 @@ class ProposalStore:
         limite: int = 50,
         comparar_con_propuesta_id: str | None = None,
         fecha_inicio_referencia: str | None = None,
+        simular_riesgo: bool = False,
     ) -> dict[str, Any]:
-        """Consulta el listado de propuestas, un filtro de EEs, una comparativa What-If o el detalle de un EE."""
+        """Consulta el listado de propuestas, un filtro de EEs, una comparativa What-If, simulación Monte Carlo o el detalle de un EE."""
         with self._lock:
             self._ensure_loaded_from_disk()
             if listar_propuestas:
@@ -1334,6 +1363,17 @@ class ProposalStore:
                         else "No hay ninguna propuesta activa. Usa primero proponer_elementos_ejecucion."
                     ),
                 }
+
+            if simular_riesgo:
+                eff_fecha = (
+                    str(fecha_inicio_referencia).strip()[:10]
+                    if fecha_inicio_referencia
+                    else str(prop.get("fecha_inicio_referencia") or "2027-01-11")
+                )
+                return self.simular_riesgo_propuesta(
+                    propuesta_id=prop["propuesta_id"],
+                    fecha_inicio=eff_fecha,
+                )
 
             if comparar_con_propuesta_id:
                 eff_fecha = (
@@ -2072,6 +2112,7 @@ class ProposalStore:
             else:
                 prop.setdefault("fecha_inicio_referencia", "2027-01-11")
 
+            prop["ultima_simulacion_riesgo"] = None
             prop["actualizado_en"] = _utc_now_iso()
             hist = list(prop.get("historial_cambios") or [])
             hist.append(
@@ -2093,6 +2134,152 @@ class ProposalStore:
                 limite_elementos=40,
                 fecha_inicio_referencia=prop.get("fecha_inicio_referencia"),
             )
+
+    def configurar_riesgo(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        riesgo_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Actualiza de forma incremental la configuración Monte Carlo / PERT y overrides de una propuesta."""
+        with self._lock:
+            self._ensure_loaded_from_disk()
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta {propuesta_id!r}."
+                        if propuesta_id
+                        else "No hay ninguna propuesta activa."
+                    ),
+                }
+            if riesgo_config is not None and not isinstance(riesgo_config, dict):
+                return {
+                    "status": "error",
+                    "error_code": "invalid_risk_config",
+                    "message": "riesgo_config debe ser un diccionario.",
+                }
+            pid = prop["propuesta_id"]
+            current = normalize_riesgo_config(prop.get("riesgo_config"))
+            merged = copy.deepcopy(current)
+            raw_in = riesgo_config or {}
+            cur_ovs = dict(merged.get("overrides_elementos") or {})
+            for k, v in raw_in.items():
+                if k == "limpiar_overrides" and v:
+                    cur_ovs = {}
+                elif k == "overrides_elementos" and isinstance(v, dict):
+                    for ek, ev in v.items():
+                        ek_clean = str(ek or "").strip()
+                        if not ek_clean:
+                            continue
+                        if ev is None or (isinstance(ev, dict) and ev.get("limpiar")):
+                            cur_ovs.pop(ek_clean, None)
+                        else:
+                            cur_ovs[ek_clean] = ev
+                elif k == "perfil_incertidumbre":
+                    merged[k] = v
+                    prof_id = str(v or "").strip().lower()
+                    if prof_id != "personalizado":
+                        for fk in (
+                            "factor_optimista_plazo",
+                            "factor_mas_probable_plazo",
+                            "factor_pesimista_plazo",
+                            "factor_optimista_coste",
+                            "factor_mas_probable_coste",
+                            "factor_pesimista_coste",
+                        ):
+                            if fk not in raw_in:
+                                merged.pop(fk, None)
+                else:
+                    merged[k] = v
+            merged["overrides_elementos"] = cur_ovs
+            try:
+                norm_cfg = normalize_riesgo_config(merged)
+            except ValueError as exc:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_risk_config",
+                    "message": str(exc),
+                }
+
+            prev_snapshot = {
+                "config": copy.deepcopy(prop["config"]),
+                "elementos_spec": copy.deepcopy(prop["elementos_spec"]),
+                "recursos_config": copy.deepcopy(
+                    prop.get("recursos_config") or default_recursos_config()
+                ),
+                "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
+                "riesgo_config": copy.deepcopy(current),
+            }
+            stack = self._undo_stacks.setdefault(pid, [])
+            stack.append(prev_snapshot)
+            if len(stack) > _MAX_UNDO_DEPTH:
+                del stack[0 : len(stack) - _MAX_UNDO_DEPTH]
+
+            prop["riesgo_config"] = norm_cfg
+            prop["ultima_simulacion_riesgo"] = None
+            prop["version"] = int(prop.get("version", 1)) + 1
+            prop["actualizado_en"] = _utc_now_iso()
+            hist = list(prop.get("historial_cambios") or [])
+            hist.append(
+                {
+                    "version": prop["version"],
+                    "timestamp": prop["actualizado_en"],
+                    "resumen": (
+                        f"Riesgo Monte Carlo configurado: perfil={norm_cfg['perfil_incertidumbre']}, "
+                        f"dist={norm_cfg['distribucion']}, iter={norm_cfg['iteraciones']}, "
+                        f"overrides={len(norm_cfg['overrides_elementos'])}."
+                    ),
+                }
+            )
+            prop["historial_cambios"] = hist[-_MAX_HISTORY_ENTRIES:]
+            self._persist(prop)
+            return {
+                "status": "ok",
+                "propuesta_id": pid,
+                "version": prop["version"],
+                "riesgo_config": norm_cfg,
+                "puede_deshacer": True,
+            }
+
+    def simular_riesgo_propuesta(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        config_override: dict[str, Any] | None = None,
+        fecha_inicio: str | None = None,
+        persistir: bool = True,
+    ) -> dict[str, Any]:
+        """Ejecuta simulación Monte Carlo / PERT integrada de plazo y coste sobre una propuesta."""
+        with self._lock:
+            self._ensure_loaded_from_disk()
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta {propuesta_id!r}."
+                        if propuesta_id
+                        else "No hay ninguna propuesta activa. Usa primero proponer_elementos_ejecucion."
+                    ),
+                }
+            eff_fecha = (
+                str(fecha_inicio).strip()[:10]
+                if fecha_inicio and str(fecha_inicio).strip()
+                else str(prop.get("fecha_inicio_referencia") or "2027-01-11")
+            )
+            result = simulate_proposal_monte_carlo(
+                prop,
+                config_override=config_override,
+                fecha_inicio=eff_fecha,
+            )
+            if result.get("status") == "ok" and persistir and not config_override:
+                prop["ultima_simulacion_riesgo"] = result
+                self._persist(prop)
+            return result
 
     def clonar_propuesta(
         self,
@@ -2154,6 +2341,10 @@ class ProposalStore:
             new_prop["creado_en"] = now_iso
             new_prop["actualizado_en"] = now_iso
             new_prop["ultimo_volcado"] = None
+            new_prop["riesgo_config"] = copy.deepcopy(
+                normalize_riesgo_config(src_prop.get("riesgo_config"))
+            )
+            new_prop["ultima_simulacion_riesgo"] = None
 
             base_cal = normalize_calendario_config(src_prop.get("calendario_config"))
             if calendario_config is not None:
@@ -2536,6 +2727,9 @@ class ProposalStore:
                     prop.get("recursos_config") or default_recursos_config()
                 ),
                 "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
+                "riesgo_config": copy.deepcopy(
+                    prop.get("riesgo_config") or default_riesgo_config()
+                ),
             }
             stack = self._undo_stacks.setdefault(pid, [])
             stack.append(prev_snapshot)
@@ -2545,6 +2739,7 @@ class ProposalStore:
             prop["config"] = cand_cfg
             prop["banco_empresa_snapshot"] = bank_snap
             prop["plan"] = new_plan
+            prop["ultima_simulacion_riesgo"] = None
             prop["version"] = int(prop.get("version", 1)) + 1
             prop["actualizado_en"] = _utc_now_iso()
             hist = list(prop.get("historial_cambios") or [])
@@ -2809,6 +3004,9 @@ class ProposalStore:
                     prop.get("recursos_config") or default_recursos_config()
                 ),
                 "banco_empresa_snapshot": copy.deepcopy(bank_snap),
+                "riesgo_config": copy.deepcopy(
+                    prop.get("riesgo_config") or default_riesgo_config()
+                ),
             }
             stack = self._undo_stacks.setdefault(pid, [])
             stack.append(prev_snapshot)
@@ -2818,6 +3016,7 @@ class ProposalStore:
             prop["config"] = cand_cfg
             prop["elementos_spec"] = new_specs
             prop["plan"] = new_plan
+            prop["ultima_simulacion_riesgo"] = None
             prop["version"] = int(prop.get("version", 1)) + 1
             prop["actualizado_en"] = _utc_now_iso()
             tr_summary = "/".join(f"{t['codigo']}({round(w * 100)}%)" for t, w in zip(cleaned_tramos, weights))
@@ -2884,6 +3083,7 @@ class ProposalStore:
         banco_id: str | None = None,
         zonas: list[dict[str, Any]] | None = None,
         retardo_dias: float | None = None,
+        riesgo_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Aplica una o varias ediciones atómicas y recalcula determinísticamente con formualizer."""
         if not operaciones and accion:
@@ -2905,6 +3105,11 @@ class ProposalStore:
                 return self.configurar_calendario(
                     propuesta_id=propuesta_id,
                     calendario_config=calendario_config,
+                )
+            if acc_l == "configurar_riesgo":
+                return self.configurar_riesgo(
+                    propuesta_id=propuesta_id,
+                    riesgo_config=riesgo_config,
                 )
             if acc_l == "aplicar_banco":
                 return self.aplicar_banco_empresa(
@@ -2934,6 +3139,11 @@ class ProposalStore:
             return self.configurar_calendario(
                 propuesta_id=propuesta_id,
                 calendario_config=calendario_config,
+            )
+        if not operaciones and not accion and riesgo_config is not None:
+            return self.configurar_riesgo(
+                propuesta_id=propuesta_id,
+                riesgo_config=riesgo_config,
             )
 
         with self._lock:
@@ -3051,6 +3261,9 @@ class ProposalStore:
                     prop["recursos_config"] = copy.deepcopy(snap["recursos_config"])
                 if "banco_empresa_snapshot" in snap:
                     prop["banco_empresa_snapshot"] = copy.deepcopy(snap["banco_empresa_snapshot"])
+                if "riesgo_config" in snap:
+                    prop["riesgo_config"] = copy.deepcopy(snap["riesgo_config"])
+                prop["ultima_simulacion_riesgo"] = None
                 prop["plan"] = new_plan
                 prop["version"] = int(prop.get("version", 1)) + 1
                 prop["actualizado_en"] = _utc_now_iso()
@@ -3085,6 +3298,9 @@ class ProposalStore:
                     prop.get("recursos_config") or default_recursos_config()
                 ),
                 "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
+                "riesgo_config": copy.deepcopy(
+                    prop.get("riesgo_config") or default_riesgo_config()
+                ),
             }
             cand_cfg = copy.deepcopy(prop["config"])
             cand_specs = copy.deepcopy(prop["elementos_spec"])
@@ -3147,6 +3363,7 @@ class ProposalStore:
             prop["config"] = cand_cfg
             prop["elementos_spec"] = cand_specs
             prop["plan"] = new_plan
+            prop["ultima_simulacion_riesgo"] = None
             prop["version"] = int(prop.get("version", 1)) + 1
             prop["actualizado_en"] = _utc_now_iso()
             hist = list(prop.get("historial_cambios") or [])
@@ -3859,6 +4076,10 @@ class ProposalStore:
         propuesta_id: str | None = None,
         duracion_maxima_dias: float | None = None,
         holgura_maxima_dias: float = 44.0,
+        simular_monte_carlo: bool = False,
+        iteraciones_mc: int = 2000,
+        perfil_incertidumbre: str | None = None,
+        fecha_inicio_referencia: str | None = None,
     ) -> dict[str, Any]:
         """Ejecuta auditoría DCMA-14 + reglas constructivas + sugerencias 1 clic pre-volcado."""
         with self._lock:
@@ -3931,7 +4152,7 @@ class ProposalStore:
                     "pico_sobre_promedio"
                 )
 
-            return {
+            audit_out: dict[str, Any] = {
                 "status": "ok",
                 "propuesta_id": prop["propuesta_id"],
                 "version": prop.get("version", 1),
@@ -3955,6 +4176,21 @@ class ProposalStore:
                 "sugerencias_aplicables": sugerencias,
                 "puede_deshacer": bool(self._undo_stacks.get(prop["propuesta_id"])),
             }
+            if simular_monte_carlo:
+                mc_ov: dict[str, Any] = {"iteraciones": int(iteraciones_mc)}
+                if perfil_incertidumbre:
+                    mc_ov["perfil_incertidumbre"] = str(perfil_incertidumbre).strip().lower()
+                eff_fi = (
+                    str(fecha_inicio_referencia).strip()[:10]
+                    if fecha_inicio_referencia
+                    else str(prop.get("fecha_inicio_referencia") or "2027-01-11")
+                )
+                audit_out["simulacion_monte_carlo"] = simulate_proposal_monte_carlo(
+                    prop,
+                    config_override=mc_ov,
+                    fecha_inicio=eff_fi,
+                )
+            return audit_out
 
     def _load_bc3_cached_if_applicable(self, prop: dict[str, Any]) -> BC3Document | None:
         ruta_bc3 = (prop.get("config") or {}).get("ruta_bc3")
@@ -4114,6 +4350,9 @@ class ProposalStore:
                     "recursos_config": copy.deepcopy(
                         prop.get("recursos_config") or default_recursos_config()
                     ),
+                    "riesgo_config": copy.deepcopy(
+                        prop.get("riesgo_config") or default_riesgo_config()
+                    ),
                 }
                 stack = self._undo_stacks.setdefault(pid, [])
                 stack.append(prev_snapshot)
@@ -4121,6 +4360,7 @@ class ProposalStore:
                     del stack[0 : len(stack) - _MAX_UNDO_DEPTH]
 
                 prop["recursos_config"] = new_rcfg
+                prop["ultima_simulacion_riesgo"] = None
                 prop["version"] = int(prop.get("version", 1)) + 1
                 prop["actualizado_en"] = _utc_now_iso()
                 hist = list(prop.get("historial_cambios") or [])
@@ -4157,6 +4397,9 @@ class ProposalStore:
                     "recursos_config": copy.deepcopy(
                         prop.get("recursos_config") or default_recursos_config()
                     ),
+                    "riesgo_config": copy.deepcopy(
+                        prop.get("riesgo_config") or default_riesgo_config()
+                    ),
                 }
                 stack = self._undo_stacks.setdefault(pid, [])
                 stack.append(prev_snapshot)
@@ -4175,6 +4418,7 @@ class ProposalStore:
                     adjusted.append(f"{ov_item['nombre_recurso']} → {peak_u:g} ud")
                 new_rcfg["overrides_recursos"] = cur_ov
                 prop["recursos_config"] = new_rcfg
+                prop["ultima_simulacion_riesgo"] = None
                 prop["version"] = int(prop.get("version", 1)) + 1
                 prop["actualizado_en"] = _utc_now_iso()
                 hist = list(prop.get("historial_cambios") or [])

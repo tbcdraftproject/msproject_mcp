@@ -1,4 +1,4 @@
-# Manual de Uso para Técnicos — MSProject_Gemini_Bridge (v2.4)
+# Manual de Uso para Técnicos — MSProject_Gemini_Bridge (v2.5)
 
 Guía operativa para técnicos de obra y planificadores que utilicen **MSProject_Gemini_Bridge** en Windows para transformar presupuestos **FIEBDC-3 (`.bc3`)** o **Excel / Presto «Presupuesto y Mediciones» (`.xlsx`/`.xlsm`)** en cronogramas editables de **Microsoft Project**, exportar/auditar archivos **`.xml` MSPDI** sin COM y gestionar su seguimiento diario con asistencia multi-LLM (**Google Gemini**, **OpenAI / ChatGPT**, **Anthropic / Claude** u **Ollama** local).
 
@@ -243,6 +243,7 @@ Pulsa **`🤖 Auditar propuesta`** para ejecutar una revisión técnica previa a
 - **Escenarios *What-If* y Dashboard ejecutivo offline (`🔀 Escenarios What-If` y `📄 Dashboard (.html)`, v2.2)**: clona cualquier propuesta con presets (*copia exacta*, *+50% / x2 cuadrillas*, *doble turno*, *plazo objetivo*) para comparar plazo, fechas reales, ruta crítica, pico de Curva S, horas y DCMA-14 lado a lado (`POST /api/propuesta/clonar`, `GET /api/propuesta/comparar`), y descarga un informe HTML5 interactivo **100% autocontenido y offline** (`GET /api/propuesta/exportar-dashboard`, sin CDNs externos, con impresión PDF y modo claro/oscuro).
 - **Banco Corporativo de Rendimientos, Cuadrillas y Tarifas (`🏦 Banco Empresa`, v2.3)**: 5 plantillas base (*Estándar*, *Obra Hidráulica*, *Urbanización*, *Edificación*, *Carreteras*) más creación, edición y guardado persistente en `data/bancos_empresa/` con importación/exportación **JSON y CSV** (`/api/bancos`, `/api/bancos/exportar`, `/api/bancos/importar`, `POST /api/propuesta/banco`). Permite sobreescribir rendimientos físicos, producción diaria, cuadrillas máximas y tarifas horarias con **Deshacer**.
 - **Zonificación / Tramos y Edición Directa en Mini-Gantt (`🗺️ Zonificar / Tramos`, v2.3)**: reparte elementos seleccionados, capítulos u obra productiva completa en tramos/frentes/fases con pesos normalizados (conservando 100 % del BAC y hamacas LOE intactas) y enlaces automáticos `CC+Xd` / `FC` / paralelo (`POST /api/propuesta/zonificar`). En el Mini-Gantt CPM añade barra de edición rápida (`Dur`, `Eq.`, `Rel.`, `Pred.`), modo **`🔗 Vincular barras`** y **redimensionamiento arrastrando el borde derecho** de cada barra.
+- **Simulación de Riesgo Monte Carlo / Beta-PERT (`🎲 Riesgo Monte Carlo`, v2.5)**: motor cuantitativo integrado de plazo y coste (`risk_simulator.py`, Python puro) con perfiles *bajo / medio / alto / personalizado*, distribuciones Beta-PERT y Triangular, hamacas LOE dependientes, percentiles **P50/P80/P90** con fechas reales de calendario, contingencia de presupuesto, confianza conjunta **JCL**, alertas de *merge bias* (amenazas subcríticas), **Tornado de Sensibilidad Spearman**, overrides de 3 puntos por elemento con Deshacer, exportación CSV e integración automática en el Dashboard HTML offline (`/api/propuesta/riesgo/perfiles`, `/api/propuesta/riesgo/configurar`, `/api/propuesta/riesgo/simular`).
 
 ---
 
@@ -371,6 +372,7 @@ En la pestaña **`💬 Chat en Lenguaje Natural`** puedes copiar o adaptar estos
 | `src/msproject_mcp/work_calendar.py` | Calendarios laborales reales (España, 17 CCAA, Ceuta/Melilla, convenio 24/31 dic, locales y verano) y `<Exceptions>` disjuntas. |
 | `src/msproject_mcp/dashboard_exporter.py` | Exportador de Dashboard HTML5 ejecutivo 100% offline (`GET /api/propuesta/exportar-dashboard`), simple o comparativo What-If. |
 | `src/msproject_mcp/corporate_bank.py` | Banco corporativo personalizable de rendimientos, cuadrillas y tarifas con importación/exportación JSON y CSV (`/api/bancos*`). |
+| `src/msproject_mcp/risk_simulator.py` | Simulador cuantitativo de riesgo Monte Carlo / Beta-PERT (P50/P80/P90, JCL, amenazas subcríticas y Tornado Spearman). |
 | `data/bancos_empresa/` | Plantillas personalizadas de empresa persistidas en JSON (local, ignorado en Git). |
 | `scripts/build_windows_installer.py` + `scripts/installer_windows.nsi` | Constructor multiplataforma del instalador `.exe` NSIS en español y `.zip` portable. |
 

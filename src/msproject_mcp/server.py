@@ -1134,11 +1134,14 @@ def consultar_propuesta_elementos(
     offset: int = 0,
     limite: int = 50,
     comparar_con_propuesta_id: str | None = None,
+    simular_riesgo: bool = False,
+    fecha_inicio_referencia: str | None = None,
 ) -> dict[str, Any]:
     """Consulta y cuestiona una propuesta editable de Elementos de Ejecución ($E_k$).
 
     Devuelve el resumen paginado, alertas cuestionables, partidas sin asignar,
-    una comparativa What-If entre dos propuestas o el detalle completo de un EE
+    una comparativa What-If entre dos propuestas, una simulación de riesgo
+    Monte Carlo / Beta-PERT (P50/P80/P90 + Tornado) o el detalle completo de un EE
     con su justificación ingenieril y contrafactuales ``MAX`` vs ``SUM``.
 
     Args:
@@ -1153,6 +1156,8 @@ def consultar_propuesta_elementos(
         offset: Desplazamiento de paginación.
         limite: Máximo de filas devueltas.
         comparar_con_propuesta_id: Si se indica, devuelve comparativa What-If frente a esa propuesta.
+        simular_riesgo: Si True ejecuta y devuelve simulación Monte Carlo/PERT de plazo y coste.
+        fecha_inicio_referencia: Fecha ISO opcional de inicio para proyectar fechas reales.
     """
     try:
         return get_proposal_store().consultar_propuesta(
@@ -1167,6 +1172,8 @@ def consultar_propuesta_elementos(
             offset=offset,
             limite=limite,
             comparar_con_propuesta_id=comparar_con_propuesta_id,
+            fecha_inicio_referencia=fecha_inicio_referencia,
+            simular_riesgo=simular_riesgo,
         )
     except Exception as exc:
         logger.exception("Error inesperado en consultar_propuesta_elementos")
@@ -1212,17 +1219,19 @@ def editar_propuesta_elementos(
     banco_id: str | None = None,
     zonas: list[dict[str, Any]] | None = None,
     retardo_dias: float | None = None,
+    riesgo_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Edita atómicamente una propuesta de Elementos de Ejecución y recalcula con ``formualizer``.
 
     Soporta renombrar, modificar, mover partidas, fusionar, dividir, crear, eliminar,
     ajustar rendimientos/equipos/red, clonar escenarios What-If, configurar calendario
-    laboral, aplicar banco corporativo, zonificar por tramos y deshacer, con rollback
-    automático ante violaciones de Regla 1 o sobreasignación presupuestaria (>100%).
+    laboral, configurar simulación de riesgo Monte Carlo/PERT, aplicar banco corporativo,
+    zonificar por tramos y deshacer, con rollback automático ante violaciones de Regla 1 o
+    sobreasignación presupuestaria (>100%).
 
     Args:
         propuesta_id: Identificador de la propuesta (omite para usar la activa).
-        accion: Acción individual (``renombrar``, ``modificar_elemento``, ``mover_partidas``, ``fusionar``, ``dividir``, ``crear_elemento``, ``eliminar_elemento``, ``ajustar_partidas``, ``ajustar_parametros``, ``clonar``, ``configurar_calendario``, ``aplicar_banco``, ``zonificar``, ``deshacer``).
+        accion: Acción individual (``renombrar``, ``modificar_elemento``, ``mover_partidas``, ``fusionar``, ``dividir``, ``crear_elemento``, ``eliminar_elemento``, ``ajustar_partidas``, ``ajustar_parametros``, ``clonar``, ``configurar_calendario``, ``configurar_riesgo``, ``aplicar_banco``, ``zonificar``, ``deshacer``).
         operaciones: Lista opcional de operaciones por lote.
         codigo_elemento: Código del EE objetivo.
         codigos_elementos: Lista de códigos de EE para fusionar o eliminar.
@@ -1257,6 +1266,7 @@ def editar_propuesta_elementos(
         banco_id: Identificador del banco corporativo para ``accion='aplicar_banco'``.
         zonas: Lista de tramos/frentes ``[{'codigo': 'T1', 'nombre': 'Tramo 1', 'peso': 50}, ...]`` para ``accion='zonificar'``.
         retardo_dias: Decalaje en días entre tramos para ``accion='zonificar'``.
+        riesgo_config: Configuración de simulación Monte Carlo / PERT (``perfil_incertidumbre``, ``distribucion``, ``iteraciones``, ``overrides_elementos``, etc.) para ``accion='configurar_riesgo'``.
     """
     try:
         store = get_proposal_store()
@@ -1304,6 +1314,7 @@ def editar_propuesta_elementos(
             banco_id=banco_id,
             zonas=zonas,
             retardo_dias=retardo_dias,
+            riesgo_config=riesgo_config,
         )
     except Exception as exc:
         logger.exception("Error inesperado en editar_propuesta_elementos")
@@ -1613,16 +1624,25 @@ def auditar_propuesta_elementos(
     propuesta_id: str | None = None,
     duracion_maxima_dias: float | None = None,
     holgura_maxima_dias: float = 44.0,
+    simular_monte_carlo: bool = False,
+    iteraciones_mc: int = 2000,
+    perfil_incertidumbre: str | None = None,
+    fecha_inicio_referencia: str | None = None,
 ) -> dict[str, Any]:
     """Audita una propuesta editable BC3/Excel → EE antes de volcarla a Microsoft Project.
 
     Ejecuta evaluación DCMA-14, pase CPM de holguras, reglas constructivas, cobertura
-    presupuestaria y genera sugerencias deterministas aplicables en 1 clic.
+    presupuestaria y genera sugerencias deterministas aplicables en 1 clic. Opcionalmente
+    ejecuta simulación cuantitativa de riesgo Monte Carlo / Beta-PERT.
 
     Args:
         propuesta_id: Identificador de la propuesta (omite para usar la activa).
         duracion_maxima_dias: Umbral máximo de duración por tajo en días laborables (DCMA-08).
         holgura_maxima_dias: Umbral máximo de holgura total en días laborables (DCMA-06).
+        simular_monte_carlo: Si True ejecuta y adjunta ``simulacion_monte_carlo`` (P50/P80/P90 y Tornado).
+        iteraciones_mc: Número de iteraciones Monte Carlo (100..15000).
+        perfil_incertidumbre: Perfil opcional (``bajo``, ``medio``, ``alto``, ``personalizado``).
+        fecha_inicio_referencia: Fecha ISO opcional de inicio para proyectar fechas P50/P80/P90.
 
     Returns:
         Diccionario JSON con ``indice_calidad_global``, ``calificacion``,
@@ -1634,6 +1654,10 @@ def auditar_propuesta_elementos(
             propuesta_id=propuesta_id,
             duracion_maxima_dias=duracion_maxima_dias,
             holgura_maxima_dias=holgura_maxima_dias,
+            simular_monte_carlo=simular_monte_carlo,
+            iteraciones_mc=iteraciones_mc,
+            perfil_incertidumbre=perfil_incertidumbre,
+            fecha_inicio_referencia=fecha_inicio_referencia,
         )
     except Exception as exc:
         logger.exception("Error inesperado en auditar_propuesta_elementos")

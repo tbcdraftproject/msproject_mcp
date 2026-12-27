@@ -51,6 +51,7 @@ from msproject_mcp.excel_engine import ExcelCalculationEngine
 from msproject_mcp.mspdi_auditor import audit_mspdi_xml_bytes
 from msproject_mcp.mspdi_exporter import export_proposal_to_mspdi_xml
 from msproject_mcp.work_calendar import default_calendario_config, list_calendar_profiles
+from msproject_mcp.risk_simulator import default_riesgo_config, list_risk_profiles
 from msproject_mcp.gemini_client import (
     DEFAULT_GEMINI_MODEL,
     FALLBACK_GEMINI_MODELS,
@@ -1762,6 +1763,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <input id="xmlAuditFileInput" type="file" accept=".xml,.XML" style="display:none;" onchange="handleXmlAuditFile(event)" />
       <button id="auditXmlBtn" class="secondary" onclick="openXmlAuditPicker()" title="Auditar directamente un archivo Microsoft Project XML (.xml MSPDI) sin abrir MS Project">🔍 Auditar XML (.xml)</button>
       <button id="whatIfBtn" class="primary" style="background:#0369a1;" onclick="openWhatIfModal()" title="Clonar escenarios What-If y comparar plazo, ruta crítica, Curva S y DCMA-14 lado a lado">🔀 Escenarios What-If</button>
+      <button id="riskMcBtn" class="primary" style="background:#b45309;" onclick="openRiskModal()" title="Simulación cuantitativa de riesgo Monte Carlo / Beta-PERT (P50 / P80 / P90 de plazo y coste + Tornado de sensibilidad)">🎲 Riesgo Monte Carlo</button>
       <span style="flex:1;"></span>
       <button class="approve" onclick="openDumpProposalModal()">🚀 Volcar a MS Project...</button>
     </div>
@@ -2134,6 +2136,99 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
           </thead>
           <tbody id="wiDiffBody">
             <tr><td colspan="7" style="color:var(--muted);text-align:center;padding:12px;">Crea un clon o elige dos propuestas y pulsa "Comparar".</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div id="riskModal" class="modal-backdrop">
+    <div class="modal-card wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 style="margin:0;color:#fbbf24;">🎲 Simulación de Riesgo Monte Carlo / Beta-PERT (Plazo y Coste)</h3>
+        <button class="danger" onclick="closeRiskModal()">Cerrar</button>
+      </div>
+
+      <div style="background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;font-size:0.78rem;">
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Perfil incertidumbre
+            <select id="riskPerfilSelect" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+              <option value="bajo">Bajo (definida / repetitiva)</option>
+              <option value="medio" selected>Medio (obra civil estándar)</option>
+              <option value="alto">Alto (subterránea / serv. afectados)</option>
+              <option value="personalizado">Personalizado</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Distribución
+            <select id="riskDistSelect" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+              <option value="pert" selected>Beta-PERT</option>
+              <option value="triangular">Triangular</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Iteraciones
+            <select id="riskIterSelect" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+              <option value="1000">1.000</option>
+              <option value="2000" selected>2.000</option>
+              <option value="5000">5.000</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Elasticidad T→€
+            <input id="riskElastInput" type="number" step="0.05" min="0" max="1" value="0.35" style="width:72px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 6px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">CI extra (€/d)
+            <input id="riskCiExtraInput" type="number" step="100" min="0" value="0" style="width:86px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 6px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Fecha objetivo
+            <input id="riskFechaObjInput" type="date" style="width:128px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:4px 6px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Presup. objetivo (€)
+            <input id="riskPresObjInput" type="number" step="1000" min="0" placeholder="auto" style="width:110px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 6px;" />
+          </label>
+        </div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:0.78rem;">
+          <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input id="riskModularChk" type="checkbox" checked /> Modular por oficio</label>
+          <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input id="riskExcluirLoeChk" type="checkbox" checked /> Hamacas LOE dependientes</label>
+          <span style="flex:1;"></span>
+          <button class="primary" style="background:#b45309;" onclick="runRiskSimulation(false)">🎲 Simular Monte Carlo</button>
+          <button class="approve" onclick="saveRiskConfigAndSimulate()">💾 Guardar config + overrides PERT</button>
+          <button class="secondary" onclick="exportRiskCsv()">📥 CSV Riesgo</button>
+        </div>
+        <div id="riskStatusMsg" style="font-size:0.78rem;margin-top:6px;"></div>
+      </div>
+
+      <div id="riskKpisBox" class="audit-kpis"></div>
+
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 6px;">
+        <button id="riskTab_plazo" class="view-pill active" onclick="setRiskChartMode('plazo')">📊 Histograma + Curva S Plazo</button>
+        <button id="riskTab_coste" class="view-pill" onclick="setRiskChartMode('coste')">💶 Histograma + Curva S Coste</button>
+        <button id="riskTab_tornado" class="view-pill" onclick="setRiskChartMode('tornado')">🌪️ Tornado Sensibilidad</button>
+      </div>
+      <div id="riskChartBox" class="scurve-chart-box" style="margin-bottom:10px;"></div>
+
+      <div id="riskRecsBox" style="background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:0.79rem;margin-bottom:10px;"></div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        <strong style="font-size:0.84rem;">Estimaciones PERT de 3 puntos por Elemento (días laborables)</strong>
+        <button class="secondary" style="padding:4px 9px;font-size:0.76rem;" onclick="clearRiskOverrides()">🧹 Limpiar overrides</button>
+      </div>
+      <div style="max-height:230px;overflow:auto;border:1px solid var(--border);border-radius:7px;">
+        <table class="prop-table">
+          <thead>
+            <tr>
+              <th>Código</th>
+              <th>Elemento</th>
+              <th style="text-align:right;">Base (d)</th>
+              <th>Opt (d)</th>
+              <th>M.Prob (d)</th>
+              <th>Pes (d)</th>
+              <th style="text-align:right;">CI %</th>
+              <th style="text-align:right;">ρ Plazo</th>
+              <th style="text-align:right;">ρ Coste</th>
+              <th>Tipo</th>
+            </tr>
+          </thead>
+          <tbody id="riskPertBody">
+            <tr><td colspan="10" style="color:var(--muted);text-align:center;padding:12px;">Pulsa "Simular Monte Carlo" para calcular percentiles y Tornado.</td></tr>
           </tbody>
         </table>
       </div>
@@ -4580,6 +4675,417 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       a.click();
       document.body.removeChild(a);
       setPropStatus(`Descargando Dashboard comparativo (${baseId} vs ${compId})...`, "ok");
+    }
+
+    /* === Simulación de Riesgo Monte Carlo / Beta-PERT === */
+    let _riskLastData = null;
+    let _riskChartMode = "plazo";
+
+    function _riskFmtEur(val) {
+      const n = Number(val || 0);
+      return n.toLocaleString("es-ES", { minimumFractionDigits: 0, maximumFractionDigits: 0 }) + " €";
+    }
+
+    function _riskFmtNum(val, dec) {
+      const n = Number(val || 0);
+      const d = (typeof dec === "number") ? dec : 1;
+      return n.toLocaleString("es-ES", { minimumFractionDigits: d, maximumFractionDigits: d });
+    }
+
+    function _populateRiskFormFromConfig(cfg) {
+      const c = cfg || {};
+      document.getElementById("riskPerfilSelect").value = c.perfil_incertidumbre || "medio";
+      document.getElementById("riskDistSelect").value = c.distribucion || "pert";
+      document.getElementById("riskIterSelect").value = String(c.iteraciones || 2000);
+      document.getElementById("riskElastInput").value = (c.elasticidad_plazo_coste !== undefined && c.elasticidad_plazo_coste !== null) ? String(c.elasticidad_plazo_coste) : "0.35";
+      document.getElementById("riskCiExtraInput").value = String(c.coste_indirecto_diario_extra_eur || 0);
+      document.getElementById("riskFechaObjInput").value = c.fecha_objetivo || "";
+      document.getElementById("riskPresObjInput").value = (c.presupuesto_objetivo_eur !== undefined && c.presupuesto_objetivo_eur !== null) ? String(c.presupuesto_objetivo_eur) : "";
+      document.getElementById("riskModularChk").checked = c.modular_por_oficio !== false;
+      document.getElementById("riskExcluirLoeChk").checked = c.excluir_hamacas_loe !== false;
+    }
+
+    function _collectRiskFormConfig(includeOverrides) {
+      const fObj = (document.getElementById("riskFechaObjInput").value || "").trim();
+      const pObjRaw = (document.getElementById("riskPresObjInput").value || "").trim();
+      const elastRaw = parseFloat(document.getElementById("riskElastInput").value);
+      const ciRaw = parseFloat(document.getElementById("riskCiExtraInput").value);
+      const cfg = {
+        perfil_incertidumbre: document.getElementById("riskPerfilSelect").value || "medio",
+        distribucion: document.getElementById("riskDistSelect").value || "pert",
+        iteraciones: parseInt(document.getElementById("riskIterSelect").value, 10) || 2000,
+        elasticidad_plazo_coste: Number.isFinite(elastRaw) ? elastRaw : 0.35,
+        coste_indirecto_diario_extra_eur: Number.isFinite(ciRaw) && ciRaw >= 0 ? ciRaw : 0,
+        fecha_objetivo: fObj || null,
+        presupuesto_objetivo_eur: pObjRaw ? parseFloat(pObjRaw) : null,
+        modular_por_oficio: document.getElementById("riskModularChk").checked,
+        excluir_hamacas_loe: document.getElementById("riskExcluirLoeChk").checked,
+      };
+      if (includeOverrides) {
+        const ovs = {};
+        document.querySelectorAll("#riskPertBody tr[data-risk-code]").forEach(tr => {
+          const code = tr.getAttribute("data-risk-code");
+          if (!code) return;
+          const oVal = tr.querySelector(".risk-ov-opt").value.trim();
+          const mVal = tr.querySelector(".risk-ov-ml").value.trim();
+          const pVal = tr.querySelector(".risk-ov-pess").value.trim();
+          const dirty = tr.getAttribute("data-risk-dirty") === "1";
+          if (!dirty) return;
+          if (!oVal && !mVal && !pVal) {
+            ovs[code] = { limpiar: true };
+          } else {
+            const entry = {};
+            if (oVal !== "") entry.optimista_dias = parseFloat(oVal);
+            if (mVal !== "") entry.mas_probable_dias = parseFloat(mVal);
+            if (pVal !== "") entry.pesimista_dias = parseFloat(pVal);
+            ovs[code] = entry;
+          }
+        });
+        if (Object.keys(ovs).length) {
+          cfg.overrides_elementos = ovs;
+        }
+      }
+      return cfg;
+    }
+
+    async function openRiskModal() {
+      if (!propState.activeId) {
+        setPropStatus("Genera o selecciona primero una propuesta para simular riesgo Monte Carlo.", "warn");
+        return;
+      }
+      const cfg = (propState.summary && propState.summary.riesgo_config) ? propState.summary.riesgo_config : {};
+      _populateRiskFormFromConfig(cfg);
+      document.getElementById("riskStatusMsg").textContent = "";
+      document.getElementById("riskModal").classList.add("open");
+      await runRiskSimulation(true);
+    }
+
+    function closeRiskModal() {
+      document.getElementById("riskModal").classList.remove("open");
+    }
+
+    function setRiskChartMode(mode) {
+      _riskChartMode = mode || "plazo";
+      ["plazo", "coste", "tornado"].forEach(m => {
+        const btn = document.getElementById("riskTab_" + m);
+        if (btn) btn.classList.toggle("active", m === _riskChartMode);
+      });
+      renderRiskChart();
+    }
+
+    async function runRiskSimulation(useSavedConfig) {
+      if (!propState.activeId) return;
+      const st = document.getElementById("riskStatusMsg");
+      st.style.color = "var(--muted)";
+      st.textContent = "Ejecutando simulación Monte Carlo integrada (plazo + coste)...";
+      const refEl = document.getElementById("propRefStartDate");
+      const fi = (refEl && refEl.value) ? refEl.value.trim() : "2027-01-11";
+      const body = {
+        propuesta_id: propState.activeId,
+        fecha_inicio: fi,
+        persistir: Boolean(useSavedConfig),
+      };
+      if (!useSavedConfig) {
+        body.riesgo_config = _collectRiskFormConfig(true);
+      }
+      try {
+        const res = await fetch("/api/propuesta/riesgo/simular", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          st.style.color = "#f87171";
+          st.textContent = data.message || "Error ejecutando simulación Monte Carlo.";
+          return;
+        }
+        _riskLastData = data;
+        if (data.config_aplicada) _populateRiskFormFromConfig(data.config_aplicada);
+        st.style.color = "#4ade80";
+        st.textContent = `Simulación completada: ${data.config_aplicada.iteraciones} iteraciones (${data.config_aplicada.distribucion.toUpperCase()}) en ${data.tiempo_calculo_ms} ms.`;
+        renderRiskResults(data);
+      } catch (err) {
+        st.style.color = "#f87171";
+        st.textContent = `Error de red: ${err.message || err}`;
+      }
+    }
+
+    async function saveRiskConfigAndSimulate() {
+      if (!propState.activeId) return;
+      const st = document.getElementById("riskStatusMsg");
+      st.style.color = "var(--muted)";
+      st.textContent = "Guardando configuración de riesgo y overrides PERT...";
+      const cfg = _collectRiskFormConfig(true);
+      try {
+        const res = await fetch("/api/propuesta/riesgo/configurar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ propuesta_id: propState.activeId, riesgo_config: cfg }),
+        });
+        const saved = await res.json();
+        if (!res.ok || saved.status !== "ok") {
+          st.style.color = "#f87171";
+          st.textContent = saved.message || "Error guardando configuración de riesgo.";
+          return;
+        }
+        if (propState.summary) {
+          propState.summary.riesgo_config = saved.riesgo_config;
+          propState.summary.version = saved.version;
+          propState.summary.puede_deshacer = true;
+        }
+        await runRiskSimulation(true);
+      } catch (err) {
+        st.style.color = "#f87171";
+        st.textContent = `Error de red: ${err.message || err}`;
+      }
+    }
+
+    async function clearRiskOverrides() {
+      if (!propState.activeId) return;
+      const st = document.getElementById("riskStatusMsg");
+      st.style.color = "var(--muted)";
+      st.textContent = "Limpiando overrides PERT por elemento...";
+      try {
+        const res = await fetch("/api/propuesta/riesgo/configurar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            propuesta_id: propState.activeId,
+            riesgo_config: { limpiar_overrides: true },
+          }),
+        });
+        const saved = await res.json();
+        if (!res.ok || saved.status !== "ok") {
+          st.style.color = "#f87171";
+          st.textContent = saved.message || "Error limpiando overrides.";
+          return;
+        }
+        if (propState.summary) {
+          propState.summary.riesgo_config = saved.riesgo_config;
+          propState.summary.version = saved.version;
+        }
+        await runRiskSimulation(true);
+      } catch (err) {
+        st.style.color = "#f87171";
+        st.textContent = `Error de red: ${err.message || err}`;
+      }
+    }
+
+    function renderRiskResults(data) {
+      const p = data.plazo || {};
+      const c = data.coste || {};
+      const j = data.acoplamiento_jcl || {};
+      const amz = data.amenazas_subcriticas || [];
+      const kpis = [
+        {
+          lbl: "Plazo Det. vs P50",
+          val: `${_riskFmtNum(p.determinista_dias, 1)} → ${_riskFmtNum(p.p50_dias, 1)} d`,
+          sub: `P50: ${p.fecha_fin_p50 || "—"} (Prob. det: ${_riskFmtNum(p.probabilidad_cumplir_determinista_pct, 1)}%)`,
+        },
+        {
+          lbl: "Plazo P80 / P90",
+          val: `${_riskFmtNum(p.p80_dias, 1)} / ${_riskFmtNum(p.p90_dias, 1)} d`,
+          sub: `P80: ${p.fecha_fin_p80 || "—"} · Colchón ${_riskFmtNum(p.contingencia_p80_dias, 1)} d`,
+        },
+        {
+          lbl: "Coste BAC vs P50 / P80",
+          val: `${_riskFmtEur(c.p80_eur)}`,
+          sub: `BAC ${_riskFmtEur(c.bac_determinista_eur)} · Cont. P80: ${_riskFmtNum(c.contingencia_p80_pct, 1)}% (${_riskFmtEur(c.contingencia_p80_eur)})`,
+        },
+        {
+          lbl: "Coste P90 y Prob. BAC",
+          val: `${_riskFmtEur(c.p90_eur)}`,
+          sub: `Prob. cumplir BAC: ${_riskFmtNum(c.probabilidad_cumplir_bac_pct, 1)}% · ρ(T,C)=${_riskFmtNum(j.correlacion_plazo_coste, 2)}`,
+        },
+        {
+          lbl: "Confianza Conjunta JCL",
+          val: `P80: ${_riskFmtNum(j.probabilidad_conjunta_p80_pct, 1)}%`,
+          sub: `Det: ${_riskFmtNum(j.probabilidad_conjunta_determinista_pct, 1)}% · P50: ${_riskFmtNum(j.probabilidad_conjunta_p50_pct, 1)}%`,
+        },
+        {
+          lbl: "Amenazas Subcríticas",
+          val: `${amz.length} tarea(s)`,
+          sub: amz.length ? `Top: ${amz[0].codigo_elemento} (CI ${_riskFmtNum(amz[0].indice_criticidad_pct, 0)}%)` : "Sin alertas de merge bias ≥20%",
+        },
+      ];
+      document.getElementById("riskKpisBox").innerHTML = kpis.map(k =>
+        `<div class="audit-kpi"><div class="kpi-label">${escapeHtml(k.lbl)}</div><div class="kpi-val">${escapeHtml(k.val)}</div><div style="font-size:0.71rem;color:var(--muted);margin-top:2px;">${escapeHtml(k.sub)}</div></div>`
+      ).join("");
+
+      const recs = data.recomendaciones_riesgo || [];
+      document.getElementById("riskRecsBox").innerHTML = recs.length
+        ? `<ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;">${recs.map(r => `<li>${escapeHtml(r)}</li>`).join("")}</ul>`
+        : "Sin recomendaciones.";
+
+      renderRiskChart();
+
+      const els = data.elementos_riesgo || [];
+      const ovs = (data.config_aplicada && data.config_aplicada.overrides_elementos) || {};
+      document.getElementById("riskPertBody").innerHTML = els.map(e => {
+        const ov = ovs[e.codigo_elemento] || {};
+        const oVal = (ov.optimista_dias !== undefined && ov.optimista_dias !== null) ? ov.optimista_dias : "";
+        const mVal = (ov.mas_probable_dias !== undefined && ov.mas_probable_dias !== null) ? ov.mas_probable_dias : "";
+        const pVal = (ov.pesimista_dias !== undefined && ov.pesimista_dias !== null) ? ov.pesimista_dias : "";
+        const tag = e.es_hamaca_loe
+          ? `<span style="color:#fbbf24;font-weight:700;">LOE</span>`
+          : (e.amenaza_subcritica
+              ? `<span style="color:#f97316;font-weight:700;">⚠️ Subcrít.</span>`
+              : (e.critica_determinista ? `<span style="color:#f87171;">Crítica</span>` : `<span style="color:var(--muted);">Normal</span>`));
+        const dis = e.es_hamaca_loe ? "placeholder='LOE'" : `placeholder="${_riskFmtNum(e.optimista_dias, 1)}"`;
+        return `<tr data-risk-code="${escapeHtml(e.codigo_elemento)}" data-risk-dirty="0">
+          <td><code>${escapeHtml(e.codigo_elemento)}</code></td>
+          <td style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(e.nombre_tarea)}">${escapeHtml(e.nombre_tarea)}</td>
+          <td style="text-align:right;">${_riskFmtNum(e.duracion_base_dias, 1)}</td>
+          <td><input class="risk-ov-opt" type="number" step="0.5" min="0" value="${escapeHtml(String(oVal))}" ${dis} oninput="this.closest('tr').setAttribute('data-risk-dirty','1')" style="width:62px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px;" /></td>
+          <td><input class="risk-ov-ml" type="number" step="0.5" min="0" value="${escapeHtml(String(mVal))}" placeholder="${_riskFmtNum(e.mas_probable_dias, 1)}" oninput="this.closest('tr').setAttribute('data-risk-dirty','1')" style="width:62px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px;" /></td>
+          <td><input class="risk-ov-pess" type="number" step="0.5" min="0" value="${escapeHtml(String(pVal))}" placeholder="${_riskFmtNum(e.pesimista_dias, 1)}" oninput="this.closest('tr').setAttribute('data-risk-dirty','1')" style="width:62px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px;" /></td>
+          <td style="text-align:right;">${_riskFmtNum(e.indice_criticidad_pct, 1)}%</td>
+          <td style="text-align:right;">${_riskFmtNum(e.correlacion_plazo, 2)}</td>
+          <td style="text-align:right;">${_riskFmtNum(e.correlacion_coste, 2)}</td>
+          <td>${tag}</td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="10" style="color:var(--muted);text-align:center;padding:12px;">Sin elementos simulables.</td></tr>`;
+    }
+
+    function _renderRiskHistSvg(hist, markers, title, isEur) {
+      if (!hist || !hist.length) {
+        return `<div style="padding:18px;text-align:center;color:var(--muted);">Sin datos de histograma.</div>`;
+      }
+      const W = 820, H = 260, pL = 56, pR = 50, pT = 26, pB = 38;
+      const cW = W - pL - pR, cH = H - pT - pB;
+      const vMin = Number(hist[0].bin_inicio || 0);
+      const vMax = Number(hist[hist.length - 1].bin_fin || vMin + 1);
+      const span = Math.max(1e-6, vMax - vMin);
+      const maxFreq = Math.max(1, ...hist.map(b => Number(b.frecuencia || 0)));
+      const xOf = v => pL + ((v - vMin) / span) * cW;
+      const bw = Math.max(4, cW / hist.length - 2);
+      const bars = hist.map((b, i) => {
+        const cx = pL + (i + 0.5) * (cW / hist.length);
+        const bh = (Number(b.frecuencia || 0) / maxFreq) * cH;
+        const lbl = isEur ? `${_riskFmtEur(b.bin_inicio)}–${_riskFmtEur(b.bin_fin)}` : `${_riskFmtNum(b.bin_inicio, 1)}–${_riskFmtNum(b.bin_fin, 1)} d`;
+        return `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(pT + cH - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="#0ea5e9" opacity="0.72"><title>${escapeHtml(lbl)}: ${b.frecuencia} (${_riskFmtNum(b.porcentaje, 1)}% | acum. ${_riskFmtNum(b.acumulado_pct, 1)}%)</title></rect>`;
+      }).join("");
+      const pts = hist.map((b, i) => {
+        const cx = pL + (i + 0.5) * (cW / hist.length);
+        const y = pT + cH - (Number(b.acumulado_pct || 0) / 100) * cH;
+        return `${cx.toFixed(1)},${y.toFixed(1)}`;
+      }).join(" ");
+      const grid = [0, 0.5, 1].map(f => {
+        const y = pT + cH - f * cH;
+        return `<line x1="${pL}" y1="${y.toFixed(1)}" x2="${W - pR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.22)" />` +
+          `<text x="${W - pR + 6}" y="${(y + 3).toFixed(1)}" fill="#10b981" font-size="10">${Math.round(f * 100)}%</text>`;
+      }).join("");
+      const vLines = (markers || []).map(mk => {
+        const x = Math.min(W - pR, Math.max(pL, xOf(Number(mk.val || 0))));
+        return `<line x1="${x.toFixed(1)}" y1="${pT}" x2="${x.toFixed(1)}" y2="${pT + cH}" stroke="${mk.color}" stroke-width="2" stroke-dasharray="4,3" />` +
+          `<text x="${x.toFixed(1)}" y="${pT - 6}" text-anchor="middle" fill="${mk.color}" font-size="10" font-weight="700">${escapeHtml(mk.label)}</text>`;
+      }).join("");
+      const xTicks = [0, 0.25, 0.5, 0.75, 1].map(f => {
+        const v = vMin + f * span;
+        const x = pL + f * cW;
+        const txt = isEur ? _riskFmtEur(v) : `${_riskFmtNum(v, 0)}d`;
+        return `<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="#94a3b8" font-size="10">${escapeHtml(txt)}</text>`;
+      }).join("");
+      return `<div style="font-size:0.78rem;color:var(--muted);margin-bottom:4px;">${escapeHtml(title)}</div>` +
+        `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;">${grid}${bars}<polyline fill="none" stroke="#10b981" stroke-width="2.4" points="${pts}" />${vLines}${xTicks}</svg>`;
+    }
+
+    function _renderRiskTornadoSvg(items, corrKey, swingKey, title, isEur) {
+      const top = (items || []).slice(0, 10);
+      if (!top.length) {
+        return `<div style="padding:14px;text-align:center;color:var(--muted);font-size:0.8rem;">Sin impulsores estocásticos para ${escapeHtml(title)}.</div>`;
+      }
+      const rowH = 22, pL = 190, pR = 130, pT = 26, pB = 14;
+      const W = 820, H = pT + pB + top.length * rowH;
+      const cW = W - pL - pR;
+      const midX = pL + cW * 0.12;
+      const barMaxW = cW * 0.88;
+      const maxAbs = Math.max(0.1, ...top.map(it => Math.abs(Number(it[corrKey] || 0))));
+      const rows = top.map((it, idx) => {
+        const r = Number(it[corrKey] || 0);
+        const y = pT + idx * rowH;
+        const bw = (Math.abs(r) / maxAbs) * barMaxW;
+        const col = r >= 0 ? "#f59e0b" : "#38bdf8";
+        const bx = r >= 0 ? midX : Math.max(pL, midX - Math.min(bw, midX - pL));
+        const sw = Number(it[swingKey] || 0);
+        const swTxt = isEur ? _riskFmtEur(sw) : `${_riskFmtNum(sw, 1)} d`;
+        const shortNm = (it.codigo_elemento + " " + (it.nombre_tarea || "")).slice(0, 28);
+        return `<text x="${pL - 6}" y="${y + 15}" text-anchor="end" fill="#e2e8f0" font-size="10">${escapeHtml(shortNm)}</text>` +
+          `<rect x="${bx.toFixed(1)}" y="${y + 4}" width="${Math.max(2, bw).toFixed(1)}" height="14" rx="2" fill="${col}" opacity="0.88"><title>${escapeHtml(it.codigo_elemento)}: ρ=${_riskFmtNum(r, 3)} | CI=${_riskFmtNum(it.indice_criticidad_pct, 1)}% | Swing=${escapeHtml(swTxt)}</title></rect>` +
+          `<text x="${(W - pR + 6).toFixed(1)}" y="${y + 15}" fill="#cbd5e1" font-size="10">ρ=${_riskFmtNum(r, 2)} · ${escapeHtml(swTxt)}</text>`;
+      }).join("");
+      return `<div style="font-size:0.78rem;font-weight:700;color:var(--text);margin:6px 0 2px;">${escapeHtml(title)}</div>` +
+        `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;"><line x1="${midX.toFixed(1)}" y1="${pT}" x2="${midX.toFixed(1)}" y2="${H - pB}" stroke="rgba(148,163,184,0.45)" />${rows}</svg>`;
+    }
+
+    function renderRiskChart() {
+      const box = document.getElementById("riskChartBox");
+      if (!_riskLastData) {
+        box.innerHTML = "";
+        return;
+      }
+      const p = _riskLastData.plazo || {};
+      const c = _riskLastData.coste || {};
+      if (_riskChartMode === "coste") {
+        box.innerHTML = _renderRiskHistSvg(
+          c.histograma || [],
+          [
+            { val: c.bac_determinista_eur, label: "BAC", color: "#94a3b8" },
+            { val: c.p50_eur, label: "P50", color: "#38bdf8" },
+            { val: c.p80_eur, label: "P80", color: "#f59e0b" },
+            { val: c.p90_eur, label: "P90", color: "#ef4444" },
+          ],
+          "Distribución de Coste Total (EUR) y Curva S Acumulada",
+          true
+        );
+      } else if (_riskChartMode === "tornado") {
+        box.innerHTML =
+          _renderRiskTornadoSvg(_riskLastData.tornado_plazo || [], "correlacion_plazo", "impacto_swing_dias", "Tornado de Sensibilidad — Plazo (Spearman ρ y swing P10–P90)", false) +
+          _renderRiskTornadoSvg(_riskLastData.tornado_coste || [], "correlacion_coste", "impacto_swing_eur", "Tornado de Sensibilidad — Coste (Spearman ρ y swing P10–P90)", true);
+      } else {
+        box.innerHTML = _renderRiskHistSvg(
+          p.histograma || [],
+          [
+            { val: p.determinista_dias, label: "Det.", color: "#94a3b8" },
+            { val: p.p50_dias, label: "P50", color: "#38bdf8" },
+            { val: p.p80_dias, label: "P80", color: "#f59e0b" },
+            { val: p.p90_dias, label: "P90", color: "#ef4444" },
+          ],
+          "Distribución de Plazo Total (días laborables) y Curva S Acumulada",
+          false
+        );
+      }
+    }
+
+    function exportRiskCsv() {
+      if (!_riskLastData || !(_riskLastData.elementos_riesgo || []).length) {
+        setPropStatus("Ejecuta primero la simulación Monte Carlo para exportar el CSV.", "warn");
+        return;
+      }
+      const sep = ";";
+      const header = ["Codigo", "Nombre", "Capitulo", "Lote", "Dur_Base_d", "Opt_d", "ML_d", "Pes_d", "Media_PERT_d", "BAC_EUR", "LOE", "Critica_Det", "CI_Pct", "Spearman_Plazo", "Spearman_Coste", "SSI", "Swing_d", "Swing_EUR", "Amenaza_Subcritica"];
+      const lines = [header.join(sep)];
+      const q = v => `"${String(v === undefined || v === null ? "" : v).replace(/"/g, '""')}"`;
+      (_riskLastData.elementos_riesgo || []).forEach(e => {
+        lines.push([
+          q(e.codigo_elemento), q(e.nombre_tarea), q(e.capitulo), q(e.lote),
+          e.duracion_base_dias, e.optimista_dias, e.mas_probable_dias, e.pesimista_dias, e.media_pert_dias,
+          e.bac_eur, e.es_hamaca_loe ? 1 : 0, e.critica_determinista ? 1 : 0,
+          e.indice_criticidad_pct, e.correlacion_plazo, e.correlacion_coste,
+          e.indice_sensibilidad_ssi, e.impacto_swing_dias, e.impacto_swing_eur,
+          e.amenaza_subcritica ? 1 : 0
+        ].join(sep));
+      });
+      const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${_riskLastData.propuesta_id || "propuesta"}_riesgo_montecarlo.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
     }
 
     /* === Edición Directa en Mini-Gantt CPM === */
@@ -7931,6 +8437,65 @@ def create_inspector_app(
         code = 200 if out.get("status") == "ok" else (404 if out.get("error_code") == "proposal_not_found" else 400)
         return JSONResponse(out, status_code=code)
 
+    async def api_list_risk_profiles(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "perfiles": list_risk_profiles(),
+                "default": default_riesgo_config(),
+            }
+        )
+
+    async def api_configure_risk(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"status": "error", "message": "JSON inválido."}, status_code=400)
+        propuesta_id = str(body.get("propuesta_id") or "").strip() or None
+        riesgo_cfg = body.get("riesgo_config")
+        store = mcp_server.get_proposal_store()
+        try:
+            out = await asyncio.to_thread(
+                store.configurar_riesgo,
+                propuesta_id=propuesta_id,
+                riesgo_config=riesgo_cfg,
+            )
+        except Exception as exc:
+            logger.exception("Error configurando riesgo Monte Carlo")
+            return JSONResponse(
+                {"status": "error", "message": format_exception_message(exc)},
+                status_code=500,
+            )
+        code = 200 if out.get("status") == "ok" else (404 if out.get("error_code") == "proposal_not_found" else 400)
+        return JSONResponse(out, status_code=code)
+
+    async def api_simulate_risk(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"status": "error", "message": "JSON inválido."}, status_code=400)
+        propuesta_id = str(body.get("propuesta_id") or "").strip() or None
+        riesgo_ov = body.get("riesgo_config")
+        fecha_inicio = str(body.get("fecha_inicio") or "").strip() or None
+        persistir = bool(body.get("persistir", True))
+        store = mcp_server.get_proposal_store()
+        try:
+            out = await asyncio.to_thread(
+                store.simular_riesgo_propuesta,
+                propuesta_id=propuesta_id,
+                config_override=riesgo_ov if isinstance(riesgo_ov, dict) else None,
+                fecha_inicio=fecha_inicio,
+                persistir=persistir,
+            )
+        except Exception as exc:
+            logger.exception("Error ejecutando simulación Monte Carlo")
+            return JSONResponse(
+                {"status": "error", "message": format_exception_message(exc)},
+                status_code=500,
+            )
+        code = 200 if out.get("status") == "ok" else (404 if out.get("error_code") == "proposal_not_found" else 400)
+        return JSONResponse(out, status_code=code)
+
     def _inspect_uploaded_excel_sync(saved_path: Path) -> dict[str, Any]:
         eng = ExcelCalculationEngine(saved_path)
         hojas_info: list[dict[str, Any]] = []
@@ -8333,6 +8898,9 @@ def create_inspector_app(
         Route("/api/bancos/importar", endpoint=api_import_bank, methods=["POST"]),
         Route("/api/propuesta/banco", endpoint=api_apply_proposal_bank, methods=["POST"]),
         Route("/api/propuesta/zonificar", endpoint=api_zone_proposal, methods=["POST"]),
+        Route("/api/propuesta/riesgo/perfiles", endpoint=api_list_risk_profiles, methods=["GET"]),
+        Route("/api/propuesta/riesgo/configurar", endpoint=api_configure_risk, methods=["POST"]),
+        Route("/api/propuesta/riesgo/simular", endpoint=api_simulate_risk, methods=["POST"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),
         Route("/api/call-tool", endpoint=api_call_tool, methods=["POST"]),
         Route("/api/read-resource", endpoint=api_read_resource, methods=["POST"]),

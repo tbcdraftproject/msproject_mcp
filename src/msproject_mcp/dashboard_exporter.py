@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from msproject_mcp.proposal_store import _compute_monthly_s_curve, _is_pure_loe_element
 from msproject_mcp.resource_planner import build_proposal_resource_plan
+from msproject_mcp.risk_simulator import simulate_proposal_monte_carlo
 from msproject_mcp.work_calendar import summarize_calendar_window
 
 if TYPE_CHECKING:
@@ -181,6 +182,28 @@ def export_proposal_dashboard_html(
     except Exception:
         pass
 
+    # Simulación Monte Carlo (reutilizar caché si coincide versión y fecha de inicio)
+    riesgo_mc: dict[str, Any] | None = None
+    try:
+        cached_mc = prop.get("ultima_simulacion_riesgo")
+        if (
+            isinstance(cached_mc, dict)
+            and cached_mc.get("status") == "ok"
+            and int(cached_mc.get("version") or -1) == version
+            and cached_mc.get("fecha_inicio_laboral") == cal_win["fecha_inicio_laboral"]
+        ):
+            riesgo_mc = cached_mc
+        else:
+            mc_res = simulate_proposal_monte_carlo(
+                prop,
+                config_override={"iteraciones": 1000},
+                fecha_inicio=eff_start,
+            )
+            if mc_res.get("status") == "ok":
+                riesgo_mc = mc_res
+    except Exception:
+        riesgo_mc = None
+
     # Comparativa What-If opcional
     comparison_payload: dict[str, Any] | None = None
     if comparar_con_id and str(comparar_con_id).strip():
@@ -216,6 +239,7 @@ def export_proposal_dashboard_html(
         "dcma_score": round(dcma_score, 1),
         "dcma_grade": dcma_grade,
         "dcma_indicadores": dcma_inds,
+        "riesgo_mc": riesgo_mc,
         "comparativa": comparison_payload,
     }
 
@@ -518,6 +542,34 @@ def export_proposal_dashboard_html(
             </tr>
           </thead>
           <tbody id="sCurveBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" id="riskMcSection">
+      <div class="panel-head">
+        <h2>Riesgo de Plazo y Coste — Monte Carlo / Beta-PERT (P50 / P80 / P90 y Tornado)</h2>
+        <span id="riskMcSub" class="muted"></span>
+      </div>
+      <div id="riskMcKpis" class="kpi-grid" style="margin-bottom:12px;"></div>
+      <div class="two-col">
+        <div class="chart-wrap" id="riskMcHistChart"></div>
+        <div class="chart-wrap" id="riskMcTornadoChart"></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Código</th>
+              <th>Actividad</th>
+              <th class="num">Opt / ML / Pes (d)</th>
+              <th class="num">CI %</th>
+              <th class="num">Spearman ρ Plazo</th>
+              <th class="num">Spearman ρ Coste</th>
+              <th class="num">Swing (d / €)</th>
+            </tr>
+          </thead>
+          <tbody id="riskMcBody"></tbody>
         </table>
       </div>
     </section>
@@ -884,11 +936,117 @@ def export_proposal_dashboard_html(
         : '<span class="muted">Sin festivos descontados en este calendario (L-V 8h estándar).</span>';
     }}
 
+    function renderRiskMc() {{
+      const mc = DATA.riesgo_mc;
+      const sec = document.getElementById("riskMcSection");
+      if (!sec) return;
+      if (!mc || mc.status !== "ok") {{
+        sec.style.display = "none";
+        return;
+      }}
+      const p = mc.plazo || {{}};
+      const c = mc.coste || {{}};
+      const j = mc.acoplamiento_jcl || {{}};
+      const cfgMc = mc.config_aplicada || {{}};
+      const amz = mc.amenazas_subcriticas || [];
+      document.getElementById("riskMcSub").textContent =
+        (cfgMc.iteraciones || 0) + " iter. · " + String(cfgMc.distribucion || "pert").toUpperCase() +
+        " · Perfil " + (cfgMc.perfil_incertidumbre || "medio") + " · ρ(T,C)=" + fmtNum(j.correlacion_plazo_coste || 0, 2);
+
+      const kpis = [
+        {{ lbl: "Plazo Det. → P50", val: fmtNum(p.p50_dias, 1) + " d", sub: "Det: " + fmtNum(p.determinista_dias, 1) + " d · " + (p.fecha_fin_p50 || "—") }},
+        {{ lbl: "Plazo P80 / P90", val: fmtNum(p.p80_dias, 1) + " / " + fmtNum(p.p90_dias, 1) + " d", sub: "P80: " + (p.fecha_fin_p80 || "—") + " (" + (p.contingencia_p80_dias >= 0 ? "+" : "") + fmtNum(p.contingencia_p80_dias, 1) + " d)" }},
+        {{ lbl: "Coste P80 (Contingencia)", val: fmtEur(c.p80_eur), sub: (c.contingencia_p80_pct >= 0 ? "+" : "") + fmtNum(c.contingencia_p80_pct, 1) + "% sobre BAC (" + fmtEur(c.contingencia_p80_eur) + ")" }},
+        {{ lbl: "Coste P90 / Prob. BAC", val: fmtEur(c.p90_eur), sub: "Prob. cumplir BAC: " + fmtNum(c.probabilidad_cumplir_bac_pct, 1) + "%" }},
+        {{ lbl: "Confianza Conjunta JCL", val: "P80: " + fmtNum(j.probabilidad_conjunta_p80_pct, 1) + "%", sub: "Det: " + fmtNum(j.probabilidad_conjunta_determinista_pct, 1) + "% · P50: " + fmtNum(j.probabilidad_conjunta_p50_pct, 1) + "%" }},
+        {{ lbl: "Amenazas Subcríticas", val: String(amz.length), sub: amz.length ? ("Top: " + amz[0].codigo_elemento + " (CI " + fmtNum(amz[0].indice_criticidad_pct, 0) + "%)") : "Sin merge bias ≥20%" }},
+      ];
+      document.getElementById("riskMcKpis").innerHTML = kpis.map(k =>
+        '<div class="kpi-card"><div class="lbl">' + esc(k.lbl) + '</div><div class="val">' + esc(k.val) + '</div><div class="sub">' + esc(k.sub) + '</div></div>'
+      ).join("");
+
+      const hist = p.histograma || [];
+      if (hist.length) {{
+        const W = 520, H = 220, pL = 36, pR = 42, pT = 24, pB = 30;
+        const cW = W - pL - pR, cH = H - pT - pB;
+        const vMin = Number(hist[0].bin_inicio || 0);
+        const vMax = Number(hist[hist.length - 1].bin_fin || vMin + 1);
+        const span = Math.max(1e-6, vMax - vMin);
+        const maxF = Math.max(1, ...hist.map(b => Number(b.frecuencia || 0)));
+        const xOf = v => pL + ((v - vMin) / span) * cW;
+        const bw = Math.max(3, cW / hist.length - 2);
+        const bars = hist.map((b, i) => {{
+          const cx = pL + (i + 0.5) * (cW / hist.length);
+          const bh = (Number(b.frecuencia || 0) / maxF) * cH;
+          return '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + (pT + cH - bh).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="#0ea5e9" opacity="0.72"><title>' + fmtNum(b.bin_inicio, 1) + '–' + fmtNum(b.bin_fin, 1) + ' d: ' + b.frecuencia + ' (' + fmtNum(b.acumulado_pct, 1) + '%)</title></rect>';
+        }}).join("");
+        const pts = hist.map((b, i) => {{
+          const cx = pL + (i + 0.5) * (cW / hist.length);
+          const y = pT + cH - (Number(b.acumulado_pct || 0) / 100) * cH;
+          return cx.toFixed(1) + "," + y.toFixed(1);
+        }}).join(" ");
+        const marks = [
+          {{ v: p.determinista_dias, l: "Det", c: "#94a3b8" }},
+          {{ v: p.p50_dias, l: "P50", c: "#38bdf8" }},
+          {{ v: p.p80_dias, l: "P80", c: "#f59e0b" }},
+          {{ v: p.p90_dias, l: "P90", c: "#ef4444" }},
+        ].map(m => {{
+          const x = Math.min(W - pR, Math.max(pL, xOf(Number(m.v || 0))));
+          return '<line x1="' + x.toFixed(1) + '" y1="' + pT + '" x2="' + x.toFixed(1) + '" y2="' + (pT + cH) + '" stroke="' + m.c + '" stroke-width="1.8" stroke-dasharray="4,3" />' +
+            '<text x="' + x.toFixed(1) + '" y="' + (pT - 6) + '" text-anchor="middle" fill="' + m.c + '" font-size="10" font-weight="700">' + m.l + '</text>';
+        }}).join("");
+        const grid = [0, 0.5, 1].map(f => {{
+          const y = pT + cH - f * cH;
+          return '<line x1="' + pL + '" y1="' + y.toFixed(1) + '" x2="' + (W - pR) + '" y2="' + y.toFixed(1) + '" stroke="rgba(148,163,184,0.2)" />' +
+            '<text x="' + (W - pR + 5) + '" y="' + (y + 3).toFixed(1) + '" fill="#10b981" font-size="9">' + Math.round(f * 100) + '%</text>';
+        }}).join("");
+        const xTicks = [0, 0.5, 1].map(f => {{
+          const v = vMin + f * span;
+          return '<text x="' + (pL + f * cW).toFixed(1) + '" y="' + (H - 9) + '" text-anchor="middle" fill="#94a3b8" font-size="10">' + fmtNum(v, 0) + ' d</text>';
+        }}).join("");
+        document.getElementById("riskMcHistChart").innerHTML =
+          '<div class="muted" style="margin-bottom:4px;">Curva S de Probabilidad e Histograma de Plazo</div>' +
+          '<svg viewBox="0 0 ' + W + ' ' + H + '">' + grid + bars + '<polyline fill="none" stroke="#10b981" stroke-width="2.2" points="' + pts + '" />' + marks + xTicks + '</svg>';
+      }} else {{
+        document.getElementById("riskMcHistChart").innerHTML = '<div class="muted" style="text-align:center;">Sin histograma disponible.</div>';
+      }}
+
+      const torn = (mc.tornado_plazo || []).slice(0, 8);
+      if (torn.length) {{
+        const rowH = 22, pL = 155, pR = 92, pT = 16, pB = 10;
+        const W = 520, H = pT + pB + torn.length * rowH;
+        const cW = W - pL - pR;
+        const maxAbs = Math.max(0.1, ...torn.map(t => Math.abs(Number(t.correlacion_plazo || 0))));
+        const rowsSvg = torn.map((t, idx) => {{
+          const r = Number(t.correlacion_plazo || 0);
+          const y = pT + idx * rowH;
+          const bw = Math.max(2, (Math.abs(r) / maxAbs) * cW);
+          const nm = (t.codigo_elemento + " " + (t.nombre_tarea || "")).slice(0, 22);
+          return '<text x="' + (pL - 6) + '" y="' + (y + 14) + '" text-anchor="end" fill="#cbd5e1" font-size="10">' + esc(nm) + '</text>' +
+            '<rect x="' + pL + '" y="' + (y + 4) + '" width="' + bw.toFixed(1) + '" height="13" rx="2" fill="' + (r >= 0 ? "#f59e0b" : "#38bdf8") + '" opacity="0.88"><title>' + esc(t.codigo_elemento) + ': ρ=' + fmtNum(r, 3) + ' · Swing ' + fmtNum(t.impacto_swing_dias, 1) + ' d</title></rect>' +
+            '<text x="' + (W - pR + 6) + '" y="' + (y + 14) + '" fill="#94a3b8" font-size="10">ρ=' + fmtNum(r, 2) + ' · ' + fmtNum(t.impacto_swing_dias, 1) + ' d</text>';
+        }}).join("");
+        document.getElementById("riskMcTornadoChart").innerHTML =
+          '<div class="muted" style="margin-bottom:4px;">Tornado de Sensibilidad Top-8 (Spearman ρ Plazo)</div>' +
+          '<svg viewBox="0 0 ' + W + ' ' + H + '">' + rowsSvg + '</svg>';
+      }} else {{
+        document.getElementById("riskMcTornadoChart").innerHTML = '<div class="muted" style="text-align:center;">Sin impulsores estocásticos.</div>';
+      }}
+
+      document.getElementById("riskMcBody").innerHTML = torn.map(t =>
+        '<tr><td><code>' + esc(t.codigo_elemento) + '</code></td><td>' + esc(t.nombre_tarea) +
+        '</td><td class="num">' + fmtNum(t.optimista_dias, 1) + ' / ' + fmtNum(t.mas_probable_dias, 1) + ' / ' + fmtNum(t.pesimista_dias, 1) +
+        '</td><td class="num">' + fmtNum(t.indice_criticidad_pct, 1) + '%</td><td class="num">' + fmtNum(t.correlacion_plazo, 2) +
+        '</td><td class="num">' + fmtNum(t.correlacion_coste, 2) + '</td><td class="num">' + fmtNum(t.impacto_swing_dias, 1) + ' d / ' + fmtEur(t.impacto_swing_eur) + '</td></tr>'
+      ).join("") || '<tr><td colspan="7" class="muted" style="text-align:center;">Sin datos de sensibilidad.</td></tr>';
+    }}
+
     renderKpis();
     renderComparison();
     populateChapterFilter();
     renderGantt();
     renderSCurve();
+    renderRiskMc();
     renderTables();
   </script>
 </body>
