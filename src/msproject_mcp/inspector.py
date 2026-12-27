@@ -61,8 +61,17 @@ from msproject_mcp.gemini_client import (
     MSProjectGeminiOrchestrator,
     _is_model_not_found,
     create_in_process_mcp_session,
+    create_llm_orchestrator,
     format_exception_message,
     resolve_thinking_config,
+)
+from msproject_mcp.llm_providers import (
+    PROVIDER_SPECS,
+    detect_provider,
+    discover_ollama_models,
+    invoke_http_json_completion,
+    normalize_provider_id,
+    parse_custom_models,
 )
 
 try:
@@ -522,19 +531,53 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       border-bottom: 1px solid #1e40af;
       padding: 10px 18px;
       display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 0.85rem;
+    }
+    .config-banner.hidden { display: none; }
+    .config-banner-top {
+      display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
       flex-wrap: wrap;
-      font-size: 0.86rem;
     }
-    .config-banner.hidden { display: none; }
     .config-form {
       display: flex;
       align-items: center;
       gap: 8px;
       flex-wrap: wrap;
     }
+    .config-form select,
+    .config-form input {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 0.82rem;
+    }
+    .config-providers-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 0.76rem;
+    }
+    .prov-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+    .prov-pill.ok { border-color: #16a34a; color: #bbf7d0; background: #052e16; }
+    .prov-pill.active { box-shadow: 0 0 0 1px var(--accent); }
     .suggestions {
       padding: 10px 18px;
       border-bottom: 1px solid var(--border);
@@ -1562,18 +1605,37 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="header-right">
-      <select id="modelSelect" title="Modelo Gemini">
-        <option value="gemini-3.6-flash">gemini-3.6-flash</option>
-        <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
-        <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+      <select id="modelSelect" title="Modelo LLM (Gemini, OpenAI/ChatGPT, Claude u Ollama)" onchange="onModelSelectionChange()">
+        <optgroup label="Google Gemini">
+          <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+          <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+          <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+          <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+        </optgroup>
+        <optgroup label="OpenAI (ChatGPT)">
+          <option value="gpt-4.1">gpt-4.1</option>
+          <option value="gpt-4.1-mini">gpt-4.1-mini</option>
+          <option value="gpt-4o">gpt-4o</option>
+          <option value="o4-mini">o4-mini</option>
+        </optgroup>
+        <optgroup label="Anthropic (Claude)">
+          <option value="claude-sonnet-4-5">claude-sonnet-4-5</option>
+          <option value="claude-haiku-4-5">claude-haiku-4-5</option>
+          <option value="claude-3-7-sonnet-latest">claude-3-7-sonnet-latest</option>
+          <option value="claude-3-5-sonnet-latest">claude-3-5-sonnet-latest</option>
+        </optgroup>
+        <optgroup label="Ollama (Local)">
+          <option value="ollama:qwen2.5:14b">ollama:qwen2.5:14b</option>
+          <option value="ollama:llama3.3">ollama:llama3.3</option>
+          <option value="ollama:mistral-small">ollama:mistral-small</option>
+        </optgroup>
       </select>
-      <span id="keyStatusBadge" class="badge warn">Clave Gemini: verificando...</span>
-      <label class="verbose-toggle" title="Muestra en tiempo real lo que Gemini está pensando, esperando y ejecutando en MCP">
+      <span id="keyStatusBadge" class="badge warn">LLM: verificando...</span>
+      <label class="verbose-toggle" title="Muestra en tiempo real lo que el LLM está pensando, esperando y ejecutando en MCP">
         <input type="checkbox" id="verboseToggle" checked />
         <span>🔊 Verborrear LLM</span>
       </label>
-      <button id="diagHeaderBtn" class="secondary" onclick="openDiagnosticsModal()" title="Comprobar conexión COM con MS Project, clave Gemini, Excel y .bc3">🩺 Diagnóstico</button>
+      <button id="diagHeaderBtn" class="secondary" onclick="openDiagnosticsModal()" title="Comprobar conexión COM con MS Project, claves IA, Excel y .bc3">🩺 Diagnóstico</button>
       <button class="secondary" onclick="toggleConfigBanner()">🔑 Clave API</button>
       <button class="secondary" onclick="resetChat()">Nueva conversación</button>
       <span id="serverBadge" class="badge">MCP: conectando...</span>
@@ -1582,12 +1644,24 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
 
   <section id="chatView">
     <div id="configBanner" class="config-banner hidden">
-      <div>
-        <strong>Configura tu clave de Google Gemini</strong> (se guardará en <code>.env</code> para futuras sesiones; consíguela gratis en <code>aistudio.google.com/apikey</code>).
+      <div class="config-banner-top">
+        <div id="apiProviderHelp">
+          <strong>Configura tus proveedores LLM</strong> (se guardará en <code>.env</code> solo en tu PC). Consigue clave Gemini en <code>aistudio.google.com/apikey</code>.
+        </div>
+        <div id="configProvidersRow" class="config-providers-row"></div>
       </div>
       <div class="config-form">
-        <input id="apiKeyInput" type="password" placeholder="Pega aquí tu clave AIza..." size="34" />
-        <button class="primary" onclick="saveApiKey()">Guardar en .env</button>
+        <select id="apiProviderSelect" onchange="onApiProviderChange()" title="Proveedor LLM a configurar">
+          <option value="gemini">Google Gemini</option>
+          <option value="openai">OpenAI (ChatGPT)</option>
+          <option value="anthropic">Anthropic (Claude)</option>
+          <option value="ollama">Ollama (Local)</option>
+        </select>
+        <input id="apiKeyInput" type="password" placeholder="Pega aquí tu clave AIza..." size="30" />
+        <input id="apiBaseUrlInput" type="text" placeholder="URL base opcional" size="26" style="display:none;" title="Endpoint compatible (ej: http://127.0.0.1:11434/v1 o proxy corporativo)" />
+        <input id="apiCustomModelInput" type="text" placeholder="Modelo extra opcional (ej: gpt-5)" size="24" title="Añade un modelo personalizado al selector" />
+        <button id="detectOllamaBtn" class="secondary" type="button" onclick="detectOllamaModels()" style="display:none;" title="Detectar modelos instalados en Ollama local">🔍 Detectar Ollama</button>
+        <button class="primary" type="button" onclick="saveApiKey()">Guardar en .env</button>
       </div>
     </div>
 
@@ -2289,29 +2363,218 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       else banner.classList.toggle("hidden");
     }
 
-    async function loadConfig() {
+    let llmConfigState = {
+      providers: {},
+      custom_models: [],
+      default_model: "gemini-3.6-flash",
+      ollama_discovered: [],
+    };
+
+    function providerIdForModel(modelName) {
+      const raw = String(modelName || "").trim();
+      const lower = raw.toLowerCase();
+      if (lower.startsWith("ollama:")) return "ollama";
+      if (lower.startsWith("claude:") || lower.startsWith("anthropic:") || lower.startsWith("claude-")) return "anthropic";
+      if (lower.startsWith("openai:") || lower.startsWith("gpt-") || lower.startsWith("chatgpt-") || /^o[134](?:[-_]|$)/i.test(raw)) return "openai";
+      if (lower.startsWith("gemini:") || lower.startsWith("gemini-") || lower.startsWith("models/gemini-")) return "gemini";
+      return "gemini";
+    }
+
+    function providerLabelForModel(modelName) {
+      const pid = providerIdForModel(modelName);
+      if (pid === "openai") return "OpenAI";
+      if (pid === "anthropic") return "Claude";
+      if (pid === "ollama") return "Ollama";
+      return "Gemini";
+    }
+
+    function renderModelSelectOptions(selectedModel) {
+      const sel = document.getElementById("modelSelect");
+      if (!sel) return;
+      const prev = selectedModel || sel.value || llmConfigState.default_model || "gemini-3.6-flash";
+      sel.innerHTML = "";
+      const providers = llmConfigState.providers || {};
+      const order = ["gemini", "openai", "anthropic", "ollama"];
+      const seen = new Set();
+      for (const pid of order) {
+        const spec = providers[pid];
+        if (!spec) continue;
+        const models = Array.isArray(spec.models) ? spec.models.slice() : [];
+        if (pid === "ollama" && Array.isArray(llmConfigState.ollama_discovered)) {
+          for (const om of llmConfigState.ollama_discovered) {
+            if (!models.includes(om)) models.push(om);
+          }
+        }
+        if (!models.length) continue;
+        const grp = document.createElement("optgroup");
+        grp.label = spec.label || pid;
+        for (const m of models) {
+          if (seen.has(m)) continue;
+          seen.add(m);
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          if (m === prev) opt.selected = true;
+          grp.appendChild(opt);
+        }
+        sel.appendChild(grp);
+      }
+      const customs = Array.isArray(llmConfigState.custom_models) ? llmConfigState.custom_models : [];
+      const extraCustoms = customs.filter(m => !seen.has(m));
+      if (extraCustoms.length) {
+        const grp = document.createElement("optgroup");
+        grp.label = "Modelos personalizados";
+        for (const m of extraCustoms) {
+          seen.add(m);
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          if (m === prev) opt.selected = true;
+          grp.appendChild(opt);
+        }
+        sel.appendChild(grp);
+      }
+      if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+        sel.value = prev;
+      }
+    }
+
+    function renderConfigProvidersRow() {
+      const row = document.getElementById("configProvidersRow");
+      if (!row) return;
+      const activePid = document.getElementById("apiProviderSelect") ? document.getElementById("apiProviderSelect").value : "gemini";
+      const providers = llmConfigState.providers || {};
+      const order = ["gemini", "openai", "anthropic", "ollama"];
+      row.innerHTML = "";
+      for (const pid of order) {
+        const p = providers[pid];
+        if (!p) continue;
+        const pill = document.createElement("button");
+        pill.type = "button";
+        const ok = pid === "ollama" ? true : Boolean(p.has_api_key);
+        pill.className = "prov-pill" + (ok ? " ok" : "") + (pid === activePid ? " active" : "");
+        const lbl = providerLabelForModel(pid === "anthropic" ? "claude-" : (pid === "openai" ? "gpt-" : (pid === "ollama" ? "ollama:" : "gemini-")));
+        pill.textContent = pid === "ollama" ? "Ollama: local" : (p.has_api_key ? `${lbl}: OK` : `${lbl}: sin clave`);
+        pill.onclick = () => {
+          const ps = document.getElementById("apiProviderSelect");
+          if (ps) {
+            ps.value = pid;
+            onApiProviderChange();
+          }
+        };
+        row.appendChild(pill);
+      }
+    }
+
+    function updateKeyStatusBadge() {
+      const badge = document.getElementById("keyStatusBadge");
+      const sel = document.getElementById("modelSelect");
+      if (!badge || !sel) return;
+      const pid = providerIdForModel(sel.value);
+      const spec = (llmConfigState.providers || {})[pid] || {};
+      const shortName = providerLabelForModel(sel.value);
+      if (pid === "ollama") {
+        badge.className = "badge ok";
+        badge.textContent = "Ollama local";
+        return;
+      }
+      if (spec.has_api_key) {
+        badge.className = "badge ok";
+        badge.textContent = `${shortName} lista (${spec.masked_key || "****"})`;
+      } else {
+        badge.className = "badge warn";
+        badge.textContent = `Falta clave ${shortName}`;
+      }
+    }
+
+    function onModelSelectionChange() {
+      updateKeyStatusBadge();
+      const sel = document.getElementById("modelSelect");
+      const pid = sel ? providerIdForModel(sel.value) : "gemini";
+      const ps = document.getElementById("apiProviderSelect");
+      if (ps) {
+        ps.value = pid;
+        onApiProviderChange();
+      }
+    }
+
+    function onApiProviderChange() {
+      const ps = document.getElementById("apiProviderSelect");
+      const keyInput = document.getElementById("apiKeyInput");
+      const baseInput = document.getElementById("apiBaseUrlInput");
+      const helpEl = document.getElementById("apiProviderHelp");
+      const detectBtn = document.getElementById("detectOllamaBtn");
+      const customInput = document.getElementById("apiCustomModelInput");
+      if (!ps) return;
+      const pid = ps.value || "gemini";
+      const spec = (llmConfigState.providers || {})[pid] || {};
+      if (keyInput) {
+        keyInput.placeholder = spec.placeholder || "Pega tu clave API...";
+        keyInput.style.display = pid === "ollama" && !spec.has_api_key ? "" : "";
+        keyInput.title = pid === "ollama" ? "Opcional: solo si tu servidor Ollama exige Bearer token" : `Clave ${spec.env_key || ""}`;
+      }
+      if (baseInput) {
+        const showBase = pid !== "gemini";
+        baseInput.style.display = showBase ? "" : "none";
+        baseInput.value = spec.base_url || "";
+        baseInput.placeholder = pid === "ollama" ? "http://127.0.0.1:11434/v1" : (pid === "openai" ? "https://api.openai.com/v1" : "https://api.anthropic.com/v1");
+      }
+      if (detectBtn) {
+        detectBtn.style.display = pid === "ollama" ? "" : "none";
+      }
+      if (customInput) {
+        customInput.placeholder = pid === "ollama" ? "Modelo extra (ej: ollama:deepseek-r1:14b)" : (pid === "openai" ? "Modelo extra (ej: gpt-5)" : (pid === "anthropic" ? "Modelo extra (ej: claude-opus-4-1)" : "Modelo extra (ej: gemini-3.8-flash)"));
+      }
+      if (helpEl) {
+        const helpUrl = spec.help_url || "";
+        const envKey = spec.env_key || "";
+        const statusTxt = spec.has_api_key ? ` · activa (${escapeHtml(spec.masked_key || "****")})` : "";
+        if (pid === "ollama") {
+          helpEl.innerHTML = `<strong>Ollama (Local)</strong>${statusTxt}: sin clave API obligatoria. Inicia <code>ollama serve</code> y pulsa <code>Detectar Ollama</code>.`;
+        } else {
+          helpEl.innerHTML = `<strong>Configura ${escapeHtml(spec.label || pid)}</strong> (<code>${escapeHtml(envKey)}</code>${statusTxt}) en <code>.env</code> solo en tu PC. Consíguela en <code>${escapeHtml(helpUrl)}</code>.`;
+        }
+      }
+      renderConfigProvidersRow();
+    }
+
+    async function detectOllamaModels() {
+      const baseInput = document.getElementById("apiBaseUrlInput");
+      const baseVal = baseInput ? baseInput.value.trim() : "";
+      const qs = baseVal ? `?base_url=${encodeURIComponent(baseVal)}` : "";
+      try {
+        const res = await fetch(`/api/config/ollama-models${qs}`);
+        const data = await res.json();
+        if (data.status === "ok" && Array.isArray(data.models) && data.models.length > 0) {
+          llmConfigState.ollama_discovered = data.models;
+          renderModelSelectOptions(data.models[0]);
+          updateKeyStatusBadge();
+          appendMessage("assistant", `Ollama detectado: ${data.models.map(m => "`" + m + "`").join(", ")}.`, "Sistema");
+        } else {
+          appendMessage("assistant", "No se encontraron modelos descargados en Ollama. Ejecuta `ollama serve` y `ollama pull qwen2.5:14b`.", "Sistema");
+        }
+      } catch (err) {
+        appendMessage("error", `No se pudo consultar Ollama local: ${err}`, "Error");
+      }
+    }
+
+    async function loadConfig(preferredModel) {
       const badge = document.getElementById("keyStatusBadge");
       try {
         const res = await fetch("/api/config");
         const data = await res.json();
+        llmConfigState.providers = data.providers || {};
+        llmConfigState.custom_models = Array.isArray(data.custom_models) ? data.custom_models : [];
+        llmConfigState.default_model = data.default_model || "gemini-3.6-flash";
+        renderModelSelectOptions(preferredModel || data.default_model);
+        updateKeyStatusBadge();
         const sel = document.getElementById("modelSelect");
-        if (Array.isArray(data.models) && data.models.length > 0) {
-          sel.innerHTML = "";
-          for (const m of data.models) {
-            const opt = document.createElement("option");
-            opt.value = m;
-            opt.textContent = m;
-            if (m === data.default_model) opt.selected = true;
-            sel.appendChild(opt);
-          }
-        }
+        const ps = document.getElementById("apiProviderSelect");
+        if (ps && sel) ps.value = providerIdForModel(sel.value);
+        onApiProviderChange();
         if (data.has_api_key) {
-          badge.className = "badge ok";
-          badge.textContent = `Gemini lista (${data.masked_key || "****"})`;
           toggleConfigBanner(false);
         } else {
-          badge.className = "badge warn";
-          badge.textContent = "Falta clave Gemini";
           toggleConfigBanner(true);
         }
       } catch (err) {
@@ -2321,21 +2584,43 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
     }
 
     async function saveApiKey() {
+      const ps = document.getElementById("apiProviderSelect");
+      const pid = ps ? ps.value : "gemini";
       const input = document.getElementById("apiKeyInput");
-      const key = input.value.trim();
-      if (!key) return;
+      const baseInput = document.getElementById("apiBaseUrlInput");
+      const customInput = document.getElementById("apiCustomModelInput");
+      const key = input ? input.value.trim() : "";
+      const baseUrl = baseInput ? baseInput.value.trim() : "";
+      const customModel = customInput ? customInput.value.trim() : "";
+      if (pid !== "ollama" && !key && !customModel && !baseUrl) return;
       const res = await fetch("/api/config/api-key", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ api_key: key, persist: true }),
+        body: JSON.stringify({
+          provider: pid,
+          api_key: key,
+          base_url: baseUrl || undefined,
+          custom_model: customModel || undefined,
+          set_default: Boolean(customModel),
+          persist: true,
+        }),
       });
       const data = await res.json();
       if (data.status === "ok") {
-        input.value = "";
-        await loadConfig();
-        appendMessage("assistant", "Clave `GEMINI_API_KEY` guardada en `.env`. Ya puedes escribir tus instrucciones abajo.", "Sistema");
+        if (input) input.value = "";
+        if (customInput) customInput.value = "";
+        await loadConfig(customModel || undefined);
+        const spec = (data.providers || {})[pid] || {};
+        const envKey = spec.env_key || "GEMINI_API_KEY";
+        appendMessage(
+          "assistant",
+          pid === "ollama"
+            ? `Configuración de Ollama guardada en \`.env\`${customModel ? " (modelo `" + customModel + "`)" : ""}. Ya puedes escribir tus instrucciones abajo.`
+            : `Clave \`${envKey}\` guardada en \`.env\`. Ya puedes escribir tus instrucciones abajo.`,
+          "Sistema"
+        );
       } else {
-        appendMessage("error", data.message || "Error guardando la clave.", "Error");
+        appendMessage("error", data.message || "Error guardando la configuración.", "Error");
       }
     }
 
@@ -2538,13 +2823,14 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       btn.disabled = true;
 
       const model = document.getElementById("modelSelect").value;
+      const provLabel = providerLabelForModel(model);
       const container = document.getElementById("chatMessages");
       const assistantEl = document.createElement("div");
       assistantEl.className = "msg assistant";
 
       const metaEl = document.createElement("div");
       metaEl.className = "msg-meta";
-      metaEl.textContent = `Gemini (${model}) · procesando`;
+      metaEl.textContent = `${provLabel} (${model}) · procesando`;
       assistantEl.appendChild(metaEl);
 
       const statusRow = document.createElement("div");
@@ -2554,8 +2840,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       const statusTextEl = document.createElement("span");
       statusTextEl.className = "live-status-text";
       statusTextEl.textContent = verboseOn
-        ? `Conectando con Gemini (${model}) y Microsoft Project...`
-        : "Consultando a Gemini y Microsoft Project...";
+        ? `Conectando con ${provLabel} (${model}) y Microsoft Project...`
+        : `Consultando a ${provLabel} y Microsoft Project...`;
       const timerEl = document.createElement("span");
       timerEl.className = "live-timer";
       timerEl.textContent = "0.0s";
@@ -2579,7 +2865,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       thoughtsDetails.className = "live-thoughts hidden";
       thoughtsDetails.open = true;
       const thoughtsSummary = document.createElement("summary");
-      thoughtsSummary.textContent = "Razonamiento interno de Gemini";
+      thoughtsSummary.textContent = `Razonamiento interno de ${provLabel}`;
       const thoughtsPre = document.createElement("pre");
       thoughtsPre.className = "live-thoughts-body";
       thoughtsDetails.appendChild(thoughtsSummary);
@@ -2625,15 +2911,15 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
             pushFeedItem("🧠", ev.message || `Turno ${ev.turn || 1}`, "llm");
             break;
           case "llm_heartbeat":
-            statusTextEl.textContent = ev.message || "Esperando respuesta de Gemini...";
+            statusTextEl.textContent = ev.message || `Esperando respuesta de ${provLabel}...`;
             pushFeedItem("⏳", ev.message || "Esperando respuesta...", "wait");
             break;
           case "llm_usage":
             pushFeedItem("📊", ev.message || "Tokens", "llm");
             break;
           case "quota_wait":
-            statusTextEl.textContent = ev.message || "Esperando cuota Gemini...";
-            pushFeedItem("🚦", ev.message || "Límite de cuota Gemini", "warn");
+            statusTextEl.textContent = ev.message || `Esperando cuota ${provLabel}...`;
+            pushFeedItem("🚦", ev.message || `Límite de cuota ${provLabel}`, "warn");
             break;
           case "model_fallback":
             statusTextEl.textContent = ev.message || `Cambiando modelo a ${ev.to_model || ""}`;
@@ -2645,7 +2931,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
                 thoughtsDetails.classList.remove("hidden");
               }
               thoughtsPre.textContent += ev.delta;
-              statusTextEl.textContent = "Gemini razonando...";
+              statusTextEl.textContent = `${provLabel} razonando...`;
             }
             break;
           case "llm_text_delta":
@@ -2750,6 +3036,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         const sel = document.getElementById("modelSelect");
         if (usedModel && Array.from(sel.options).some(o => o.value === usedModel)) {
           sel.value = usedModel;
+          updateKeyStatusBadge();
         }
         dotEl.classList.remove("pulsing");
         dotEl.classList.add("done");
@@ -2757,7 +3044,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         timerEl.textContent = `${finalSecs}s`;
         const toolCount = Array.isArray(data.tool_calls) ? data.tool_calls.length : 0;
         statusTextEl.textContent = `Completado · ${data.turns ?? 1} turno(s) · ${toolCount} herramienta(s)`;
-        metaEl.textContent = `Gemini (${usedModel}) · ${data.elapsed_ms ?? 0} ms`;
+        metaEl.textContent = `${providerLabelForModel(usedModel)} (${usedModel}) · ${data.elapsed_ms ?? 0} ms`;
         if (!verboseOn) {
           statusRow.classList.add("compact-done");
         }
@@ -5778,8 +6065,9 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       `;
 
       const dict = data.dictamen_ia || {};
-      const srcBadge = dict.fuente === "ia_gemini"
-        ? `<span class="audit-pill ia">🤖 IA Gemini (${escapeHtml(dict.modelo_usado || "")})</span>`
+      const isIaDict = String(dict.fuente || "").startsWith("ia_");
+      const srcBadge = isIaDict
+        ? `<span class="audit-pill ia">🤖 IA ${escapeHtml(providerLabelForModel(dict.modelo_usado || ""))} (${escapeHtml(dict.modelo_usado || "")})</span>`
         : `<span class="audit-pill det">⚙️ Motor Determinista</span>`;
       const warnHtml = data.aviso_ia
         ? `<div style="margin-top:6px;padding:5px 8px;border-radius:6px;background:#451a03;color:#fde68a;font-size:0.78rem;">ℹ️ ${escapeHtml(data.aviso_ia)}</div>`
@@ -5819,7 +6107,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       let html = "";
       sugs.forEach((s, idx) => {
         const sev = s.severidad || "media";
-        const isIa = s.origen === "ia_gemini";
+        const isIa = String(s.origen || "").startsWith("ia_");
         const srcTag = isIa
           ? `<span class="audit-pill ia">🤖 IA</span>`
           : `<span class="audit-pill det">⚙️ Regla</span>`;
@@ -6074,8 +6362,9 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       `;
 
       const dict = data.dictamen_ia || {};
-      const srcBadge = dict.fuente === "ia_gemini"
-        ? `<span class="audit-pill ia">🤖 IA Gemini (${escapeHtml(dict.modelo_usado || "")})</span>`
+      const isIaXmlDict = String(dict.fuente || "").startsWith("ia_");
+      const srcBadge = isIaXmlDict
+        ? `<span class="audit-pill ia">🤖 IA ${escapeHtml(providerLabelForModel(dict.modelo_usado || ""))} (${escapeHtml(dict.modelo_usado || "")})</span>`
         : `<span class="audit-pill det">⚙️ Motor Determinista</span>`;
       const warnHtml = data.aviso_ia
         ? `<div style="margin-top:6px;padding:5px 8px;border-radius:6px;background:#451a03;color:#fde68a;font-size:0.78rem;">ℹ️ ${escapeHtml(data.aviso_ia)}</div>`
@@ -6153,6 +6442,7 @@ def create_inspector_app(
     bc3_upload_dir: Path | None = None,
     excel_upload_dir: Path | None = None,
     ai_proposal_auditor: Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] | None = None,
+    http_transport: Any | None = None,
 ) -> Starlette:
     """Crea la aplicación ASGI de Chat en lenguaje natural + Inspector Técnico MCP."""
     target_env_file = dotenv_path or _DEFAULT_DOTENV_PATH
@@ -6161,24 +6451,133 @@ def create_inspector_app(
     quota_controller = GeminiQuotaController()
     cache_manager = ContextCacheManager()
     chat_sessions: dict[str, list[Any]] = {}
+    saved_env_overrides: dict[str, str] = {}
+    is_global_env = dotenv_path is None
+    if not is_global_env and target_env_file.is_file():
+        for raw_line in target_env_file.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            k = k.strip()
+            if k:
+                saved_env_overrides[k] = v.strip()
+
+    def _get_env_val(name: str, default: str = "") -> str:
+        if name in saved_env_overrides:
+            return saved_env_overrides[name].strip()
+        if server_env and name in server_env:
+            return str(server_env[name] or "").strip()
+        return os.environ.get(name, default).strip()
+
+    def _provider_key(provider_id: str) -> str:
+        spec = PROVIDER_SPECS[provider_id]
+        return _get_env_val(spec.env_key)
+
+    def _provider_base_url(provider_id: str) -> str:
+        spec = PROVIDER_SPECS[provider_id]
+        if not spec.base_url_env:
+            return ""
+        return _get_env_val(spec.base_url_env) or (spec.default_base_url or "")
 
     def _current_api_key() -> str:
-        if server_env and server_env.get("GEMINI_API_KEY"):
-            return server_env["GEMINI_API_KEY"].strip()
-        return os.environ.get("GEMINI_API_KEY", "").strip()
+        return _provider_key("gemini")
+
+    def _custom_models_list() -> list[str]:
+        return parse_custom_models(_get_env_val("CUSTOM_LLM_MODELS"))
+
+    def _provider_status_map() -> dict[str, dict[str, Any]]:
+        customs = _custom_models_list()
+        out: dict[str, dict[str, Any]] = {}
+        for pid, spec in PROVIDER_SPECS.items():
+            pkey = _provider_key(pid)
+            models = list(spec.models)
+            for cm in customs:
+                cm_pid, _ = detect_provider(cm, server_env)
+                if cm_pid == pid and cm not in models:
+                    models.append(cm)
+            if pid == "ollama":
+                ollama_env_model = _get_env_val("OLLAMA_MODEL")
+                if ollama_env_model:
+                    tagged = (
+                        ollama_env_model
+                        if ollama_env_model.lower().startswith("ollama:")
+                        else f"ollama:{ollama_env_model}"
+                    )
+                    if tagged not in models:
+                        models.insert(0, tagged)
+            out[pid] = {
+                "id": pid,
+                "label": spec.label,
+                "env_key": spec.env_key,
+                "requires_api_key": spec.requires_api_key,
+                "has_api_key": bool(pkey) if spec.requires_api_key else bool(pkey or True),
+                "has_explicit_key": bool(pkey),
+                "masked_key": _mask_api_key(pkey),
+                "base_url": _provider_base_url(pid) if spec.base_url_env else "",
+                "placeholder": spec.placeholder,
+                "help_url": spec.help_url,
+                "models": models,
+            }
+        # Mantener has_api_key honesto para proveedores que requieren clave
+        for pid in ("gemini", "openai", "anthropic"):
+            out[pid]["has_api_key"] = bool(_provider_key(pid))
+        out["ollama"]["has_api_key"] = bool(_provider_key("ollama"))
+        return out
+
+    def _resolve_default_model() -> str:
+        explicit = _get_env_val("LLM_DEFAULT_MODEL")
+        if explicit:
+            return explicit
+        if _provider_key("gemini"):
+            return DEFAULT_GEMINI_MODEL
+        if _provider_key("openai"):
+            return _get_env_val("OPENAI_MODEL") or "gpt-4.1"
+        if _provider_key("anthropic"):
+            return _get_env_val("ANTHROPIC_MODEL") or "claude-sonnet-4-5"
+        return DEFAULT_GEMINI_MODEL
+
+    def _all_models_flat(providers_map: dict[str, dict[str, Any]]) -> list[str]:
+        flat: list[str] = []
+        seen: set[str] = set()
+        for pid in ("gemini", "openai", "anthropic", "ollama"):
+            for m in providers_map.get(pid, {}).get("models") or []:
+                if m not in seen:
+                    seen.add(m)
+                    flat.append(m)
+        for cm in _custom_models_list():
+            if cm not in seen:
+                seen.add(cm)
+                flat.append(cm)
+        return flat
+
+    def _missing_key_message(provider_id: str) -> str:
+        if provider_id == "gemini":
+            return "Falta configurar GEMINI_API_KEY. Pégala en el panel superior y guárdala en .env."
+        spec = PROVIDER_SPECS[provider_id]
+        return (
+            f"Falta configurar {spec.env_key} para usar {spec.label}. "
+            "Pulsa '🔑 Clave API' arriba y guárdala en .env."
+        )
 
     async def index(_request: Request) -> HTMLResponse:
         return HTMLResponse(_INSPECTOR_HTML)
 
     async def api_config(_request: Request) -> JSONResponse:
-        key = _current_api_key()
+        gemini_key = _provider_key("gemini")
+        openai_key = _provider_key("openai")
+        anthropic_key = _provider_key("anthropic")
+        primary_key = gemini_key or openai_key or anthropic_key
+        providers_map = _provider_status_map()
         return JSONResponse(
             {
                 "status": "ok",
-                "has_api_key": bool(key),
-                "masked_key": _mask_api_key(key),
-                "default_model": DEFAULT_GEMINI_MODEL,
-                "models": list(SUPPORTED_GEMINI_MODELS),
+                "has_api_key": bool(primary_key),
+                "masked_key": _mask_api_key(primary_key),
+                "default_model": _resolve_default_model(),
+                "models": _all_models_flat(providers_map),
+                "providers": providers_map,
+                "custom_models": _custom_models_list(),
             }
         )
 
@@ -6191,28 +6590,115 @@ def create_inspector_app(
                 status_code=400,
             )
 
-        raw_key = body.get("api_key") if isinstance(body, dict) else None
-        if not isinstance(raw_key, str) or not raw_key.strip():
+        if not isinstance(body, dict):
             return JSONResponse(
-                {"status": "error", "message": "Debe especificarse una clave GEMINI_API_KEY válida."},
+                {"status": "error", "message": "Se esperaba un objeto JSON."},
                 status_code=400,
             )
 
-        clean_key = raw_key.strip()
-        persist = bool(body.get("persist", True))
-        os.environ["GEMINI_API_KEY"] = clean_key
-        cache_manager.reset()
-        if persist:
-            _write_dotenv_key(target_env_file, "GEMINI_API_KEY", clean_key)
+        raw_provider = body.get("provider")
+        provider = normalize_provider_id(str(raw_provider)) if raw_provider else "gemini"
+        if not provider or provider not in PROVIDER_SPECS:
+            return JSONResponse(
+                {"status": "error", "message": f"Proveedor LLM no soportado: {raw_provider!r}."},
+                status_code=400,
+            )
+        spec = PROVIDER_SPECS[provider]
 
+        raw_key = body.get("api_key")
+        clean_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        raw_base = body.get("base_url")
+        clean_base = raw_base.strip().rstrip("/") if isinstance(raw_base, str) else ""
+        raw_custom = body.get("custom_model")
+        clean_custom = raw_custom.strip() if isinstance(raw_custom, str) else ""
+        set_default = bool(body.get("set_default", False))
+        persist = bool(body.get("persist", True))
+
+        if spec.requires_api_key and not clean_key and not clean_base and not clean_custom:
+            return JSONResponse(
+                {"status": "error", "message": f"Debe especificarse una clave {spec.env_key} válida."},
+                status_code=400,
+            )
+
+        if clean_key:
+            saved_env_overrides[spec.env_key] = clean_key
+            if is_global_env:
+                os.environ[spec.env_key] = clean_key
+            if provider == "gemini":
+                cache_manager.reset()
+            if persist:
+                _write_dotenv_key(target_env_file, spec.env_key, clean_key)
+
+        if clean_base and spec.base_url_env:
+            saved_env_overrides[spec.base_url_env] = clean_base
+            if is_global_env:
+                os.environ[spec.base_url_env] = clean_base
+            if persist:
+                _write_dotenv_key(target_env_file, spec.base_url_env, clean_base)
+
+        if clean_custom:
+            customs = _custom_models_list()
+            if clean_custom not in customs:
+                customs.append(clean_custom)
+                joined = ",".join(customs)
+                saved_env_overrides["CUSTOM_LLM_MODELS"] = joined
+                if is_global_env:
+                    os.environ["CUSTOM_LLM_MODELS"] = joined
+                if persist:
+                    _write_dotenv_key(target_env_file, "CUSTOM_LLM_MODELS", joined)
+            if provider == "ollama":
+                ollama_clean = (
+                    clean_custom[7:] if clean_custom.lower().startswith("ollama:") else clean_custom
+                )
+                saved_env_overrides["OLLAMA_MODEL"] = ollama_clean
+                if is_global_env:
+                    os.environ["OLLAMA_MODEL"] = ollama_clean
+                if persist:
+                    _write_dotenv_key(target_env_file, "OLLAMA_MODEL", ollama_clean)
+            if set_default:
+                saved_env_overrides["LLM_DEFAULT_MODEL"] = clean_custom
+                if is_global_env:
+                    os.environ["LLM_DEFAULT_MODEL"] = clean_custom
+                if persist:
+                    _write_dotenv_key(target_env_file, "LLM_DEFAULT_MODEL", clean_custom)
+
+        effective_key = _provider_key(provider)
         return JSONResponse(
             {
                 "status": "ok",
-                "has_api_key": True,
-                "masked_key": _mask_api_key(clean_key),
+                "provider": provider,
+                "has_api_key": bool(effective_key) if spec.requires_api_key else True,
+                "masked_key": _mask_api_key(effective_key),
                 "persisted": persist,
+                "providers": _provider_status_map(),
+                "custom_models": _custom_models_list(),
             }
         )
+
+    async def api_ollama_models(request: Request) -> JSONResponse:
+        qp_base = (request.query_params.get("base_url") or "").strip()
+        target_base = qp_base or _provider_base_url("ollama")
+        try:
+            models = await discover_ollama_models(
+                base_url=target_base,
+                http_transport=http_transport,
+            )
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "base_url": target_base,
+                    "models": models,
+                }
+            )
+        except Exception as exc:
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "base_url": target_base,
+                    "models": [],
+                    "warning": format_exception_message(exc),
+                }
+            )
 
     async def api_chat(request: Request) -> JSONResponse:
         try:
@@ -6231,15 +6717,20 @@ def create_inspector_app(
 
         message = body["message"].strip()
         session_id = str(body.get("session_id") or "default").strip() or "default"
-        model = str(body.get("model") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        default_model = _resolve_default_model()
+        model = str(body.get("model") or default_model).strip() or default_model
+        provider, _clean_model = detect_provider(model, server_env)
+        spec = PROVIDER_SPECS[provider]
+        prov_key = _provider_key(provider)
+        prov_base_url = _provider_base_url(provider) or None
 
-        api_key = _current_api_key()
-        if orchestrator_factory is None and not api_key:
+        if orchestrator_factory is None and spec.requires_api_key and not prov_key:
             return JSONResponse(
                 {
                     "status": "error",
                     "error_code": "missing_api_key",
-                    "message": "Falta configurar GEMINI_API_KEY. Pégala en el panel superior y guárdala en .env.",
+                    "provider": provider,
+                    "message": _missing_key_message(provider),
                 },
                 status_code=400,
             )
@@ -6249,13 +6740,15 @@ def create_inspector_app(
             orchestrator = (
                 orchestrator_factory(model)
                 if orchestrator_factory is not None
-                else MSProjectGeminiOrchestrator(
-                    api_key=api_key,
+                else create_llm_orchestrator(
                     model=model,
-                    quota_controller=quota_controller,
+                    api_key=prov_key,
+                    base_url=prov_base_url,
+                    quota_controller=quota_controller if provider == "gemini" else None,
                     cache_manager=cache_manager,
                     server_env=server_env,
                     in_process=True,
+                    http_transport=http_transport,
                 )
             )
             history = chat_sessions.get(session_id, [])
@@ -6275,7 +6768,7 @@ def create_inspector_app(
                 }
             )
         except Exception as exc:
-            logger.exception("Error ejecutando turno de chat con Gemini")
+            logger.exception("Error ejecutando turno de chat con %s", provider)
             return JSONResponse(
                 {"status": "error", "message": format_exception_message(exc)},
                 status_code=500,
@@ -6298,15 +6791,20 @@ def create_inspector_app(
 
         message = body["message"].strip()
         session_id = str(body.get("session_id") or "default").strip() or "default"
-        model = str(body.get("model") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        default_model = _resolve_default_model()
+        model = str(body.get("model") or default_model).strip() or default_model
+        provider, _clean_model = detect_provider(model, server_env)
+        spec = PROVIDER_SPECS[provider]
+        prov_key = _provider_key(provider)
+        prov_base_url = _provider_base_url(provider) or None
 
-        api_key = _current_api_key()
-        if orchestrator_factory is None and not api_key:
+        if orchestrator_factory is None and spec.requires_api_key and not prov_key:
             return JSONResponse(
                 {
                     "status": "error",
                     "error_code": "missing_api_key",
-                    "message": "Falta configurar GEMINI_API_KEY. Pégala en el panel superior y guárdala en .env.",
+                    "provider": provider,
+                    "message": _missing_key_message(provider),
                 },
                 status_code=400,
             )
@@ -6324,19 +6822,22 @@ def create_inspector_app(
                         "type": "chat_started",
                         "session_id": session_id,
                         "model": model,
-                        "message": f"Conectando con servidor MCP y preparando {model}...",
+                        "provider": provider,
+                        "message": f"Conectando con servidor MCP y preparando {spec.short_label} ({model})...",
                     }
                 )
                 orchestrator = (
                     orchestrator_factory(model)
                     if orchestrator_factory is not None
-                    else MSProjectGeminiOrchestrator(
-                        api_key=api_key,
+                    else create_llm_orchestrator(
                         model=model,
-                        quota_controller=quota_controller,
+                        api_key=prov_key,
+                        base_url=prov_base_url,
+                        quota_controller=quota_controller if provider == "gemini" else None,
                         cache_manager=cache_manager,
                         server_env=server_env,
                         in_process=True,
+                        http_transport=http_transport,
                     )
                 )
                 history = chat_sessions.get(session_id, [])
@@ -6964,7 +7465,9 @@ def create_inspector_app(
 
         propuesta_id = str(body.get("propuesta_id") or "").strip() or None
         usar_ia = bool(body.get("usar_ia", True))
-        req_model = str(body.get("model") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        req_model = str(body.get("model") or _resolve_default_model()).strip() or DEFAULT_GEMINI_MODEL
+        provider, _clean_model = detect_provider(req_model, server_env)
+        spec = PROVIDER_SPECS[provider]
 
         store = mcp_server.get_proposal_store()
         det_audit = await asyncio.to_thread(
@@ -6986,29 +7489,72 @@ def create_inspector_app(
         }
 
         if usar_ia:
-            api_key = _current_api_key()
-            if ai_proposal_auditor is None and not api_key:
-                aviso_ia = (
-                    "No hay GEMINI_API_KEY configurada: se muestra únicamente la auditoría "
-                    "y las sugerencias deterministas (DCMA-14 + reglas ingenieriles)."
-                )
+            prov_key = _provider_key(provider)
+            if ai_proposal_auditor is None and spec.requires_api_key and not prov_key:
+                if provider == "gemini":
+                    aviso_ia = (
+                        "No hay GEMINI_API_KEY configurada: se muestra únicamente la auditoría "
+                        "y las sugerencias deterministas (DCMA-14 + reglas ingenieriles)."
+                    )
+                else:
+                    aviso_ia = (
+                        f"No hay {spec.env_key} configurada para {spec.label}: se muestra "
+                        "únicamente la auditoría y las sugerencias deterministas (DCMA-14 + reglas ingenieriles)."
+                    )
             else:
                 prop_snap = store.get_proposal_snapshot(pid) or {}
                 dossier = _build_ai_audit_dossier(prop_snap, det_audit)
+                ai_source = f"ia_{provider}"
                 try:
                     if ai_proposal_auditor is not None:
                         ai_raw = await ai_proposal_auditor(dossier, req_model)
                         model_used = str(ai_raw.get("modelo_usado") or req_model)
-                    else:
+                        ai_source = str(ai_raw.get("fuente") or "ia_gemini")
+                    elif provider == "gemini":
                         ai_raw, model_used = await _invoke_gemini_proposal_audit(
-                            dossier, req_model, api_key
+                            dossier, req_model, prov_key
                         )
+                    else:
+                        prompt_text = (
+                            "Eres un ingeniero jefe de planificación de obra civil (PMBOK, DCMA-14, EVM). "
+                            "Revisa la siguiente propuesta de Elementos de Ejecución (JSON) antes de volcarla "
+                            "a Microsoft Project y devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown) "
+                            "con la estructura exacta:\n"
+                            "{\n"
+                            '  "resumen_ejecutivo": "diagnóstico breve en español (máx 3 frases)",\n'
+                            '  "puntos_fuertes": ["..."],\n'
+                            '  "riesgos_clave": ["..."],\n'
+                            '  "sugerencias_ia": [\n'
+                            "    {\n"
+                            '      "severidad": "alta|media|baja",\n'
+                            '      "titulo": "título breve accionable",\n'
+                            '      "motivo": "justificación técnica concisa",\n'
+                            '      "impacto_estimado": "efecto esperado en plazo/coste/DCMA",\n'
+                            '      "operaciones": [{"accion": "modificar_elemento|dividir|fusionar|ajustar_parametros", ...}]\n'
+                            "    }\n"
+                            "  ]\n"
+                            "}\n"
+                            "REGLAS ESTRICTAS:\n"
+                            "- Usa únicamente 'codigo_elemento' que existan en 'elementos_disponibles'.\n"
+                            "- No inventes códigos ni dupliques exactamente 'sugerencias_deterministas_existentes'.\n"
+                            "- Máximo 5 sugerencias IA concretas y ejecutables.\n\n"
+                            f"PROPUESTA:\n{json.dumps(dossier, ensure_ascii=False)}"
+                        )
+                        raw_txt, clean_used = await invoke_http_json_completion(
+                            prompt_text,
+                            req_model,
+                            api_key=prov_key,
+                            base_url=_provider_base_url(provider) or None,
+                            http_transport=http_transport,
+                        )
+                        ai_raw = _parse_ai_json_payload(raw_txt)
+                        model_used = req_model if provider == "ollama" else clean_used
 
                     if not isinstance(ai_raw, dict):
                         raise ValueError("Respuesta de auditoría IA inesperada (no es JSON objeto).")
 
                     dictamen = {
-                        "fuente": "ia_gemini",
+                        "fuente": ai_source,
                         "modelo_usado": model_used,
                         "resumen_ejecutivo": str(
                             ai_raw.get("resumen_ejecutivo") or dictamen["resumen_ejecutivo"]
@@ -7052,7 +7598,7 @@ def create_inspector_app(
                         merged_suggestions.append(
                             {
                                 "id": f"IA-{ia_idx:02d}",
-                                "origen": "ia_gemini",
+                                "origen": ai_source,
                                 "severidad": sev,
                                 "categoria": "ia",
                                 "titulo": str(raw_sug.get("titulo") or f"Sugerencia IA #{ia_idx}").strip(),
@@ -7067,9 +7613,9 @@ def create_inspector_app(
                             }
                         )
                 except Exception as exc:
-                    logger.warning("Fallo consultando dictamen IA para %s: %s", pid, exc)
+                    logger.warning("Fallo consultando dictamen IA (%s) para %s: %s", provider, pid, exc)
                     aviso_ia = (
-                        "No se pudo completar el dictamen con IA Gemini; se muestra la "
+                        f"No se pudo completar el dictamen con IA {spec.short_label}; se muestra la "
                         f"auditoría determinista completa. ({format_exception_message(exc)})"
                     )
 
@@ -7694,21 +8240,67 @@ def create_inspector_app(
         }
         aviso_ia: str | None = None
         if usar_ia:
-            api_key = _current_api_key()
-            if not api_key:
-                aviso_ia = "Sin GEMINI_API_KEY configurada: se muestra únicamente el dictamen determinista DCMA-14."
+            provider, _clean_model = detect_provider(req_model, server_env)
+            spec = PROVIDER_SPECS[provider]
+            prov_key = _provider_key(provider)
+            if spec.requires_api_key and not prov_key:
+                if provider == "gemini":
+                    aviso_ia = "Sin GEMINI_API_KEY configurada: se muestra únicamente el dictamen determinista DCMA-14."
+                else:
+                    aviso_ia = f"Sin {spec.env_key} configurada para {spec.label}: se muestra únicamente el dictamen determinista DCMA-14."
             else:
                 try:
-                    ai_out, model_used = await _invoke_gemini_xml_audit(report, req_model, api_key)
+                    if provider == "gemini":
+                        ai_out, model_used = await _invoke_gemini_xml_audit(report, req_model, prov_key)
+                    else:
+                        dossier = {
+                            "proyecto": report.get("project_name"),
+                            "archivo": report.get("source_name"),
+                            "indice_calidad_global": report.get("indice_calidad_global"),
+                            "calificacion": report.get("calificacion"),
+                            "duracion_total_dias": report.get("duracion_total_dias"),
+                            "coste_total": report.get("coste_total"),
+                            "total_tareas_hoja": report.get("total_tareas_hoja"),
+                            "total_hitos": report.get("total_hitos"),
+                            "elementos_criticos_count": report.get("elementos_criticos_count"),
+                            "curva_s": {
+                                k: v
+                                for k, v in (report.get("curva_s") or {}).items()
+                                if k != "serie_mensual"
+                            },
+                            "dcma_incumplidos": [i for i in (report.get("indicadores_dcma") or []) if not i.get("cumple")],
+                            "hallazgos_ingenieriles": report.get("hallazgos_ingenieriles") or [],
+                            "top_criticas": (report.get("tareas_criticas") or [])[:15],
+                        }
+                        prompt_text = (
+                            "Eres un ingeniero jefe de planificación de obra civil (PMBOK, DCMA-14, EVM). "
+                            "Analiza el siguiente resumen de auditoría de un archivo Microsoft Project XML (MSPDI) "
+                            "y devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown):\n"
+                            "{\n"
+                            '  "resumen_ejecutivo": "diagnóstico conciso en español (máx 3 frases)",\n'
+                            '  "puntos_fuertes": ["..."],\n'
+                            '  "riesgos_clave": ["..."]\n'
+                            "}\n\n"
+                            f"AUDITORIA_XML:\n{json.dumps(dossier, ensure_ascii=False)}"
+                        )
+                        raw_txt, clean_used = await invoke_http_json_completion(
+                            prompt_text,
+                            req_model,
+                            api_key=prov_key,
+                            base_url=_provider_base_url(provider) or None,
+                            http_transport=http_transport,
+                        )
+                        ai_out = _parse_ai_json_payload(raw_txt)
+                        model_used = req_model if provider == "ollama" else clean_used
                     dictamen = {
-                        "fuente": "ia_gemini",
+                        "fuente": f"ia_{provider}",
                         "modelo_usado": model_used,
                         "resumen_ejecutivo": str(ai_out.get("resumen_ejecutivo") or dictamen["resumen_ejecutivo"]),
                         "puntos_fuertes": [str(x) for x in (ai_out.get("puntos_fuertes") or strengths)][:6],
                         "riesgos_clave": [str(x) for x in (ai_out.get("riesgos_clave") or risks)][:6],
                     }
                 except Exception as exc:
-                    aviso_ia = f"Fallback determinista (Gemini no disponible): {format_exception_message(exc)}"
+                    aviso_ia = f"Fallback determinista ({spec.short_label} no disponible): {format_exception_message(exc)}"
 
         report["dictamen_ia"] = dictamen
         report["aviso_ia"] = aviso_ia
@@ -7718,6 +8310,7 @@ def create_inspector_app(
         Route("/", endpoint=index, methods=["GET"]),
         Route("/api/config", endpoint=api_config, methods=["GET"]),
         Route("/api/config/api-key", endpoint=api_save_api_key, methods=["POST"]),
+        Route("/api/config/ollama-models", endpoint=api_ollama_models, methods=["GET"]),
         Route("/api/diagnostics", endpoint=api_diagnostics, methods=["GET"]),
         Route("/api/chat", endpoint=api_chat, methods=["POST"]),
         Route("/api/chat/stream", endpoint=api_chat_stream, methods=["POST"]),

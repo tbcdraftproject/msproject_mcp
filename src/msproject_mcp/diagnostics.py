@@ -331,43 +331,75 @@ def _check_msproject_com(
 
 
 def _check_gemini_api(env: dict[str, str], dotenv_file: Path) -> dict[str, Any]:
-    raw_key = env.get("GEMINI_API_KEY", "").strip()
-    masked = _mask_key(raw_key)
+    raw_gemini = env.get("GEMINI_API_KEY", "").strip()
+    raw_openai = env.get("OPENAI_API_KEY", "").strip()
+    raw_anthropic = env.get("ANTHROPIC_API_KEY", "").strip()
+    ollama_url = env.get("OLLAMA_BASE_URL", "").strip() or "http://127.0.0.1:11434/v1"
+    ollama_model = env.get("OLLAMA_MODEL", "").strip()
+    masked_gemini = _mask_key(raw_gemini)
+    masked_openai = _mask_key(raw_openai)
+    masked_anthropic = _mask_key(raw_anthropic)
     dotenv_exists = dotenv_file.is_file()
-    model = env.get("GEMINI_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
+    model = env.get("LLM_DEFAULT_MODEL", "").strip() or env.get("GEMINI_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
     thinking = env.get("GEMINI_THINKING_LEVEL", "low").strip() or "low"
-    if raw_key:
+
+    providers_summary = {
+        "gemini": {"has_api_key": bool(raw_gemini), "masked_key": masked_gemini},
+        "openai": {"has_api_key": bool(raw_openai), "masked_key": masked_openai},
+        "anthropic": {"has_api_key": bool(raw_anthropic), "masked_key": masked_anthropic},
+        "ollama": {
+            "configured_model": ollama_model or None,
+            "base_url": ollama_url,
+        },
+    }
+
+    configured_labels: list[str] = []
+    if raw_gemini:
+        configured_labels.append(f"Gemini ({masked_gemini})")
+    if raw_openai:
+        configured_labels.append(f"OpenAI ({masked_openai})")
+    if raw_anthropic:
+        configured_labels.append(f"Claude ({masked_anthropic})")
+    if ollama_model:
+        configured_labels.append(f"Ollama ({ollama_model})")
+
+    has_any_cloud = bool(raw_gemini or raw_openai or raw_anthropic)
+    primary_masked = masked_gemini or masked_openai or masked_anthropic
+
+    if configured_labels:
         return {
             "id": "gemini_api",
-            "titulo": "Google Gemini API y configuración .env",
+            "titulo": "Proveedores IA (Gemini / OpenAI / Claude / Ollama) y .env",
             "estado": "ok",
             "codigo": "api_key_configured",
             "detalle": (
-                f"Clave configurada ({masked}) | modelo={model} | thinking={thinking} | "
-                f".env={'presente' if dotenv_exists else 'solo en entorno'}"
+                f"Configurado(s): {', '.join(configured_labels)} | modelo={model} | "
+                f"thinking={thinking} | .env={'presente' if dotenv_exists else 'solo en entorno'}"
             ),
             "solucion": None,
             "datos": {
-                "has_api_key": True,
-                "masked_key": masked,
+                "has_api_key": has_any_cloud,
+                "masked_key": primary_masked,
                 "dotenv_path": str(dotenv_file),
                 "dotenv_exists": dotenv_exists,
                 "default_model": model,
                 "thinking_level": thinking,
+                "providers": providers_summary,
             },
         }
     return {
         "id": "gemini_api",
-        "titulo": "Google Gemini API y configuración .env",
+        "titulo": "Proveedores IA (Gemini / OpenAI / Claude / Ollama) y .env",
         "estado": "warn",
         "codigo": "api_key_missing",
         "detalle": (
-            f"No hay GEMINI_API_KEY configurada | modelo={model} | "
-            f".env={'presente' if dotenv_exists else 'no creado'}"
+            f"No hay GEMINI_API_KEY configurada (ni OPENAI_API_KEY / ANTHROPIC_API_KEY) | "
+            f"modelo={model} | .env={'presente' if dotenv_exists else 'no creado'}"
         ),
         "solucion": (
-            "Pulsa '🔑 Clave API' arriba para guardar tu clave de aistudio.google.com/apikey "
-            "en .env. Las herramientas deterministas y la auditoría DCMA-14 siguen funcionando sin clave."
+            "Pulsa '🔑 Clave API' arriba para guardar tu clave de Gemini, OpenAI (ChatGPT) "
+            "o Anthropic (Claude) en .env (o usa Ollama en local). Las herramientas deterministas "
+            "y la auditoría DCMA-14 siguen funcionando sin clave."
         ),
         "datos": {
             "has_api_key": False,
@@ -376,6 +408,7 @@ def _check_gemini_api(env: dict[str, str], dotenv_file: Path) -> dict[str, Any]:
             "dotenv_exists": dotenv_exists,
             "default_model": model,
             "thinking_level": thinking,
+            "providers": providers_summary,
         },
     }
 

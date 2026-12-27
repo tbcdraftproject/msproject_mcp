@@ -431,7 +431,7 @@
 </head>
 <body>
   <div class="screen-bar">
-    <div class="brand">MSProject_Gemini_Bridge · Manual Operativo para Técnicos (v2.3 · A4)</div>
+    <div class="brand">MSProject_Gemini_Bridge · Manual Operativo para Técnicos (v2.4 · A4)</div>
     <button onclick="window.print()">🖨️ Imprimir / Guardar PDF</button>
   </div>
 
@@ -439,14 +439,14 @@
     <!-- PORTADA -->
     <section class="cover">
       <div>
-        <div class="cover-kicker">Documentación Técnica Operativa · Edición v2.3</div>
+        <div class="cover-kicker">Documentación Técnica Operativa · Edición v2.4</div>
         <h1>Manual de Uso para Técnicos<br/>MSProject_Gemini_Bridge</h1>
         <p class="subtitle">
           Guía práctica para técnicos de obra y planificadores: cómo transformar presupuestos
           <strong>FIEBDC-3 (.bc3)</strong> o <strong>Excel</strong> en cronogramas revisables,
           visualizables (<strong>Mini-Gantt CPM + Curva S</strong>), auditables con IA y editables
           con recursos y tarifas antes de volcar a <strong>Microsoft Project Desktop</strong>
-          (<code>formualizer</code> + <strong>Google Gemini MCP</strong>).
+          (<code>formualizer</code> + <strong>Multi-LLM MCP: Gemini, ChatGPT, Claude, Ollama</strong>).
         </p>
 
         <div class="cover-toc">
@@ -479,11 +479,11 @@
           </div>
           <div class="cover-meta-card">
             <div class="lbl">Asistente e integración</div>
-            <div class="val">Google Gemini · FastMCP (26 tools / 7 resources)</div>
+            <div class="val">Gemini · OpenAI/ChatGPT · Claude · Ollama · FastMCP (26/7)</div>
           </div>
           <div class="cover-meta-card">
             <div class="lbl">Fecha y versión del repositorio</div>
-            <div class="val">Diciembre 2026 · main (v2.3 · Banco Corporativo, Zonificación y Mini-Gantt Directo)</div>
+            <div class="val">Diciembre 2026 · main (v2.4 · Soporte Multi-LLM Nativo)</div>
           </div>
         </div>
         <p style="font-size:8pt;color:#64748b;margin-top:12px;text-align:center;">
@@ -766,7 +766,7 @@ git pull origin main
       </tbody>
     </table>
     <p><strong>7 recursos de solo lectura:</strong> <code>project://presupuesto/estructura</code> · <code>project://conocimiento/cbs-wbs-evm</code> · <code>project://estado/resumen</code> · <code>project://ruta-critica/analisis</code> · <code>project://produccion/mensual</code> · <code>project://recursos/carga</code> · <code>project://equipos/costes</code>.</p>
-    <p><strong>Rutas locales y módulos v2.3:</strong> <code>.env</code> (clave API), <code>data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm</code> (ejemplo), <code>data/bc3_imports/</code> (<code>.bc3</code> subidos), <code>data/excel_imports/</code> (Excel Presto subidos), <code>data/propuestas/</code> (borradores <code>PROP-XXXX.json</code>), <code>data/bancos_empresa/</code> (plantillas JSON de empresa), <code>mspdi_exporter.py</code> (<code>GET /api/propuesta/exportar-mspdi</code>), <code>mspdi_auditor.py</code> (<code>POST /api/propuesta/auditar-xml</code>), <code>work_calendar.py</code> (<code>GET /api/propuesta/calendarios</code>, <code>POST /api/propuesta/calendario</code>), <code>dashboard_exporter.py</code> (<code>GET /api/propuesta/exportar-dashboard</code>), <code>corporate_bank.py</code> (<code>/api/bancos*</code>, <code>POST /api/propuesta/banco</code>), Zonificación (<code>POST /api/propuesta/zonificar</code>), What-If (<code>POST /api/propuesta/clonar</code>, <code>GET /api/propuesta/comparar</code>), <code>scripts/build_windows_installer.py</code> + <code>installer_windows.nsi</code> (instalador <code>.exe</code> NSIS).</p>
+    <p><strong>Rutas locales y módulos v2.4:</strong> <code>.env</code> (claves API), <code>data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm</code> (ejemplo), <code>data/bc3_imports/</code> (<code>.bc3</code> subidos), <code>data/excel_imports/</code> (Excel Presto subidos), <code>data/propuestas/</code> (borradores <code>PROP-XXXX.json</code>), <code>data/bancos_empresa/</code> (plantillas JSON de empresa), <code>llm_providers.py</code> (OpenAI/ChatGPT, Anthropic/Claude, Ollama + <code>GET /api/config/ollama-models</code>), <code>mspdi_exporter.py</code> (<code>GET /api/propuesta/exportar-mspdi</code>), <code>mspdi_auditor.py</code> (<code>POST /api/propuesta/auditar-xml</code>), <code>work_calendar.py</code> (<code>GET /api/propuesta/calendarios</code>, <code>POST /api/propuesta/calendario</code>), <code>dashboard_exporter.py</code> (<code>GET /api/propuesta/exportar-dashboard</code>), <code>corporate_bank.py</code> (<code>/api/bancos*</code>, <code>POST /api/propuesta/banco</code>), Zonificación (<code>POST /api/propuesta/zonificar</code>), What-If (<code>POST /api/propuesta/clonar</code>, <code>GET /api/propuesta/comparar</code>), <code>scripts/build_windows_installer.py</code> + <code>installer_windows.nsi</code> (instalador <code>.exe</code> NSIS).</p>
 
     <h2>8. Resolución de problemas frecuentes en Windows</h2>
     <table>

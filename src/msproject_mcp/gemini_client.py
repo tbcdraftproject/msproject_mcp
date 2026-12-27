@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import anyio
+import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -186,7 +187,53 @@ def _is_model_not_found(exc: BaseException) -> bool:
 
 def format_exception_message(exc: BaseException) -> str:
     """Formatea errores (incluyendo ``TaskGroup`` / ``ExceptionGroup``) en mensajes claros."""
+    from msproject_mcp.llm_providers import LLMProviderHTTPError, PROVIDER_SPECS
+
     primary = extract_primary_exception(exc)
+    if isinstance(primary, LLMProviderHTTPError):
+        spec = PROVIDER_SPECS.get(primary.provider)
+        label = spec.label if spec else primary.provider
+        env_key = spec.env_key if spec else "API_KEY"
+        help_url = spec.help_url if spec else ""
+        detail = primary.detail or str(primary)
+        if primary.status_code in (401, 403):
+            return (
+                f"Clave {env_key} inválida o sin permisos para {label}. "
+                f"Revísala en el botón '🔑 Clave API' ({help_url}). Detalle: {detail}"
+            )
+        if primary.status_code == 404:
+            if primary.provider == "ollama":
+                return (
+                    f"El modelo Ollama no está descargado localmente. Ejecuta 'ollama pull <modelo>' "
+                    f"o pulsa 'Detectar Ollama' en '🔑 Clave API'. Detalle: {detail}"
+                )
+            return (
+                f"El modelo seleccionado no está disponible en {label} (404). "
+                f"Selecciona otro modelo o añade uno personalizado en '🔑 Clave API'. Detalle: {detail}"
+            )
+        if primary.status_code == 429:
+            return (
+                f"Límite de cuota o tasa alcanzado en {label} (429). "
+                f"Espera unos segundos y vuelve a intentarlo. Detalle: {detail}"
+            )
+        return f"Error de {label} (HTTP {primary.status_code}): {detail}"
+
+    if isinstance(primary, httpx.ConnectError):
+        raw_conn = str(primary).strip()
+        if "11434" in raw_conn or "ollama" in raw_conn.lower():
+            return (
+                "No se pudo conectar con Ollama en local (por defecto http://127.0.0.1:11434). "
+                "Asegúrate de haber iniciado 'ollama serve' y descargado el modelo ('ollama pull <modelo>'). "
+                f"Detalle: {raw_conn}"
+            )
+        return f"No se pudo conectar con el servidor del proveedor LLM: {raw_conn}"
+
+    if isinstance(primary, httpx.TimeoutException):
+        return (
+            "Tiempo de espera agotado consultando al proveedor LLM. "
+            f"Vuelve a intentarlo o elige un modelo más rápido. Detalle: {primary}"
+        )
+
     code = getattr(primary, "code", None) or getattr(primary, "status_code", None)
     raw = str(primary).strip()
     upper = raw.upper()
@@ -527,6 +574,8 @@ def _normalize_json_schema(
         return {"type": "object", "properties": {}}
     if "type" not in cleaned and "properties" in cleaned:
         cleaned["type"] = "object"
+    if cleaned.get("type") == "object":
+        cleaned.setdefault("properties", {})
     if compact and param_docs:
         props = cleaned.get("properties")
         if isinstance(props, dict):
@@ -1685,10 +1734,52 @@ class MSProjectGeminiOrchestrator:
         )
 
 
+def create_llm_orchestrator(
+    model: str = DEFAULT_GEMINI_MODEL,
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    quota_controller: GeminiQuotaController | None = None,
+    cache_manager: ContextCacheManager | None = None,
+    system_instruction: str = DEFAULT_SYSTEM_INSTRUCTION,
+    server_env: dict[str, str] | None = None,
+    in_process: bool = False,
+    stream_llm: bool = True,
+    http_transport: Any | None = None,
+) -> Any:
+    """Instancia el orquestador adecuado según el proveedor detectado para ``model``."""
+    from msproject_mcp.llm_providers import MSProjectHTTPOrchestrator, detect_provider
+
+    provider, _clean_model = detect_provider(model, server_env)
+    if provider == "gemini":
+        return MSProjectGeminiOrchestrator(
+            api_key=api_key,
+            model=model,
+            quota_controller=quota_controller,
+            cache_manager=cache_manager,
+            system_instruction=system_instruction,
+            server_env=server_env,
+            in_process=in_process,
+            stream_llm=stream_llm,
+        )
+    return MSProjectHTTPOrchestrator(
+        model=model,
+        provider=provider,
+        api_key=api_key,
+        base_url=base_url,
+        quota_controller=quota_controller,
+        system_instruction=system_instruction,
+        server_env=server_env,
+        in_process=in_process,
+        stream_llm=stream_llm,
+        http_transport=http_transport,
+    )
+
+
 def cli_main(argv: list[str] | None = None) -> int:
-    """Punto de entrada CLI de ejemplo para consultar el puente MCP con Gemini."""
+    """Punto de entrada CLI para consultar el puente MCP con Gemini, OpenAI, Claude u Ollama."""
     parser = argparse.ArgumentParser(
-        description="Cliente orquestador Gemini para MS Project MCP."
+        description="Cliente orquestador multi-LLM (Gemini / OpenAI / Claude / Ollama) para MS Project MCP."
     )
     parser.add_argument(
         "prompt",
@@ -1699,7 +1790,11 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--model",
         default=DEFAULT_GEMINI_MODEL,
-        help=f"Modelo Gemini a usar (por defecto {DEFAULT_GEMINI_MODEL}).",
+        help=(
+            f"Modelo LLM a usar (por defecto {DEFAULT_GEMINI_MODEL}). "
+            "Admite Gemini, OpenAI (gpt-4.1, o4-mini), Anthropic (claude-sonnet-4-5) "
+            "y Ollama (ollama:qwen2.5:14b)."
+        ),
     )
     parser.add_argument(
         "--auto-confirm",
@@ -1733,7 +1828,7 @@ def cli_main(argv: list[str] | None = None) -> int:
         if ev_type == "session_ready":
             sys.stderr.write(f"[MCP] {event.get('message', '')}\n")
         elif ev_type == "llm_turn_start":
-            sys.stderr.write(f"[Gemini] {event.get('message', '')}\n")
+            sys.stderr.write(f"[LLM] {event.get('message', '')}\n")
         elif ev_type == "llm_heartbeat":
             sys.stderr.write(f"[Esperando] {event.get('message', '')}\n")
         elif ev_type == "quota_wait":
@@ -1757,7 +1852,7 @@ def cli_main(argv: list[str] | None = None) -> int:
         sys.stderr.flush()
 
     progress_cb = None if args.quiet else _cli_progress
-    orchestrator = MSProjectGeminiOrchestrator(model=args.model)
+    orchestrator = create_llm_orchestrator(model=args.model)
 
     if args.chat or args.prompt is None:
         history: list[Any] = []

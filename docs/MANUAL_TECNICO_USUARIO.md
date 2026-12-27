@@ -1,6 +1,6 @@
-# Manual de Uso para Técnicos — MSProject_Gemini_Bridge (v2.3)
+# Manual de Uso para Técnicos — MSProject_Gemini_Bridge (v2.4)
 
-Guía operativa para técnicos de obra y planificadores que utilicen **MSProject_Gemini_Bridge** en Windows para transformar presupuestos **FIEBDC-3 (`.bc3`)** o **Excel / Presto «Presupuesto y Mediciones» (`.xlsx`/`.xlsm`)** en cronogramas editables de **Microsoft Project**, exportar/auditar archivos **`.xml` MSPDI** sin COM y gestionar su seguimiento diario con asistencia de **Google Gemini**.
+Guía operativa para técnicos de obra y planificadores que utilicen **MSProject_Gemini_Bridge** en Windows para transformar presupuestos **FIEBDC-3 (`.bc3`)** o **Excel / Presto «Presupuesto y Mediciones» (`.xlsx`/`.xlsm`)** en cronogramas editables de **Microsoft Project**, exportar/auditar archivos **`.xml` MSPDI** sin COM y gestionar su seguimiento diario con asistencia multi-LLM (**Google Gemini**, **OpenAI / ChatGPT**, **Anthropic / Claude** u **Ollama** local).
 
 ---
 
@@ -10,7 +10,7 @@ Guía operativa para técnicos de obra y planificadores que utilicen **MSProject
 
 1. **Presupuesto origen**: ficheros nativos FIEBDC-3 (`.bc3`) o libros Excel (`.xlsx` / `.xlsm`, tanto la plantilla `PBL ` como exportaciones **Presto «Presupuesto y Mediciones»** con `CanPres`/`Pres`/`ImpPres`, CI embebido y `fullPrecision="0"`).
 2. **Motor de cálculo determinista (`formualizer`)**: evalúa en memoria costes PEM, costes con Costes Indirectos (CI), rendimientos, cuadrillas, duraciones y dependencias sin errores ocultos.
-3. **Asistente IA (Google Gemini vía MCP)**: interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y te ayuda a cuestionar, ajustar o auditar el cronograma (incluyendo auditoría directa de `.xml` MSPDI sin abrir MS Project).
+3. **Asistente IA multi-LLM vía MCP**: **Google Gemini**, **OpenAI (ChatGPT)**, **Anthropic (Claude)** u **Ollama** local (sin clave API), además de compatibilidad con clientes MCP externos (`Claude Desktop`, `Cursor`, `VS Code`, `ChatGPT Connectors` por `streamable-http`). Interpreta tus preguntas en lenguaje natural, ejecuta herramientas controladas y te ayuda a cuestionar, ajustar o auditar el cronograma (incluyendo auditoría directa de `.xml` MSPDI sin abrir MS Project).
 4. **Microsoft Project Desktop**: recibe y actualiza el plan `.mpp` activo mediante automatización local COM (`pywin32`), o bien importa directamente el **`.xml` MSPDI** generado por la app.
 
 ```mermaid
@@ -44,7 +44,11 @@ flowchart LR
 - **Windows** con **Microsoft Project Desktop** instalado (opcional si solo vas a generar o auditar archivos `.xml` MSPDI).
 - **Instalador ejecutable `.exe` o `.zip` portable**: **no** requiere Python, Git ni permisos de Administrador.
 - **Instalación desde código fuente**: **Python 3.10+** y **Git**.
-- Una clave gratuita o de pago de **Google Gemini (`GEMINI_API_KEY`)**, obtenible en `https://aistudio.google.com/apikey`.
+- Una clave API de al menos un proveedor (opcional si usas **Ollama** en local):
+  - **Google Gemini (`GEMINI_API_KEY`)**: `https://aistudio.google.com/apikey`
+  - **OpenAI / ChatGPT (`OPENAI_API_KEY`)**: `https://platform.openai.com/api-keys`
+  - **Anthropic / Claude (`ANTHROPIC_API_KEY`)**: `https://console.anthropic.com/settings/keys`
+  - **Ollama local**: sin clave API (`http://127.0.0.1:11434/v1`).
 
 ### Instalación recomendada para el equipo (Instalador ejecutable `.exe` y `.zip` portable)
 
@@ -78,8 +82,8 @@ Si la ventana de la aplicación estaba abierta, ciérrala antes de volver a inic
 1. **Abre tu archivo `.mpp` en Microsoft Project** (o un proyecto nuevo en blanco si vas a volcar un presupuesto por COM).
 2. Abre el acceso directo **`MSProject Gemini Bridge`** del Escritorio o haz doble clic en **`Iniciar_Chat_MSProject.bat`** (o ejecuta `.\.venv\Scripts\msproject-chat.exe` en PowerShell).
 3. Se abrirá automáticamente una ventana independiente apuntando a `http://127.0.0.1:8765`.
-4. **Primera configuración de la clave API**: si arriba ves el aviso `Falta clave Gemini`, pulsa **`🔑 Clave API`**, pega tu clave `AIza...` y pulsa **`Guardar en .env`**. Se guardará localmente en el archivo `.env` para futuras sesiones.
-5. **Selector de modelo Gemini**: en la cabecera puedes elegir entre `gemini-3.6-flash` (recomendado por defecto), `gemini-3.8-flash`, `gemini-3.5-flash-lite` y `gemini-2.5-flash-lite`. Si el modelo seleccionado devuelve errores temporales de saturación (503), el orquestador cambia automáticamente al siguiente modelo de respaldo.
+4. **Primera configuración del proveedor LLM**: pulsa **`🔑 Clave API`**, elige **`Google Gemini`**, **`OpenAI (ChatGPT)`**, **`Anthropic (Claude)`** u **`Ollama (Local)`**, pega tu clave (o URL base / modelo extra) y pulsa **`Guardar en .env`**. En Ollama puedes pulsar **`🔍 Detectar Ollama`** para descubrir modelos locales sin clave.
+5. **Selector multi-LLM en caliente**: el desplegable de la cabecera agrupa modelos de **Google Gemini**, **OpenAI (ChatGPT)** (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `o4-mini`), **Anthropic (Claude)** (`claude-sonnet-4-5`, `claude-haiku-4-5`, `claude-3-7-sonnet-latest`, `claude-3-5-sonnet-latest`) y **Ollama (Local)** (`ollama:qwen2.5:14b`, etc.). Puedes cambiar de proveedor a mitad de la conversación sin perder el historial ni las confirmaciones HITL; también se reutiliza en **`🤖 Auditar propuesta`** y **`🔍 Auditar XML (.xml)`**.
 
 ---
 

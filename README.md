@@ -27,8 +27,9 @@ msproject_mcp/
 │   ├── engineering_rules.py # Criterio ingenieril (LOE, banco rendimientos, DCMA-14)
 │   ├── analytics.py         # Modelos Curva S mensual, carga de recursos y exportadores xlsx/csv/md
 │   ├── project_adapter.py   # ProjectAdapterProtocol, DesktopCOMAdapter (pywin32) y ProjectOnlineCSOMAdapter
-│   ├── inspector.py         # Chat + Propuesta BC3->EE + Inspector web MCP en Python (Starlette, sin Node/uv)
-│   └── gemini_client.py     # Cliente google-genai (gemini-3.8-flash), cuotas 15 RPM/1M TPM, fallback y Context Caching
+│   ├── inspector.py         # Chat multi-LLM + Propuesta BC3->EE + Inspector web MCP en Python (Starlette, sin Node/uv)
+│   ├── llm_providers.py     # Adaptador nativo httpx SSE/tool-calling para OpenAI (ChatGPT), Anthropic (Claude) y Ollama
+│   └── gemini_client.py     # Cliente google-genai (gemini-3.6-flash), factory multi-LLM, cuotas, fallback y Context Caching
 └── tests/
     ├── conftest.py
     ├── test_excel_engine.py
@@ -114,8 +115,16 @@ python -m venv .venv
 
 | Variable | Obligatoria | Valor por defecto | Uso |
 | :--- | :---: | :--- | :--- |
-| `GEMINI_API_KEY` | Sí (para `gemini_client.py`) | — | Clave de API de Google Gemini. |
-| `GEMINI_MODEL` | No | `gemini-3.6-flash` | Modelo por defecto (3.8 suele estar saturado con 503; 3.8 sigue disponible en el selector y como respaldo). |
+| `GEMINI_API_KEY` | No* | — | Clave de API de Google Gemini (*necesaria solo si usas modelos Gemini). |
+| `GEMINI_MODEL` | No | `gemini-3.6-flash` | Modelo Gemini por defecto (`gemini-3.6-flash`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-2.5-flash-lite`). |
+| `OPENAI_API_KEY` | No* | — | Clave de API de OpenAI / ChatGPT (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `o4-mini`). |
+| `OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | Endpoint compatible con OpenAI (proxy corporativo o pasarela). |
+| `ANTHROPIC_API_KEY` | No* | — | Clave de API de Anthropic / Claude (`claude-sonnet-4-5`, `claude-haiku-4-5`, `claude-3-7-sonnet-latest`, `claude-3-5-sonnet-latest`). |
+| `ANTHROPIC_BASE_URL` | No | `https://api.anthropic.com/v1` | Endpoint alternativo para Anthropic Messages API. |
+| `OLLAMA_BASE_URL` | No | `http://127.0.0.1:11434/v1` | URL del servidor local **Ollama** (sin clave API obligatoria). |
+| `OLLAMA_MODEL` | No | — | Modelo Ollama por defecto (p. ej. `qwen2.5:14b`). |
+| `CUSTOM_LLM_MODELS` | No | — | Lista separada por comas de modelos extra añadidos al desplegable web. |
+| `LLM_DEFAULT_MODEL` | No | — | Modelo por defecto global al abrir la app (`gemini-3.6-flash`, `gpt-4.1`, `claude-sonnet-4-5`, `ollama:qwen2.5:14b`, etc.). |
 | `MSPROJECT_EXCEL_PATH` | No | `data/216_2023.CON_PRESUPUESTO_ConCostesIndirectos_v2.xlsm` | Ruta alternativa a otro libro `.xlsx` / `.xlsm`. |
 | `MSPROJECT_BC3_PATH` | No | — | Ruta opcional por defecto a un presupuesto nativo FIEBDC-3 (`.bc3`). |
 | `MSPROJECT_MCP_TRANSPORT` | No | `stdio` | Transporte MCP (`stdio`, `streamable-http` o `sse`). |
@@ -124,7 +133,7 @@ python -m venv .venv
 | `MSPROJECT_ALLOW_DISPATCH_FALLBACK` | No | `1` | Con `0`/`false`, conecta solo a instancias ya abiertas (`GetActiveObject`) sin abrir una nueva vía `Dispatch`. |
 | `MSPROJECT_DISABLE_COM` | No | `0` | Con `1`/`true`, deshabilita llamadas COM reales (útil en tests automatizados en Windows). |
 
-## Ejecución del Servidor y Cliente Gemini
+## Ejecución del Servidor y Cliente Multi-LLM
 
 ### 1. Ejecutar el Servidor MCP (`stdio` por defecto)
 
@@ -134,7 +143,7 @@ uv run msproject-mcp
 .\.venv\Scripts\python.exe -m msproject_mcp.server
 ```
 
-Para prepararlo en modo HTTP (`streamable-http`):
+Para prepararlo en modo HTTP (`streamable-http`, útil para conectores MCP externos como ChatGPT Connectors):
 
 ```bash
 uv run python -m msproject_mcp.server --transport streamable-http --host 127.0.0.1 --port 8000
@@ -151,8 +160,8 @@ Abre una ventana de escritorio propia en Windows haciendo **doble clic** en `Ini
 ```
 
 *(O en Linux/macOS / `uv`: `uv run msproject-chat`)*. Incluye:
-- Pestaña **💬 Chat en Lenguaje Natural** con Google Gemini (`gemini-3.6-flash` / `gemini-3.8-flash` / `gemini-3.5-flash-lite` / `gemini-2.5-flash-lite`), configuración en 1 clic de `GEMINI_API_KEY` guardada en `.env`, acciones rápidas, historial continuo y confirmación interactiva Human-in-the-Loop antes de modificar Microsoft Project.
-- Botón **🩺 Diagnóstico** en cabecera para comprobar en 1 clic MS Project COM (incluyendo conflicto de privilegios Administrador `0x80080005`), clave Gemini, Excel/`formualizer`, `.bc3` y Python.
+- Pestaña **💬 Chat en Lenguaje Natural** con **selector multi-LLM nativo en caliente**: **Google Gemini**, **OpenAI (ChatGPT)**, **Anthropic (Claude)** y **Ollama (Local)** sin dependencias extra (`httpx` SSE + tool-calling + razonamiento), configuración en 1 clic desde **`🔑 Clave API`** (con autodetección de Ollama `GET /api/config/ollama-models` y modelos personalizados en `.env`), acciones rápidas, historial continuo intercambiable entre proveedores y confirmación interactiva Human-in-the-Loop antes de modificar Microsoft Project.
+- Botón **🩺 Diagnóstico** en cabecera para comprobar en 1 clic MS Project COM (incluyendo conflicto de privilegios Administrador `0x80080005`), claves IA (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_MODEL`), Excel/`formualizer`, `.bc3` y Python.
 - Pestaña **📋 Propuesta BC3 → EE** para subir un `.bc3` o **Excel Presto (`.xlsx`/`.xlsm`)** vía drag-and-drop (`POST /api/propuesta/upload-excel`, detección automática de hoja y CI embebido `=1.xx*` / `<calcPr fullPrecision="0"/>`), alternar vistas **`📋 Tabla EE`**, **`📊 Mini-Gantt CPM`**, **`📈 Curva S Mensual`** y **`🪟 Gantt + Curva S`** (filtro **`🔥 Solo críticas`**, holguras, fecha de referencia sincronizada con el volcado y exportaciones **`📥 CSV`**, **`📥 MS Project (.xml)`** vía `GET /api/propuesta/exportar-mspdi` en formato nativo MSPDI `SaveVersion=14` y **`📄 Dashboard (.html)`** vía `GET /api/propuesta/exportar-dashboard` 100% offline), revisar alertas y contrafactuales `MAX`/`SUM`, gestionar **👷 Recursos y Tarifas** (APU `.bc3` + banco de cuadrillas, tarifas, capacidades y nivelación `FC`), lanzar **🤖 Auditar propuesta** o **`🔍 Auditar XML (.xml)`** (`POST /api/propuesta/auditar-xml` en `mspdi_auditor.py`, DCMA-14 + Curva S + dictamen IA sobre cualquier `.xml` MSPDI sin COM), editar Elementos de Ejecución con deshacer y volcar con confirmación HITL.
 - **🗓️ Calendarios reales de obra y festivos (`work_calendar.py`)**: perfiles nacionales, las **17 CCAA + Ceuta/Melilla**, traslado opcional de festivos en domingo al lunes, puentes de convenio construcción (`24` y `31` de diciembre), festivos locales editables (`MM-DD[:Nombre]` / `YYYY-MM-DD[:Nombre]`) y jornada de verano (`continua_8h` o `intensiva_7h`). Recalcula fechas reales en el Mini-Gantt, Dashboard HTML y exporta bloques `<Exceptions>` nativos disjuntos (solo L–V) al `.xml` MSPDI (`GET /api/propuesta/calendarios`, `POST /api/propuesta/calendario`).
 - **🔀 Escenarios *What-If* y Dashboard ejecutivo offline (`dashboard_exporter.py`)**: clona cualquier propuesta con presets rápidos (*copia exacta*, *+50% / x2 cuadrillas*, *doble turno*, *plazo objetivo*) sin alterar la original (`POST /api/propuesta/clonar`), compara dos escenarios lado a lado (`GET /api/propuesta/comparar`: deltas de plazo, fechas reales, pico de Curva S, horas y DCMA-14 + Curva S superpuesta + cambios en ruta crítica) y descarga un informe **`📄 Dashboard (.html)`** autocontenido sin CDNs externos (modo claro/oscuro, impresión PDF, Mini-Gantt interactivo, Curva S SVG, recursos y DCMA-14).
