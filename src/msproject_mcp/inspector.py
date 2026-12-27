@@ -45,10 +45,12 @@ from starlette.routing import Route
 from msproject_mcp import configure_stderr_logging
 from msproject_mcp import server as mcp_server
 from msproject_mcp.bc3_parser import parse_bc3_file
+from msproject_mcp.dashboard_exporter import export_proposal_dashboard_html
 from msproject_mcp.diagnostics import collect_environment_diagnostics
 from msproject_mcp.excel_engine import ExcelCalculationEngine
 from msproject_mcp.mspdi_auditor import audit_mspdi_xml_bytes
 from msproject_mcp.mspdi_exporter import export_proposal_to_mspdi_xml
+from msproject_mcp.work_calendar import default_calendario_config, list_calendar_profiles
 from msproject_mcp.gemini_client import (
     DEFAULT_GEMINI_MODEL,
     FALLBACK_GEMINI_MODELS,
@@ -1636,6 +1638,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       <button id="auditPropBtn" class="primary" style="background:#7c3aed;" onclick="openProposalAuditModal()" title="Ejecutar auditoría DCMA-14 + dictamen IA Gemini + cambios aplicables en 1 clic">🤖 Auditar propuesta</button>
       <input id="xmlAuditFileInput" type="file" accept=".xml,.XML" style="display:none;" onchange="handleXmlAuditFile(event)" />
       <button id="auditXmlBtn" class="secondary" onclick="openXmlAuditPicker()" title="Auditar directamente un archivo Microsoft Project XML (.xml MSPDI) sin abrir MS Project">🔍 Auditar XML (.xml)</button>
+      <button id="whatIfBtn" class="primary" style="background:#0369a1;" onclick="openWhatIfModal()" title="Clonar escenarios What-If y comparar plazo, ruta crítica, Curva S y DCMA-14 lado a lado">🔀 Escenarios What-If</button>
       <span style="flex:1;"></span>
       <button class="approve" onclick="openDumpProposalModal()">🚀 Volcar a MS Project...</button>
     </div>
@@ -1666,9 +1669,11 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
               <option value="1.6">Zoom 160%</option>
               <option value="2.4">Zoom 240%</option>
             </select>
-            <label title="Fecha de inicio de referencia para estimar calendario"><span style="font-size:0.78rem;">📅</span> <input id="propRefStartDate" type="date" value="2027-01-11" onchange="renderProposalWorkspace()" style="width:124px;" /></label>
+            <label title="Fecha de inicio de referencia para estimar calendario"><span style="font-size:0.78rem;">📅</span> <input id="propRefStartDate" type="date" value="2027-01-11" onchange="onRefStartDateChange()" style="width:124px;" /></label>
+            <button id="propCalBtn" class="mini-btn" onclick="openCalendarModal()" title="Configurar calendario laboral real de obra (festivos España / CCAA / convenio / verano)">🗓️ Estándar</button>
             <button class="mini-btn" onclick="exportProposalScheduleCsv()" title="Exportar cronograma CPM y Curva S mensual a CSV (Excel)">📥 CSV</button>
             <button class="mini-btn" onclick="exportProposalMspdiXml()" title="Descargar archivo XML nativo para abrir directamente en Microsoft Project">📥 MS Project (.xml)</button>
+            <button class="mini-btn" onclick="exportProposalDashboardHtml()" title="Descargar informe ejecutivo HTML interactivo 100% offline">📄 Dashboard (.html)</button>
           </div>
         </div>
 
@@ -1888,6 +1893,127 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         <summary style="cursor:pointer;color:var(--accent);font-size:0.82rem;">Ver ruta crítica y principales recursos del XML</summary>
         <div id="xmlAuditExtraDetails" style="margin-top:8px;"></div>
       </details>
+    </div>
+  </div>
+
+  <div id="calendarModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 style="margin:0;color:#7dd3fc;">🗓️ Calendario laboral real de obra</h3>
+        <button class="danger" onclick="closeCalendarModal()">Cerrar</button>
+      </div>
+      <div class="prop-form-grid" style="margin-bottom:10px;">
+        <label style="grid-column:1 / -1;">Perfil de festivos (España / CCAA)
+          <select id="calPerfilSelect">
+            <option value="estandar_sin_festivos">Estándar L-V 8h (sin festivos)</option>
+          </select>
+        </label>
+        <label style="grid-column:1 / -1;">Jornada de verano
+          <select id="calVeranoSelect">
+            <option value="ninguna">Sin jornada especial (8h partida L-V todo el año)</option>
+            <option value="continua_8h">Continua 8h (1 jul – 31 ago: 08:00–16:00)</option>
+            <option value="intensiva_7h">Intensiva 7h (15 jul – 31 ago: 08:00–15:00)</option>
+          </select>
+        </label>
+        <label style="flex-direction:row;align-items:center;gap:6px;grid-column:1 / -1;color:var(--text);">
+          <input id="calConvenioChk" type="checkbox" style="width:auto;" />
+          <span>Incluir puentes de convenio construcción (24 dic y 31 dic)</span>
+        </label>
+        <label style="flex-direction:row;align-items:center;gap:6px;grid-column:1 / -1;color:var(--text);">
+          <input id="calTrasladoDomChk" type="checkbox" checked style="width:auto;" />
+          <span>Trasladar festivos en domingo al lunes siguiente</span>
+        </label>
+        <label style="grid-column:1 / -1;">Festivos locales extra (uno por línea o comas: <code>MM-DD:Nombre</code> o <code>YYYY-MM-DD:Nombre</code>)
+          <textarea id="calExtrasInput" rows="3" placeholder="05-15:San Isidro&#10;2027-09-09:Fiesta local" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-family:inherit;font-size:0.8rem;"></textarea>
+        </label>
+      </div>
+      <div id="calPreviewBox" style="background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:0.8rem;margin-bottom:10px;">
+        Selecciona el perfil y pulsa <strong>Aplicar calendario</strong> para descontar festivos en el Mini-Gantt, Dashboard y <code>&lt;Exceptions&gt;</code> del XML MSPDI.
+      </div>
+      <div id="calStatusMsg" style="font-size:0.8rem;margin-bottom:8px;"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="approve" onclick="saveProposalCalendar()">✅ Aplicar calendario a la propuesta</button>
+        <button class="danger" onclick="closeCalendarModal()">Cancelar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="whatIfModal" class="modal-backdrop">
+    <div class="modal-card wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 style="margin:0;color:#7dd3fc;">🔀 Escenarios What-If y Comparativa lado a lado</h3>
+        <button class="danger" onclick="closeWhatIfModal()">Cerrar</button>
+      </div>
+
+      <div style="background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;">
+        <strong style="font-size:0.84rem;display:block;margin-bottom:6px;">1) Clonar propuesta activa como nuevo escenario</strong>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;font-size:0.78rem;">
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Preset rápido
+            <select id="wiPresetSelect" onchange="applyWhatIfPreset()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+              <option value="copia">Copia exacta editable</option>
+              <option value="eq15">Acelerado +50% cuadrillas (x1.5)</option>
+              <option value="eq20">Intensivo x2 cuadrillas (x2.0)</option>
+              <option value="turnos2">Doble turno (2 turnos/día)</option>
+              <option value="plazo">Ajustar a plazo objetivo (meses)</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Etiqueta
+            <input id="wiEtiquetaInput" type="text" placeholder="Ej: Acelerado +50%" style="width:170px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Factor equipos
+            <input id="wiFactorEqInput" type="number" step="0.1" min="0.2" value="1.0" style="width:80px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Turnos/día
+            <input id="wiTurnosInput" type="number" step="0.5" min="1" max="3" placeholder="actual" style="width:74px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Plazo (m)
+            <input id="wiPlazoInput" type="number" step="0.5" min="1" placeholder="auto" style="width:74px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:var(--muted);">Modo red
+            <select id="wiModoRedSelect" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 7px;">
+              <option value="">(sin cambio)</option>
+              <option value="constructiva">constructiva</option>
+              <option value="secuencial">secuencial</option>
+              <option value="ninguna">ninguna</option>
+            </select>
+          </label>
+          <button class="approve" onclick="cloneWhatIfScenario()">➕ Crear clon What-If</button>
+        </div>
+        <div id="wiCloneStatus" style="font-size:0.78rem;margin-top:6px;"></div>
+      </div>
+
+      <div style="background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:0.8rem;">
+          <strong>2) Comparar:</strong>
+          <label>Base <select id="wiBaseSelect" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:4px 7px;"></select></label>
+          <span>vs.</span>
+          <label>Comparada <select id="wiCompSelect" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:4px 7px;"></select></label>
+          <button class="primary" onclick="runWhatIfComparison()">🔄 Comparar</button>
+          <button class="secondary" onclick="activateComparedScenario()">🎯 Activar comparada</button>
+          <button class="secondary" onclick="exportComparativeDashboardHtml()">📄 Dashboard Comparativo (.html)</button>
+        </div>
+      </div>
+
+      <div id="wiKpisBox" class="audit-kpis"></div>
+      <div id="wiChartBox" class="scurve-chart-box" style="display:none;"></div>
+      <div style="max-height:220px;overflow:auto;">
+        <table class="prop-table">
+          <thead>
+            <tr>
+              <th>Código</th>
+              <th>Actividad</th>
+              <th>Base (d)</th>
+              <th>Comp. (d)</th>
+              <th>Δ (d)</th>
+              <th>Crítica</th>
+              <th>Δ BAC (€)</th>
+            </tr>
+          </thead>
+          <tbody id="wiDiffBody">
+            <tr><td colspan="7" style="color:var(--muted);text-align:center;padding:12px;">Crea un clon o elige dos propuestas y pulsa "Comparar".</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 
@@ -2827,10 +2953,12 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         return;
       }
       const targetId = forceId || propState.activeId || out.propuesta_activa_id || list[list.length - 1].propuesta_id;
+      propState.proposalsList = list;
       for (const p of list) {
         const opt = document.createElement("option");
         opt.value = p.propuesta_id;
-        opt.textContent = `${p.propuesta_id} (v${p.version} · ${p.total_elementos_ejecucion} EE)`;
+        const scTag = p.escenario_etiqueta ? ` [${p.escenario_etiqueta}]` : "";
+        opt.textContent = `${p.propuesta_id} (v${p.version} · ${p.total_elementos_ejecucion} EE)${scTag}`;
         if (p.propuesta_id === targetId) opt.selected = true;
         sel.appendChild(opt);
       }
@@ -2877,7 +3005,23 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       const kpiBac = document.getElementById("kpiBac");
       kpiBac.textContent = `${bacStr} € · ${cov.toFixed(1)}%`;
       kpiBac.style.color = cov >= 99.9 ? "#4ade80" : "#fbbf24";
-      document.getElementById("kpiDur").textContent = `${out.duracion_estimada_red_dias} d (${out.duracion_estimada_meses} m) · 🔥 ${out.total_elementos_criticos ?? 0} crít.`;
+      const cal = out.calendario || null;
+      const calSuffix = (cal && cal.personalizado)
+        ? ` · Fin ${cal.fecha_fin_estimada} (${cal.festivos_en_plazo_count} fest.)`
+        : "";
+      const kpiDur = document.getElementById("kpiDur");
+      kpiDur.textContent = `${out.duracion_estimada_red_dias} d (${out.duracion_estimada_meses} m) · 🔥 ${out.total_elementos_criticos ?? 0} crít.${calSuffix}`;
+      if (cal && cal.fecha_inicio_laboral) {
+        kpiDur.title = `Inicio: ${cal.fecha_inicio_laboral} → Fin: ${cal.fecha_fin_estimada} (${cal.dias_naturales} días nat., ${cal.festivos_en_plazo_count} fest.)`;
+      }
+      const calBtn = document.getElementById("propCalBtn");
+      if (calBtn && cal) {
+        if (cal.personalizado) {
+          calBtn.textContent = `🗓️ ${cal.perfil_nombre_corto || "Custom"} (${cal.festivos_en_plazo_count} fest.)`;
+        } else {
+          calBtn.textContent = "🗓️ Estándar";
+        }
+      }
       document.getElementById("kpiAlerts").textContent = `${out.total_observaciones_cuestionables ?? 0} alerta(s) · ${out.partidas_sin_asignar_count ?? 0} s/a`;
       document.getElementById("propUndoBtn").disabled = !out.puede_deshacer;
       document.getElementById("propPaginationInfo").textContent = `Mostrando ${propState.elements.length} de ${out.total_filtrados ?? propState.elements.length} EE`;
@@ -3014,9 +3158,41 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       return Number.isNaN(dt.getTime()) ? null : dt;
     }
 
+    function _isoLocalDate(dt) {
+      const y = dt.getFullYear();
+      const m = String(dt.getMonth() + 1).padStart(2, "0");
+      const d = String(dt.getDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    }
+
     function formatLaborDayAsDate(laborDay, dm) {
       const ref = _parseRefDateIso();
       if (!ref) return `d${Number(laborDay || 0).toFixed(1).replace(/\.0$/, "")}`;
+      const cal = propState.summary && propState.summary.calendario;
+      if (cal && cal.personalizado) {
+        const festSet = new Set(Array.isArray(cal.festivos_fechas) ? cal.festivos_fechas : []);
+        const summerMode = cal.jornada_verano || "ninguna";
+        const isNonWork = (dt) => {
+          const wd = dt.getDay();
+          return wd === 0 || wd === 6 || festSet.has(_isoLocalDate(dt));
+        };
+        const d = new Date(ref.getTime());
+        while (isNonWork(d)) d.setDate(d.getDate() + 1);
+        let rem = Math.max(0, Number(laborDay || 0));
+        let guard = 0;
+        while (rem > 1e-6 && guard < 15000) {
+          guard++;
+          if (!isNonWork(d)) {
+            const md = (d.getMonth() + 1) * 100 + d.getDate();
+            const cap = (summerMode === "intensiva_7h" && md >= 715 && md <= 831) ? (420 / 480) : 1.0;
+            if (rem <= cap + 1e-6) break;
+            rem -= cap;
+          }
+          d.setDate(d.getDate() + 1);
+        }
+        while (isNonWork(d)) d.setDate(d.getDate() + 1);
+        return d.toLocaleDateString("es-ES", { day: "2-digit", month: "2-digit", year: "2-digit" });
+      }
       const scale = 30.4 / (dm > 0 ? dm : 22.0);
       const offsetCal = Math.round(Number(laborDay || 0) * scale);
       const d = new Date(ref.getTime());
@@ -3595,6 +3771,330 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       a.click();
       document.body.removeChild(a);
       setPropStatus("Descargando XML nativo para Microsoft Project (MSPDI)...", "ok");
+    }
+
+    function exportProposalDashboardHtml(compararConId) {
+      if (!propState.summary || !propState.activeId) {
+        setPropStatus("No hay propuesta cargada para exportar a Dashboard (.html).", "warn");
+        return;
+      }
+      const refEl = document.getElementById("propRefStartDate");
+      const fi = (refEl && refEl.value) ? refEl.value.trim() : "2027-01-11";
+      let url = `/api/propuesta/exportar-dashboard?propuesta_id=${encodeURIComponent(propState.activeId)}&fecha_inicio=${encodeURIComponent(fi)}`;
+      if (compararConId) {
+        url += `&comparar_con=${encodeURIComponent(compararConId)}`;
+      }
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${propState.summary.propuesta_id}_v${propState.summary.version || 1}_dashboard.html`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setPropStatus("Descargando Dashboard ejecutivo HTML 100% offline...", "ok");
+    }
+
+    async function onRefStartDateChange() {
+      const refEl = document.getElementById("propRefStartDate");
+      const fi = (refEl && refEl.value) ? refEl.value.trim() : "";
+      renderProposalWorkspace();
+      if (propState.activeId && /^\d{4}-\d{2}-\d{2}$/.test(fi)) {
+        try {
+          const res = await fetch("/api/propuesta/calendario", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ propuesta_id: propState.activeId, fecha_inicio: fi }),
+          });
+          const data = await res.json();
+          if (res.ok && data.status === "ok") {
+            applyProposalSummary(data);
+          }
+        } catch (_err) {
+          // Mantener render local si falla la sincronización
+        }
+      }
+    }
+
+    let _calProfilesLoaded = false;
+
+    async function _ensureCalendarProfilesLoaded() {
+      if (_calProfilesLoaded) return;
+      try {
+        const res = await fetch("/api/propuesta/calendarios");
+        const data = await res.json();
+        if (res.ok && data.status === "ok" && Array.isArray(data.perfiles)) {
+          const sel = document.getElementById("calPerfilSelect");
+          sel.innerHTML = data.perfiles.map(p =>
+            `<option value="${escapeHtml(p.id)}">${escapeHtml(p.nombre)}${p.festivos_base_aprox ? ` (~${p.festivos_base_aprox} fest.)` : ""}</option>`
+          ).join("");
+          _calProfilesLoaded = true;
+        }
+      } catch (_err) {
+        // Fallback al option estándar
+      }
+    }
+
+    function _renderCalPreviewBox(cal) {
+      const box = document.getElementById("calPreviewBox");
+      if (!box || !cal) return;
+      const hols = Array.isArray(cal.festivos_en_plazo) ? cal.festivos_en_plazo : [];
+      const holTags = hols.slice(0, 12).map(h => `<span class="badge" style="margin:2px;">${escapeHtml(h.fecha)} ${escapeHtml(h.nombre)}</span>`).join(" ");
+      const more = hols.length > 12 ? ` <span style="color:var(--muted);">+${hols.length - 12} más</span>` : "";
+      box.innerHTML =
+        `<div><strong>${escapeHtml(cal.perfil_nombre || "Estándar")}</strong> · Inicio: <strong>${escapeHtml(cal.fecha_inicio_laboral || "-")}</strong> → Fin: <strong>${escapeHtml(cal.fecha_fin_estimada || "-")}</strong> (${cal.dias_naturales || 0} d nat., <strong>${cal.festivos_en_plazo_count || 0}</strong> fest. descontados)</div>` +
+        (hols.length ? `<div style="margin-top:6px;">${holTags}${more}</div>` : `<div style="margin-top:4px;color:var(--muted);">Sin festivos descontados en este intervalo.</div>`);
+    }
+
+    async function openCalendarModal() {
+      if (!propState.activeId || !propState.summary) {
+        setPropStatus("Genera o selecciona primero una propuesta para configurar su calendario.", "warn");
+        return;
+      }
+      await _ensureCalendarProfilesLoaded();
+      const cal = propState.summary.calendario || {};
+      const cfg = cal.config || {};
+      document.getElementById("calPerfilSelect").value = cfg.perfil || "estandar_sin_festivos";
+      document.getElementById("calVeranoSelect").value = cfg.jornada_verano || "ninguna";
+      document.getElementById("calConvenioChk").checked = Boolean(cfg.incluir_puentes_convenio);
+      document.getElementById("calTrasladoDomChk").checked = cfg.trasladar_domingos !== false;
+      document.getElementById("calExtrasInput").value = Array.isArray(cfg.festivos_extra) ? cfg.festivos_extra.join("\n") : "";
+      document.getElementById("calStatusMsg").textContent = "";
+      _renderCalPreviewBox(cal);
+      document.getElementById("calendarModal").classList.add("open");
+    }
+
+    function closeCalendarModal() {
+      document.getElementById("calendarModal").classList.remove("open");
+    }
+
+    async function saveProposalCalendar() {
+      if (!propState.activeId) return;
+      const statusEl = document.getElementById("calStatusMsg");
+      statusEl.style.color = "var(--muted)";
+      statusEl.textContent = "Aplicando calendario laboral...";
+      const extrasRaw = (document.getElementById("calExtrasInput").value || "").trim();
+      const refEl = document.getElementById("propRefStartDate");
+      const fi = (refEl && refEl.value) ? refEl.value.trim() : "2027-01-11";
+      const payload = {
+        propuesta_id: propState.activeId,
+        fecha_inicio: fi,
+        calendario_config: {
+          perfil: document.getElementById("calPerfilSelect").value,
+          jornada_verano: document.getElementById("calVeranoSelect").value,
+          incluir_puentes_convenio: document.getElementById("calConvenioChk").checked,
+          trasladar_domingos: document.getElementById("calTrasladoDomChk").checked,
+          festivos_extra: extrasRaw ? extrasRaw.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean) : [],
+        },
+      };
+      try {
+        const res = await fetch("/api/propuesta/calendario", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          statusEl.style.color = "#f87171";
+          statusEl.textContent = data.message || "No se pudo guardar el calendario.";
+          return;
+        }
+        applyProposalSummary(data);
+        _renderCalPreviewBox(data.calendario);
+        statusEl.style.color = "#4ade80";
+        statusEl.textContent = "Calendario aplicado. Fechas del Gantt, Dashboard y XML MSPDI actualizadas.";
+        setPropStatus(`Calendario actualizado: ${data.calendario.perfil_nombre} (${data.calendario.festivos_en_plazo_count} fest.).`, "ok");
+      } catch (err) {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = `Error de red: ${err.message || err}`;
+      }
+    }
+
+    function applyWhatIfPreset() {
+      const p = document.getElementById("wiPresetSelect").value;
+      const lbl = document.getElementById("wiEtiquetaInput");
+      const feq = document.getElementById("wiFactorEqInput");
+      const trn = document.getElementById("wiTurnosInput");
+      const plz = document.getElementById("wiPlazoInput");
+      if (p === "copia") { lbl.value = "Copia editable"; feq.value = "1.0"; trn.value = ""; plz.value = ""; }
+      else if (p === "eq15") { lbl.value = "Acelerado +50% cuadrillas"; feq.value = "1.5"; trn.value = ""; plz.value = ""; }
+      else if (p === "eq20") { lbl.value = "Intensivo x2 cuadrillas"; feq.value = "2.0"; trn.value = ""; plz.value = ""; }
+      else if (p === "turnos2") { lbl.value = "Doble turno (2t/día)"; feq.value = "1.0"; trn.value = "2"; plz.value = ""; }
+      else if (p === "plazo") { lbl.value = "Plazo objetivo"; feq.value = "1.0"; trn.value = ""; plz.focus(); }
+    }
+
+    function _populateWhatIfSelects(preferBase, preferComp) {
+      const list = Array.isArray(propState.proposalsList) ? propState.proposalsList : [];
+      const bSel = document.getElementById("wiBaseSelect");
+      const cSel = document.getElementById("wiCompSelect");
+      const opts = list.map(p => {
+        const tag = p.escenario_etiqueta ? ` [${p.escenario_etiqueta}]` : "";
+        return `<option value="${escapeHtml(p.propuesta_id)}">${escapeHtml(p.propuesta_id)} v${p.version}${escapeHtml(tag)}</option>`;
+      }).join("");
+      bSel.innerHTML = opts;
+      cSel.innerHTML = opts;
+      if (list.length) {
+        const baseVal = preferBase || list[0].propuesta_id;
+        const compVal = preferComp || propState.activeId || list[list.length - 1].propuesta_id;
+        bSel.value = baseVal;
+        cSel.value = compVal;
+      }
+    }
+
+    async function openWhatIfModal() {
+      if (!propState.activeId) {
+        setPropStatus("Genera o selecciona primero una propuesta para usar escenarios What-If.", "warn");
+        return;
+      }
+      await refreshProposalList(false, propState.activeId);
+      const src = propState.summary && propState.summary.clonado_de ? propState.summary.clonado_de : null;
+      _populateWhatIfSelects(src || propState.activeId, propState.activeId);
+      document.getElementById("wiCloneStatus").textContent = "";
+      document.getElementById("whatIfModal").classList.add("open");
+      const bVal = document.getElementById("wiBaseSelect").value;
+      const cVal = document.getElementById("wiCompSelect").value;
+      if (bVal && cVal && bVal !== cVal) {
+        await runWhatIfComparison();
+      }
+    }
+
+    function closeWhatIfModal() {
+      document.getElementById("whatIfModal").classList.remove("open");
+    }
+
+    async function cloneWhatIfScenario() {
+      if (!propState.activeId) return;
+      const srcId = propState.activeId;
+      const statusEl = document.getElementById("wiCloneStatus");
+      statusEl.style.color = "var(--muted)";
+      statusEl.textContent = "Clonando y recalculando escenario con formualizer...";
+      const feqRaw = parseFloat(document.getElementById("wiFactorEqInput").value);
+      const trnRaw = document.getElementById("wiTurnosInput").value.trim();
+      const plzRaw = document.getElementById("wiPlazoInput").value.trim();
+      const mrVal = document.getElementById("wiModoRedSelect").value;
+      const body = {
+        propuesta_id: srcId,
+        etiqueta_escenario: (document.getElementById("wiEtiquetaInput").value || "").trim() || null,
+        activar: true,
+        factor_equipos: Number.isFinite(feqRaw) && feqRaw > 0 ? feqRaw : null,
+        turnos_por_dia: trnRaw ? parseFloat(trnRaw) : null,
+        plazo_objetivo_meses: plzRaw ? parseFloat(plzRaw) : null,
+        modo_red: mrVal || null,
+      };
+      try {
+        const res = await fetch("/api/propuesta/clonar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          statusEl.style.color = "#f87171";
+          statusEl.textContent = data.message || "Error clonando escenario.";
+          return;
+        }
+        statusEl.style.color = "#4ade80";
+        statusEl.textContent = `Escenario creado: ${data.propuesta_id} (${data.escenario_etiqueta}) · Plazo ${data.duracion_estimada_red_dias} d.`;
+        await refreshProposalList(false, data.propuesta_id);
+        applyProposalSummary(data);
+        _populateWhatIfSelects(srcId, data.propuesta_id);
+        await runWhatIfComparison();
+      } catch (err) {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = `Error de red: ${err.message || err}`;
+      }
+    }
+
+    async function runWhatIfComparison() {
+      const baseId = document.getElementById("wiBaseSelect").value;
+      const compId = document.getElementById("wiCompSelect").value;
+      if (!baseId || !compId) return;
+      const refEl = document.getElementById("propRefStartDate");
+      const fi = (refEl && refEl.value) ? refEl.value.trim() : "2027-01-11";
+      const kpiBox = document.getElementById("wiKpisBox");
+      kpiBox.innerHTML = "<div class='audit-kpi'><div class='kpi-label'>Calculando...</div></div>";
+      try {
+        const res = await fetch(`/api/propuesta/comparar?base_id=${encodeURIComponent(baseId)}&comp_id=${encodeURIComponent(compId)}&fecha_inicio=${encodeURIComponent(fi)}`);
+        const data = await res.json();
+        if (!res.ok || data.status !== "ok") {
+          kpiBox.innerHTML = `<div class='audit-kpi'><div class='kpi-label'>Error</div><div class='kpi-val' style='color:#f87171;font-size:0.85rem;'>${escapeHtml(data.message || "No se pudo comparar")}</div></div>`;
+          return;
+        }
+        const b = data.base, c = data.comparada, d = data.deltas;
+        const dCol = v => v < 0 ? "#4ade80" : (v > 0 ? "#f87171" : "var(--text)");
+        const fmtS = v => `${v > 0 ? "+" : ""}${Number(v || 0).toLocaleString("es-ES", { maximumFractionDigits: 2 })}`;
+        const fmtE = v => `${Number(v || 0).toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} €`;
+        kpiBox.innerHTML = [
+          `<div class="audit-kpi"><div class="kpi-label">Plazo Laborable</div><div class="kpi-val" style="color:${dCol(d.duracion_dias)}">${c.duracion_dias} d (${fmtS(d.duracion_dias)} d)</div><div style="font-size:0.71rem;color:var(--muted);">Base: ${b.duracion_dias} d · ${fmtS(d.duracion_dias_pct)}%</div></div>`,
+          `<div class="audit-kpi"><div class="kpi-label">Fin Estimado</div><div class="kpi-val" style="font-size:0.9rem;color:${dCol(d.dias_naturales)}">${escapeHtml(c.fecha_fin_estimada)}</div><div style="font-size:0.71rem;color:var(--muted);">Base: ${escapeHtml(b.fecha_fin_estimada)} (${d.dias_naturales > 0 ? "+" : ""}${d.dias_naturales} d nat.)</div></div>`,
+          `<div class="audit-kpi"><div class="kpi-label">BAC (c/CI)</div><div class="kpi-val" style="font-size:0.9rem;">${fmtE(c.bac_total_con_ci)}</div><div style="font-size:0.71rem;color:var(--muted);">Δ ${fmtE(d.bac_total_con_ci)}</div></div>`,
+          `<div class="audit-kpi"><div class="kpi-label">Pico Curva S</div><div class="kpi-val" style="color:${dCol(d.ratio_pico_promedio)}">${c.ratio_pico_promedio}x</div><div style="font-size:0.71rem;color:var(--muted);">Base: ${b.ratio_pico_promedio}x · Δ ${fmtE(d.coste_pico_mensual)}</div></div>`,
+          `<div class="audit-kpi"><div class="kpi-label">DCMA-14</div><div class="kpi-val" style="color:${d.dcma_score > 0 ? "#4ade80" : (d.dcma_score < 0 ? "#f87171" : "var(--text)")}">${c.dcma_score} / 100</div><div style="font-size:0.71rem;color:var(--muted);">Base: ${b.dcma_score} (${fmtS(d.dcma_score)})</div></div>`,
+          `<div class="audit-kpi"><div class="kpi-label">Horas / Sobreasig.</div><div class="kpi-val" style="font-size:0.9rem;">${Number(c.total_horas_trabajo || 0).toLocaleString("es-ES")} h</div><div style="font-size:0.71rem;color:var(--muted);">Δ ${fmtS(d.total_horas_trabajo)} h · ${c.sobreasignados_count} sobre.</div></div>`,
+        ].join("");
+
+        const serie = Array.isArray(data.curva_s_comparada) ? data.curva_s_comparada : [];
+        const chartBox = document.getElementById("wiChartBox");
+        if (serie.length) {
+          const W = 780, H = 210, pL = 50, pR = 42, pT = 20, pB = 28;
+          const cW = W - pL - pR, cH = H - pT - pB;
+          const maxV = Math.max(1, ...serie.map(s => Math.max(s.base_mensual, s.comp_mensual)));
+          const step = cW / serie.length;
+          const bw = Math.max(3, step * 0.36);
+          let bars = "", pBLine = [], pCLine = [], lbls = "";
+          serie.forEach((s, i) => {
+            const cx = pL + i * step + step / 2;
+            const hB = (s.base_mensual / maxV) * cH;
+            const hC = (s.comp_mensual / maxV) * cH;
+            bars += `<rect x="${cx - bw - 1}" y="${pT + cH - hB}" width="${bw}" height="${hB}" fill="#64748b" opacity="0.65"></rect>`;
+            bars += `<rect x="${cx + 1}" y="${pT + cH - hC}" width="${bw}" height="${hC}" fill="#0ea5e9" opacity="0.85"></rect>`;
+            pBLine.push(`${cx.toFixed(1)},${(pT + cH - (s.base_acum_pct / 100) * cH).toFixed(1)}`);
+            pCLine.push(`${cx.toFixed(1)},${(pT + cH - (s.comp_acum_pct / 100) * cH).toFixed(1)}`);
+            if (serie.length <= 24 || i % 2 === 0 || i === serie.length - 1) {
+              lbls += `<text x="${cx}" y="${H - 8}" text-anchor="middle" fill="#94a3b8" font-size="9">${escapeHtml(s.etiqueta)}</text>`;
+            }
+          });
+          chartBox.style.display = "block";
+          chartBox.innerHTML = `<svg viewBox="0 0 ${W} ${H}"><text x="${pL}" y="13" fill="#94a3b8" font-size="10">■ Base (${escapeHtml(b.propuesta_id)})</text><text x="${pL + 130}" y="13" fill="#0ea5e9" font-size="10">■ Comparada (${escapeHtml(c.propuesta_id)})</text><line x1="${pL}" y1="${pT + cH}" x2="${W - pR}" y2="${pT + cH}" stroke="#334155" />${bars}<polyline fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="5,4" points="${pBLine.join(" ")}" /><polyline fill="none" stroke="#10b981" stroke-width="2.2" points="${pCLine.join(" ")}" />${lbls}</svg>`;
+        } else {
+          chartBox.style.display = "none";
+        }
+
+        const diffs = Array.isArray(data.diferencias_elementos) ? data.diferencias_elementos.slice(0, 60) : [];
+        document.getElementById("wiDiffBody").innerHTML = diffs.length
+          ? diffs.map(r =>
+              `<tr><td><code>${escapeHtml(r.codigo_elemento)}</code></td><td>${escapeHtml(r.nombre_tarea)}</td><td>${r.dur_base}</td><td>${r.dur_comp}</td><td style="color:${dCol(r.delta_duracion_dias)}">${fmtS(r.delta_duracion_dias)}</td><td>${r.cambio_critica ? (r.critica_comp ? "⚠️ Nueva" : "✅ Sale") : (r.critica_comp ? "🔥 Sí" : "—")}</td><td>${fmtE(r.delta_bac)}</td></tr>`
+            ).join("")
+          : `<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:12px;">Sin diferencias entre ambos escenarios.</td></tr>`;
+      } catch (err) {
+        kpiBox.innerHTML = `<div class='audit-kpi'><div class='kpi-label'>Error</div><div class='kpi-val' style='color:#f87171;font-size:0.85rem;'>${escapeHtml(err.message || err)}</div></div>`;
+      }
+    }
+
+    async function activateComparedScenario() {
+      const compId = document.getElementById("wiCompSelect").value;
+      if (!compId) return;
+      await selectActiveProposal(compId);
+      await refreshProposalList(false, compId);
+      closeWhatIfModal();
+      setPropStatus(`Escenario ${compId} activado.`, "ok");
+    }
+
+    function exportComparativeDashboardHtml() {
+      const baseId = document.getElementById("wiBaseSelect").value;
+      const compId = document.getElementById("wiCompSelect").value;
+      if (!baseId || !compId) {
+        setPropStatus("Selecciona dos escenarios para exportar el Dashboard comparativo.", "warn");
+        return;
+      }
+      const refEl = document.getElementById("propRefStartDate");
+      const fi = (refEl && refEl.value) ? refEl.value.trim() : "2027-01-11";
+      const url = `/api/propuesta/exportar-dashboard?propuesta_id=${encodeURIComponent(compId)}&comparar_con=${encodeURIComponent(baseId)}&fecha_inicio=${encodeURIComponent(fi)}`;
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${baseId}_vs_${compId}_dashboard.html`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setPropStatus(`Descargando Dashboard comparativo (${baseId} vs ${compId})...`, "ok");
     }
 
     async function inspectElement(code) {
@@ -5801,6 +6301,131 @@ def create_inspector_app(
             headers={"Content-Disposition": f'attachment; filename="{fname}"'},
         )
 
+    async def api_list_calendars(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "perfiles": list_calendar_profiles(),
+                "default": default_calendario_config(),
+            }
+        )
+
+    async def api_set_calendar(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"status": "error", "message": "JSON inválido."}, status_code=400)
+        propuesta_id = str(body.get("propuesta_id") or "").strip() or None
+        cal_cfg = body.get("calendario_config")
+        fecha_inicio = str(body.get("fecha_inicio") or body.get("fecha_inicio_referencia") or "").strip() or None
+        store = mcp_server.get_proposal_store()
+        out = await asyncio.to_thread(
+            store.configurar_calendario,
+            propuesta_id=propuesta_id,
+            calendario_config=cal_cfg,
+            fecha_inicio_referencia=fecha_inicio,
+        )
+        code = 200 if out.get("status") == "ok" else (404 if out.get("error_code") == "proposal_not_found" else 400)
+        return JSONResponse(out, status_code=code)
+
+    async def api_clone_proposal(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"status": "error", "message": "JSON inválido."}, status_code=400)
+        propuesta_id = str(body.get("propuesta_id") or "").strip() or None
+        etiqueta = str(body.get("etiqueta_escenario") or "").strip() or None
+        activar = bool(body.get("activar", True))
+        factor_eq = body.get("factor_equipos")
+        turnos = body.get("turnos_por_dia")
+        plazo_m = body.get("plazo_objetivo_meses")
+        modo_red = str(body.get("modo_red") or "").strip() or None
+        cal_cfg = body.get("calendario_config")
+        regen = bool(body.get("regenerar_red", False))
+
+        store = mcp_server.get_proposal_store()
+        snap = store.get_proposal_snapshot(propuesta_id)
+        snap_cfg = (snap.get("config") or {}) if snap else {}
+        uses_excel = bool(snap and not snap_cfg.get("ruta_bc3"))
+        excel_eng = (
+            mcp_server.get_excel_engine_for_path(snap_cfg.get("ruta_excel"))
+            if uses_excel
+            else None
+        )
+        try:
+            out = await asyncio.to_thread(
+                store.clonar_propuesta,
+                propuesta_id=propuesta_id,
+                etiqueta_escenario=etiqueta,
+                activar=activar,
+                excel_engine=excel_eng,
+                factor_equipos=float(factor_eq) if factor_eq is not None else None,
+                turnos_por_dia=float(turnos) if turnos is not None else None,
+                plazo_objetivo_meses=float(plazo_m) if plazo_m is not None else None,
+                modo_red=modo_red,
+                calendario_config=cal_cfg,
+                regenerar_red=regen,
+            )
+        except Exception as exc:
+            logger.exception("Error clonando propuesta")
+            return JSONResponse(
+                {"status": "error", "message": format_exception_message(exc)},
+                status_code=500,
+            )
+        code = 200 if out.get("status") == "ok" else (404 if out.get("error_code") == "proposal_not_found" else 400)
+        return JSONResponse(out, status_code=code)
+
+    async def api_compare_proposals(request: Request) -> JSONResponse:
+        qp = request.query_params
+        base_id = str(qp.get("base_id") or "").strip()
+        comp_id = str(qp.get("comp_id") or "").strip() or None
+        fecha_inicio = str(qp.get("fecha_inicio") or "2027-01-11").strip() or "2027-01-11"
+        if not base_id:
+            return JSONResponse({"status": "error", "message": "Falta el parámetro base_id."}, status_code=400)
+        store = mcp_server.get_proposal_store()
+        out = await asyncio.to_thread(
+            store.comparar_propuestas,
+            propuesta_base_id=base_id,
+            propuesta_comparada_id=comp_id,
+            fecha_inicio=fecha_inicio,
+        )
+        code = 200 if out.get("status") == "ok" else (404 if out.get("error_code") == "proposal_not_found" else 400)
+        return JSONResponse(out, status_code=code)
+
+    async def api_export_dashboard(request: Request) -> Response:
+        qp = request.query_params
+        propuesta_id = str(qp.get("propuesta_id") or "").strip() or None
+        fecha_inicio = str(qp.get("fecha_inicio") or "2027-01-11").strip() or "2027-01-11"
+        comparar_con = str(qp.get("comparar_con") or "").strip() or None
+        store = mcp_server.get_proposal_store()
+        try:
+            html_str, meta = await asyncio.to_thread(
+                export_proposal_dashboard_html,
+                store,
+                propuesta_id,
+                fecha_inicio=fecha_inicio,
+                comparar_con_id=comparar_con,
+            )
+        except ValueError as exc:
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=404)
+        except Exception as exc:
+            logger.exception("Error exportando dashboard HTML")
+            return JSONResponse(
+                {"status": "error", "message": format_exception_message(exc)},
+                status_code=500,
+            )
+        safe_pid = re.sub(r"[^A-Za-z0-9_-]", "_", str(meta.get("propuesta_id") or "propuesta"))
+        if meta.get("comparado_con"):
+            safe_b = re.sub(r"[^A-Za-z0-9_-]", "_", str(meta["comparado_con"]))
+            fname = f"{safe_b}_vs_{safe_pid}_dashboard.html"
+        else:
+            fname = f"{safe_pid}_v{meta.get('version', 1)}_dashboard.html"
+        return Response(
+            content=html_str.encode("utf-8"),
+            media_type="text/html; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
     def _inspect_uploaded_excel_sync(saved_path: Path) -> dict[str, Any]:
         eng = ExcelCalculationEngine(saved_path)
         hojas_info: list[dict[str, Any]] = []
@@ -6143,6 +6768,11 @@ def create_inspector_app(
         Route("/api/propuesta/auditar", endpoint=api_audit_proposal, methods=["POST"]),
         Route("/api/propuesta/auditar-xml", endpoint=api_audit_mspdi_xml, methods=["POST"]),
         Route("/api/propuesta/exportar-mspdi", endpoint=api_export_mspdi, methods=["GET"]),
+        Route("/api/propuesta/calendarios", endpoint=api_list_calendars, methods=["GET"]),
+        Route("/api/propuesta/calendario", endpoint=api_set_calendar, methods=["POST"]),
+        Route("/api/propuesta/clonar", endpoint=api_clone_proposal, methods=["POST"]),
+        Route("/api/propuesta/comparar", endpoint=api_compare_proposals, methods=["GET"]),
+        Route("/api/propuesta/exportar-dashboard", endpoint=api_export_dashboard, methods=["GET"]),
         Route("/api/schema", endpoint=api_schema, methods=["GET"]),
         Route("/api/call-tool", endpoint=api_call_tool, methods=["POST"]),
         Route("/api/read-resource", endpoint=api_read_resource, methods=["POST"]),

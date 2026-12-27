@@ -1,4 +1,4 @@
-# Manual de Uso para Técnicos — MSProject_Gemini_Bridge (v2.1)
+# Manual de Uso para Técnicos — MSProject_Gemini_Bridge (v2.2)
 
 Guía operativa para técnicos de obra y planificadores que utilicen **MSProject_Gemini_Bridge** en Windows para transformar presupuestos **FIEBDC-3 (`.bc3`)** o **Excel / Presto «Presupuesto y Mediciones» (`.xlsx`/`.xlsm`)** en cronogramas editables de **Microsoft Project**, exportar/auditar archivos **`.xml` MSPDI** sin COM y gestionar su seguimiento diario con asistencia de **Google Gemini**.
 
@@ -235,6 +235,8 @@ Pulsa **`🤖 Auditar propuesta`** para ejecutar una revisión técnica previa a
 
 - **Exportar sin abrir MS Project (`📥 MS Project (.xml)`)**: en la barra de vistas de **Propuesta BC3 → EE**, pulsa **`📥 MS Project (.xml)`** (`GET /api/propuesta/exportar-mspdi`). Genera un archivo **MSPDI** (`SaveVersion=14`, calendario L–V `08:00–13:00` y `14:00–17:00`, vínculos `FC/CC/FF/CF` con retardos, recursos, `<Work>`, `FixedCost` conciliado y notas `[CBS_TRACE]`). En MS Project Desktop basta abrirlo mediante **Archivo → Abrir → Formato XML (\*.xml) → Como un proyecto nuevo** y pulsar **Establecer línea base**.
 - **Auditar un `.xml` externo (`🔍 Auditar XML (.xml)`)**: pulsa **`🔍 Auditar XML (.xml)`** (o arrastra un `.xml` directamente sobre la pestaña **Propuesta BC3 → EE**) para lanzar `POST /api/propuesta/auditar-xml` sin necesidad de conexión COM en Windows. Calcula **DCMA-14**, pase CPM ligero (si faltan holguras/críticas), **Curva S mensual**, **ruta crítica**, **principales recursos** y un dictamen opcional con Gemini (con fallback determinista si no hay clave API).
+- **Calendarios laborales reales de obra (`🗓️ Calendario`, v2.2)**: configura festivos nacionales, **17 CCAA + Ceuta/Melilla**, traslado opcional de festivos en domingo al lunes, puentes de convenio construcción (`24` y `31` dic), festivos locales (`MM-DD[:Nombre]` o `YYYY-MM-DD[:Nombre]`) y jornada de verano (`continua_8h` o `intensiva_7h`). Actualiza fechas reales en Mini-Gantt, Dashboard HTML y genera `<Exceptions>` MSPDI disjuntas (solo L–V) en `📥 MS Project (.xml)`.
+- **Escenarios *What-If* y Dashboard ejecutivo offline (`🔀 Escenarios What-If` y `📄 Dashboard (.html)`, v2.2)**: clona cualquier propuesta con presets (*copia exacta*, *+50% / x2 cuadrillas*, *doble turno*, *plazo objetivo*) para comparar plazo, fechas reales, ruta crítica, pico de Curva S, horas y DCMA-14 lado a lado (`POST /api/propuesta/clonar`, `GET /api/propuesta/comparar`), y descarga un informe HTML5 interactivo **100% autocontenido y offline** (`GET /api/propuesta/exportar-dashboard`, sin CDNs externos, con impresión PDF y modo claro/oscuro).
 
 ---
 
@@ -358,8 +360,10 @@ En la pestaña **`💬 Chat en Lenguaje Natural`** puedes copiar o adaptar estos
 | `data/bc3_imports/` | Archivos `.bc3` subidos desde la pestaña `Propuesta BC3 → EE` (local, ignorado en Git). |
 | `data/excel_imports/` | Libros Excel Presto (`.xlsx`/`.xlsm`) subidos desde la web (local, ignorado en Git). |
 | `data/propuestas/` | Borradores persistidos `PROP-XXXX.json` (local, ignorado en Git). |
-| `src/msproject_mcp/mspdi_exporter.py` | Exportador nativo XML MSPDI (`SaveVersion=14`) servido en `GET /api/propuesta/exportar-mspdi`. |
-| `src/msproject_mcp/mspdi_auditor.py` | Auditor directo de `.xml` MSPDI sin COM servido en `POST /api/propuesta/auditar-xml`. |
+| `src/msproject_mcp/mspdi_exporter.py` | Exportador nativo XML MSPDI (`SaveVersion=14`) servido en `GET /api/propuesta/exportar-mspdi` (incluye `<Exceptions>` de calendario). |
+| `src/msproject_mcp/mspdi_auditor.py` | Auditor directo de archivos `.xml` MSPDI sin COM (`POST /api/propuesta/auditar-xml`). |
+| `src/msproject_mcp/work_calendar.py` | Calendarios laborales reales (España, 17 CCAA, Ceuta/Melilla, convenio 24/31 dic, locales y verano) y `<Exceptions>` disjuntas. |
+| `src/msproject_mcp/dashboard_exporter.py` | Exportador de Dashboard HTML5 ejecutivo 100% offline (`GET /api/propuesta/exportar-dashboard`), simple o comparativo What-If. |
 | `scripts/build_windows_installer.py` + `scripts/installer_windows.nsi` | Constructor multiplataforma del instalador `.exe` NSIS en español y `.zip` portable. |
 
 ### Variables de entorno opcionales

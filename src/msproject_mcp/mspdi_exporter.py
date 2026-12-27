@@ -17,12 +17,25 @@ from typing import TYPE_CHECKING, Any
 from xml.dom import minidom
 
 from msproject_mcp.project_adapter import parse_wbs_predecessor_spec
+from msproject_mcp.work_calendar import (
+    MINUTES_PER_DAY as _CAL_MINUTES_PER_DAY,
+    advance_work_minutes,
+    build_mspdi_exceptions,
+    calendar_display_name,
+    count_working_days_between,
+    default_calendario_config,
+    is_custom_calendar,
+    next_workday_start,
+    normalize_calendario_config,
+    resolve_holidays_for_years,
+    summarize_calendar_window,
+)
 
 if TYPE_CHECKING:
     from msproject_mcp.proposal_store import ProposalStore
 
 _MSPDI_NS = "http://schemas.microsoft.com/project"
-_MINUTES_PER_DAY = 480
+_MINUTES_PER_DAY = _CAL_MINUTES_PER_DAY
 _MINUTES_PER_WEEK = 2400
 _DAYS_PER_MONTH = 22
 _LINK_TYPE_TO_MSPDI: dict[str, int] = {
@@ -33,67 +46,47 @@ _LINK_TYPE_TO_MSPDI: dict[str, int] = {
 }
 
 
-def _next_workday_start(dt: datetime) -> datetime:
-    """Devuelve el inicio laborable (08:00) del mismo día L-V o del lunes siguiente."""
-    d = dt.date()
-    while d.weekday() >= 5:
-        d += timedelta(days=1)
-    return datetime.combine(d, time(8, 0, 0))
+def _next_workday_start(
+    dt: datetime,
+    cal_cfg: dict[str, Any] | None = None,
+    holidays_map: dict[date, str] | None = None,
+) -> datetime:
+    """Devuelve el inicio laborable más cercano >= ``dt`` según el calendario activo."""
+    return next_workday_start(dt, cal_cfg, holidays_map)
 
 
-def _advance_work_minutes(base_start: datetime, minutes: int, *, as_finish: bool) -> datetime:
-    """Avanza minutos laborables (L-V 08:00-13:00, 14:00-17:00) desde ``base_start``."""
-    cur = _next_workday_start(base_start)
-    if minutes <= 0:
-        return cur
-
-    remaining = int(minutes)
-    while remaining > 0:
-        if cur.weekday() >= 5:
-            cur = datetime.combine(cur.date() + timedelta(days=1), time(8, 0, 0))
-            continue
-
-        # Bloque mañana: 08:00 - 13:00 (300 min)
-        morning_end = datetime.combine(cur.date(), time(13, 0, 0))
-        afternoon_start = datetime.combine(cur.date(), time(14, 0, 0))
-        afternoon_end = datetime.combine(cur.date(), time(17, 0, 0))
-
-        if cur < morning_end:
-            avail = int((morning_end - cur).total_seconds() // 60)
-            if remaining <= avail:
-                cur = cur + timedelta(minutes=remaining)
-                remaining = 0
-                if cur == morning_end and not as_finish:
-                    cur = afternoon_start
-                break
-            remaining -= avail
-            cur = afternoon_start
-
-        if cur < afternoon_end:
-            avail = int((afternoon_end - cur).total_seconds() // 60)
-            if remaining <= avail:
-                cur = cur + timedelta(minutes=remaining)
-                remaining = 0
-                if cur == afternoon_end and not as_finish:
-                    nxt = cur.date() + timedelta(days=1)
-                    while nxt.weekday() >= 5:
-                        nxt += timedelta(days=1)
-                    cur = datetime.combine(nxt, time(8, 0, 0))
-                break
-            remaining -= avail
-
-        nxt = cur.date() + timedelta(days=1)
-        while nxt.weekday() >= 5:
-            nxt += timedelta(days=1)
-        cur = datetime.combine(nxt, time(8, 0, 0))
-
-    return cur
+def _advance_work_minutes(
+    base_start: datetime,
+    minutes: int,
+    *,
+    as_finish: bool,
+    cal_cfg: dict[str, Any] | None = None,
+    holidays_map: dict[date, str] | None = None,
+) -> datetime:
+    """Avanza minutos laborables desde ``base_start`` respetando festivos y verano."""
+    dt = advance_work_minutes(base_start, minutes, cal_cfg, holidays_map)
+    if not as_finish and minutes > 0:
+        dt = next_workday_start(dt, cal_cfg, holidays_map)
+    return dt
 
 
-def _add_working_days(start_dt: datetime, work_days: float, *, as_finish: bool = False) -> datetime:
-    """Convierte días laborables fraccionarios (8 h/día) a marca temporal exacta L-V."""
+def _add_working_days(
+    start_dt: datetime,
+    work_days: float,
+    *,
+    as_finish: bool = False,
+    cal_cfg: dict[str, Any] | None = None,
+    holidays_map: dict[date, str] | None = None,
+) -> datetime:
+    """Convierte días laborables fraccionarios (8 h/día) a marca temporal exacta."""
     mins = max(0, int(round(float(work_days) * _MINUTES_PER_DAY)))
-    return _advance_work_minutes(start_dt, mins, as_finish=as_finish)
+    return _advance_work_minutes(
+        start_dt,
+        mins,
+        as_finish=as_finish,
+        cal_cfg=cal_cfg,
+        holidays_map=holidays_map,
+    )
 
 
 def _minutes_to_iso_duration(total_minutes: int) -> str:
@@ -117,15 +110,19 @@ def _fmt_dt(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def _parse_start_date(raw_fecha: str | None) -> datetime:
+def _parse_start_date(
+    raw_fecha: str | None,
+    cal_cfg: dict[str, Any] | None = None,
+    holidays_map: dict[date, str] | None = None,
+) -> datetime:
     if raw_fecha and str(raw_fecha).strip():
         txt = str(raw_fecha).strip()[:10]
         try:
             d = date.fromisoformat(txt)
-            return _next_workday_start(datetime.combine(d, time(8, 0, 0)))
+            return _next_workday_start(datetime.combine(d, time(8, 0, 0)), cal_cfg, holidays_map)
         except ValueError:
             pass
-    return _next_workday_start(datetime(2027, 1, 11, 8, 0, 0))
+    return _next_workday_start(datetime(2027, 1, 11, 8, 0, 0), cal_cfg, holidays_map)
 
 
 def _sub(parent: ET.Element, tag: str, text: Any = None) -> ET.Element:
@@ -135,10 +132,15 @@ def _sub(parent: ET.Element, tag: str, text: Any = None) -> ET.Element:
     return el
 
 
-def _append_standard_calendar(calendars_el: ET.Element) -> None:
+def _append_standard_calendar(
+    calendars_el: ET.Element,
+    *,
+    cal_name: str = "Estándar (Obra España 8h L-V)",
+    exceptions: list[dict[str, Any]] | None = None,
+) -> None:
     cal = _sub(calendars_el, "Calendar")
     _sub(cal, "UID", "1")
-    _sub(cal, "Name", "Estándar (Obra España 8h L-V)")
+    _sub(cal, "Name", cal_name)
     _sub(cal, "IsBaseCalendar", "1")
     _sub(cal, "IsBaselineCalendar", "0")
     weekdays = _sub(cal, "WeekDays")
@@ -156,6 +158,25 @@ def _append_standard_calendar(calendars_el: ET.Element) -> None:
             wt2 = _sub(wts, "WorkingTime")
             _sub(wt2, "FromTime", "14:00:00")
             _sub(wt2, "ToTime", "17:00:00")
+    if exceptions:
+        ex_container = _sub(cal, "Exceptions")
+        for exc_item in exceptions:
+            ex_el = _sub(ex_container, "Exception")
+            _sub(ex_el, "EnteredByOccurrences", "0")
+            tp = _sub(ex_el, "TimePeriod")
+            _sub(tp, "FromDate", f"{exc_item['from_date']}T00:00:00")
+            _sub(tp, "ToDate", f"{exc_item['to_date']}T23:59:00")
+            _sub(ex_el, "Occurrences", "1")
+            _sub(ex_el, "Name", str(exc_item.get("name") or "Excepción"))
+            _sub(ex_el, "Type", "1")
+            day_working = 1 if int(exc_item.get("day_working") or 0) else 0
+            _sub(ex_el, "DayWorking", str(day_working))
+            if day_working == 1 and exc_item.get("working_times"):
+                wts = _sub(ex_el, "WorkingTimes")
+                for ft, tt in exc_item["working_times"]:
+                    wt = _sub(wts, "WorkingTime")
+                    _sub(wt, "FromTime", ft)
+                    _sub(wt, "ToTime", tt)
 
 
 def _compute_outline_numbers(nodes: list[dict[str, Any]]) -> list[str]:
@@ -180,6 +201,7 @@ def export_proposal_to_mspdi_xml(
     asignar_recursos: bool = True,
     modo_recursos: str | None = None,
     modo_coste_recursos: str | None = None,
+    calendario_config: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Exporta una propuesta de ``ProposalStore`` a XML nativo de Microsoft Project (MSPDI)."""
     prop = store.get_proposal_snapshot(propuesta_id)
@@ -194,6 +216,11 @@ def export_proposal_to_mspdi_xml(
     version = int(prop.get("version") or 1)
     plan = prop.get("plan") or {}
     cfg = prop.get("config") or {}
+    cal_cfg = normalize_calendario_config(
+        calendario_config
+        if calendario_config is not None
+        else (prop.get("calendario_config") or default_calendario_config())
+    )
     project_title = str(
         cfg.get("nombre_resumen_raiz")
         or plan.get("origen_identificador")
@@ -217,7 +244,15 @@ def export_proposal_to_mspdi_xml(
 
     # Reconstruir fechas CPM deterministas (mismas reglas de red que ProposalStore)
     _, cpm_by_code = store._build_audit_tasks_from_proposal(prop)
-    base_start = _parse_start_date(fecha_inicio)
+    try:
+        raw_d0 = date.fromisoformat(str(fecha_inicio).strip()[:10])
+    except ValueError:
+        raw_d0 = date(2027, 1, 11)
+    est_span_years = max(4, int(float(plan.get("duracion_estimada_red_dias") or 0.0) / 180.0) + 4)
+    holidays_map = resolve_holidays_for_years(
+        cal_cfg, range(raw_d0.year, raw_d0.year + est_span_years)
+    )
+    base_start = _parse_start_date(fecha_inicio, cal_cfg, holidays_map)
 
     default_type_en = str(cfg.get("tipo_vinculo_en") or "FS").upper()
     if default_type_en not in _LINK_TYPE_TO_MSPDI:
@@ -344,8 +379,15 @@ def export_proposal_to_mspdi_xml(
             dur_u = max(0.0, float(dur_by_uid.get(u, 0.0)))
             es_u = es_days.get(u, 0.0)
             ef_u = ef_days.get(u, es_u + dur_u)
-            t_start = _add_working_days(base_start, es_u, as_finish=False)
-            t_finish = _add_working_days(base_start, ef_u, as_finish=True) if dur_u > 0 else t_start
+            t_start = _add_working_days(
+                base_start, es_u, as_finish=False, cal_cfg=cal_cfg, holidays_map=holidays_map
+            )
+            dur_mins_u = max(0, int(round(dur_u * _MINUTES_PER_DAY)))
+            t_finish = (
+                advance_work_minutes(t_start, dur_mins_u, cal_cfg, holidays_map)
+                if dur_mins_u > 0
+                else t_start
+            )
 
             task_asg_cost = 0.0
             task_wh = 0.0
@@ -430,14 +472,25 @@ def export_proposal_to_mspdi_xml(
         ef_u = ef_days[u]
         if ttype == "hito":
             if es_u > 0.0:
-                s_dt = _add_working_days(base_start, es_u, as_finish=True)
+                s_dt = _add_working_days(
+                    base_start, es_u, as_finish=True, cal_cfg=cal_cfg, holidays_map=holidays_map
+                )
             else:
-                s_dt = _add_working_days(base_start, 0.0, as_finish=False)
+                s_dt = _add_working_days(
+                    base_start, 0.0, as_finish=False, cal_cfg=cal_cfg, holidays_map=holidays_map
+                )
             f_dt = s_dt
             task_work_hours.setdefault(u, 0.0)
         else:
-            s_dt = _add_working_days(base_start, es_u, as_finish=False)
-            f_dt = _add_working_days(base_start, ef_u, as_finish=True) if dur_u > 0 else s_dt
+            s_dt = _add_working_days(
+                base_start, es_u, as_finish=False, cal_cfg=cal_cfg, holidays_map=holidays_map
+            )
+            dur_mins_u = max(0, int(round(dur_u * _MINUTES_PER_DAY)))
+            f_dt = (
+                advance_work_minutes(s_dt, dur_mins_u, cal_cfg, holidays_map)
+                if dur_mins_u > 0
+                else s_dt
+            )
             task_work_hours.setdefault(u, 0.0)
         task_start[u] = s_dt
         task_finish[u] = f_dt
@@ -493,15 +546,9 @@ def export_proposal_to_mspdi_xml(
         if f_dt <= s_dt:
             task_dur_days[u] = 0.0
         else:
-            # Duración laborable aproximada para resumen (conteo de días L-V cubiertos)
-            cur_d = s_dt.date()
-            end_d = f_dt.date()
-            wd_count = 0.0
-            while cur_d <= end_d:
-                if cur_d.weekday() < 5:
-                    wd_count += 1.0
-                cur_d += timedelta(days=1)
-            task_dur_days[u] = max(0.0, wd_count)
+            task_dur_days[u] = count_working_days_between(
+                s_dt, f_dt, cal_cfg, holidays_map
+            )
         task_fixed_cost[u] = 0.0
         task_total_cost[u] = round(sum_cost, 2)
         task_work_hours[u] = round(sum_wh, 2)
@@ -553,8 +600,18 @@ def export_proposal_to_mspdi_xml(
     _sub(root, "EditableActualCosts", "0")
     _sub(root, "AutoAddNewResourcesAndTasks", "1")
 
+    cal_name = (
+        calendar_display_name(cal_cfg)
+        if is_custom_calendar(cal_cfg)
+        else "Estándar (Obra España 8h L-V)"
+    )
+    mspdi_exceptions = build_mspdi_exceptions(base_start.date(), proj_finish.date(), cal_cfg)
     calendars_el = _sub(root, "Calendars")
-    _append_standard_calendar(calendars_el)
+    _append_standard_calendar(
+        calendars_el,
+        cal_name=cal_name,
+        exceptions=mspdi_exceptions,
+    )
 
     tasks_el = _sub(root, "Tasks")
     # Tarea resumen raíz UID=0
@@ -704,5 +761,11 @@ def export_proposal_to_mspdi_xml(
         "fecha_fin_estimada": proj_finish.date().isoformat(),
         "duracion_dias": round(proj_dur_days, 2),
         "duracion_meses": round(proj_dur_days / _DAYS_PER_MONTH, 2),
+        "calendario": summarize_calendar_window(
+            cal_cfg,
+            fecha_inicio=base_start.date().isoformat(),
+            duracion_red_dias=proj_dur_days,
+        ),
+        "calendario_excepciones_mspdi": len(mspdi_exceptions),
     }
     return xml_str, summary

@@ -368,6 +368,24 @@ def audit_mspdi_xml_bytes(
         _safe_float(_child_text(root, "DaysPerMonth"), float(dias_laborables_mes)),
     )
     currency_symbol = _child_text(root, "CurrencySymbol") or "€"
+    cal_name = ""
+    cal_exceptions_count = 0
+    calendars_el = _child_elem(root, "Calendars")
+    if calendars_el is not None:
+        cal_uid = _child_text(root, "CalendarUID")
+        cal_nodes = _children_named(calendars_el, "Calendar")
+        chosen_cal = None
+        for cn in cal_nodes:
+            if cal_uid and _child_text(cn, "UID") == cal_uid:
+                chosen_cal = cn
+                break
+        if chosen_cal is None and cal_nodes:
+            chosen_cal = cal_nodes[0]
+        if chosen_cal is not None:
+            cal_name = _child_text(chosen_cal, "Name")
+            ex_el = _child_elem(chosen_cal, "Exceptions")
+            if ex_el is not None:
+                cal_exceptions_count = len(_children_named(ex_el, "Exception"))
     currency_code = _child_text(root, "CurrencyCode") or "EUR"
 
     # Catálogo de recursos
@@ -601,6 +619,8 @@ def audit_mspdi_xml_bytes(
         "project_name": project_name,
         "moneda": currency_code,
         "simbolo_moneda": currency_symbol,
+        "calendario_nombre": cal_name,
+        "calendario_excepciones_count": cal_exceptions_count,
         "fecha_inicio": proj_start[:10] if proj_start else "",
         "fecha_fin": proj_finish[:10] if proj_finish else "",
         "duracion_total_dias": dur_total,

@@ -38,6 +38,11 @@ from msproject_mcp.resource_planner import (
     build_resource_leveling_operations,
     default_recursos_config,
 )
+from msproject_mcp.work_calendar import (
+    default_calendario_config,
+    normalize_calendario_config,
+    summarize_calendar_window,
+)
 
 logger = configure_stderr_logging(logger_name="msproject_mcp.proposal_store")
 
@@ -499,6 +504,10 @@ class ProposalStore:
                 if not pid or pid in self._proposals:
                     continue
                 data.setdefault("recursos_config", default_recursos_config())
+                data.setdefault("calendario_config", default_calendario_config())
+                data.setdefault("fecha_inicio_referencia", "2027-01-11")
+                data.setdefault("escenario_etiqueta", None)
+                data.setdefault("clonado_de", None)
                 self._proposals[pid] = data
                 m = re.match(r"^PROP-(\d+)$", pid)
                 if m:
@@ -830,6 +839,7 @@ class ProposalStore:
         texto: str | None = None,
         solo_cuestionables: bool = False,
         incluir_partidas: bool = False,
+        fecha_inicio_referencia: str | None = None,
     ) -> dict[str, Any]:
         plan = prop.get("plan") or {}
         cfg = prop.get("config") or {}
@@ -844,6 +854,14 @@ class ProposalStore:
         _tasks, cpm_by_code = self._build_audit_tasks_from_proposal(prop)
         dm = max(1.0, float(cfg.get("dias_laborables_mes") or 22.0))
         dur_net = float(plan.get("duracion_estimada_red_dias") or 0.0)
+        eff_start = str(
+            fecha_inicio_referencia or prop.get("fecha_inicio_referencia") or "2027-01-11"
+        ).strip()[:10]
+        calendario_summary = summarize_calendar_window(
+            prop.get("calendario_config"),
+            fecha_inicio=eff_start,
+            duracion_red_dias=dur_net,
+        )
         curva_s = _compute_monthly_s_curve(
             all_els,
             cpm_by_code,
@@ -897,6 +915,8 @@ class ProposalStore:
             "status": "ok",
             "propuesta_id": pid,
             "version": prop.get("version", 1),
+            "escenario_etiqueta": prop.get("escenario_etiqueta"),
+            "clonado_de": prop.get("clonado_de"),
             "fuente": plan.get("fuente"),
             "origen_identificador": plan.get("origen_identificador"),
             "criterio_condensacion": cfg.get("criterio_condensacion"),
@@ -916,6 +936,8 @@ class ProposalStore:
             "cobertura_presupuestaria_pct": plan.get("cobertura_presupuestaria_pct"),
             "duracion_estimada_red_dias": dur_net,
             "duracion_estimada_meses": round(dur_net / dm, 2),
+            "fecha_inicio_referencia": eff_start,
+            "calendario": calendario_summary,
             "curva_s": curva_s,
             "supuestos_ingenieriles": plan.get("supuestos_ingenieriles") or {},
             "observaciones_cuestionables": obs[:40],
@@ -1182,9 +1204,13 @@ class ProposalStore:
             prop: dict[str, Any] = {
                 "propuesta_id": pid,
                 "version": 1,
+                "escenario_etiqueta": None,
+                "clonado_de": None,
                 "creado_en": now_iso,
                 "actualizado_en": now_iso,
                 "config": cfg,
+                "calendario_config": default_calendario_config(),
+                "fecha_inicio_referencia": "2027-01-11",
                 "recursos_config": default_recursos_config(),
                 "catalogo_partidas_origen": catalog,
                 "elementos_spec": elementos_spec,
@@ -1220,8 +1246,10 @@ class ProposalStore:
         incluir_partidas: bool = False,
         offset: int = 0,
         limite: int = 50,
+        comparar_con_propuesta_id: str | None = None,
+        fecha_inicio_referencia: str | None = None,
     ) -> dict[str, Any]:
-        """Consulta el listado de propuestas, un filtro de EEs o el detalle justificado de un EE."""
+        """Consulta el listado de propuestas, un filtro de EEs, una comparativa What-If o el detalle de un EE."""
         with self._lock:
             self._ensure_loaded_from_disk()
             if listar_propuestas:
@@ -1229,6 +1257,9 @@ class ProposalStore:
                     {
                         "propuesta_id": p["propuesta_id"],
                         "version": p.get("version", 1),
+                        "escenario_etiqueta": p.get("escenario_etiqueta"),
+                        "clonado_de": p.get("clonado_de"),
+                        "calendario_perfil": normalize_calendario_config(p.get("calendario_config"))["perfil"],
                         "fuente": (p.get("plan") or {}).get("fuente"),
                         "origen_identificador": (p.get("plan") or {}).get("origen_identificador"),
                         "criterio_condensacion": (p.get("config") or {}).get("criterio_condensacion"),
@@ -1260,6 +1291,18 @@ class ProposalStore:
                         else "No hay ninguna propuesta activa. Usa primero proponer_elementos_ejecucion."
                     ),
                 }
+
+            if comparar_con_propuesta_id:
+                eff_fecha = (
+                    str(fecha_inicio_referencia).strip()[:10]
+                    if fecha_inicio_referencia
+                    else str(prop.get("fecha_inicio_referencia") or "2027-01-11")
+                )
+                return self.comparar_propuestas(
+                    propuesta_base_id=prop["propuesta_id"],
+                    propuesta_comparada_id=comparar_con_propuesta_id,
+                    fecha_inicio=eff_fecha,
+                )
 
             if solo_sin_asignar:
                 unassigned = self._compute_unassigned_partidas(prop)
@@ -1348,6 +1391,7 @@ class ProposalStore:
                 texto=texto,
                 solo_cuestionables=solo_cuestionables,
                 incluir_partidas=incluir_partidas,
+                fecha_inicio_referencia=fecha_inicio_referencia,
             )
 
     def _apply_single_op(
@@ -1930,6 +1974,458 @@ class ProposalStore:
             "ajustar_partidas, ajustar_parametros, deshacer."
         )
 
+    def configurar_calendario(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        calendario_config: dict[str, Any] | None = None,
+        fecha_inicio_referencia: str | None = None,
+    ) -> dict[str, Any]:
+        """Actualiza el calendario laboral de obra y/o fecha de inicio de referencia de una propuesta."""
+        with self._lock:
+            self._ensure_loaded_from_disk()
+            prop = self._get_proposal(propuesta_id)
+            if prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta {propuesta_id!r}."
+                        if propuesta_id
+                        else "No hay ninguna propuesta activa."
+                    ),
+                }
+            current = normalize_calendario_config(prop.get("calendario_config"))
+            merged = dict(current)
+            if calendario_config is not None:
+                if not isinstance(calendario_config, dict):
+                    return {
+                        "status": "error",
+                        "error_code": "invalid_calendar_config",
+                        "message": "calendario_config debe ser un diccionario.",
+                    }
+                merged.update(calendario_config)
+            try:
+                norm_cal = normalize_calendario_config(merged)
+            except ValueError as exc:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_calendar_config",
+                    "message": str(exc),
+                }
+
+            prop["calendario_config"] = norm_cal
+            if fecha_inicio_referencia and str(fecha_inicio_referencia).strip():
+                raw_fi = str(fecha_inicio_referencia).strip()[:10]
+                try:
+                    _ = date.fromisoformat(raw_fi)
+                    prop["fecha_inicio_referencia"] = raw_fi
+                except ValueError:
+                    return {
+                        "status": "error",
+                        "error_code": "invalid_start_date",
+                        "message": f"Fecha de inicio inválida: {fecha_inicio_referencia!r}. Usa YYYY-MM-DD.",
+                    }
+            else:
+                prop.setdefault("fecha_inicio_referencia", "2027-01-11")
+
+            prop["actualizado_en"] = _utc_now_iso()
+            hist = list(prop.get("historial_cambios") or [])
+            hist.append(
+                {
+                    "version": prop.get("version", 1),
+                    "timestamp": prop["actualizado_en"],
+                    "resumen": (
+                        f"Calendario actualizado: perfil={norm_cal['perfil']}, "
+                        f"verano={norm_cal['jornada_verano']}, "
+                        f"convenio_24_31={norm_cal['incluir_puentes_convenio']}, "
+                        f"extras={len(norm_cal['festivos_extra'])}."
+                    ),
+                }
+            )
+            prop["historial_cambios"] = hist[-_MAX_HISTORY_ENTRIES:]
+            self._persist(prop)
+            return self.build_proposal_summary(
+                prop,
+                limite_elementos=40,
+                fecha_inicio_referencia=prop.get("fecha_inicio_referencia"),
+            )
+
+    def clonar_propuesta(
+        self,
+        *,
+        propuesta_id: str | None = None,
+        etiqueta_escenario: str | None = None,
+        activar: bool = True,
+        excel_engine: ExcelCalculationEngine | None = None,
+        factor_equipos: float | None = None,
+        turnos_por_dia: float | None = None,
+        plazo_objetivo_meses: float | None = None,
+        modo_red: str | None = None,
+        calendario_config: dict[str, Any] | None = None,
+        regenerar_red: bool = False,
+    ) -> dict[str, Any]:
+        """Clona una propuesta en un nuevo escenario What-If editable sin alterar la original."""
+        with self._lock:
+            self._ensure_loaded_from_disk()
+            src_prop = self._get_proposal(propuesta_id)
+            if src_prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta {propuesta_id!r}."
+                        if propuesta_id
+                        else "No hay ninguna propuesta activa para clonar."
+                    ),
+                }
+
+            src_pid = str(src_prop["propuesta_id"])
+            if factor_equipos is not None and float(factor_equipos) <= 0.0:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_scenario_parameter",
+                    "message": "factor_equipos debe ser > 0.",
+                }
+            if turnos_por_dia is not None and float(turnos_por_dia) <= 0.0:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_scenario_parameter",
+                    "message": "turnos_por_dia debe ser > 0.",
+                }
+            if plazo_objetivo_meses is not None and float(plazo_objetivo_meses) <= 0.0:
+                return {
+                    "status": "error",
+                    "error_code": "invalid_scenario_parameter",
+                    "message": "plazo_objetivo_meses debe ser > 0.",
+                }
+
+            new_pid = self._next_id()
+            now_iso = _utc_now_iso()
+            new_prop = copy.deepcopy(src_prop)
+            new_prop["propuesta_id"] = new_pid
+            new_prop["version"] = 1
+            new_prop["clonado_de"] = src_pid
+            clean_label = str(etiqueta_escenario or "").strip()
+            new_prop["escenario_etiqueta"] = clean_label or f"Escenario clon de {src_pid}"
+            new_prop["creado_en"] = now_iso
+            new_prop["actualizado_en"] = now_iso
+            new_prop["ultimo_volcado"] = None
+
+            base_cal = normalize_calendario_config(src_prop.get("calendario_config"))
+            if calendario_config is not None:
+                merged_cal = dict(base_cal)
+                merged_cal.update(calendario_config)
+                try:
+                    new_prop["calendario_config"] = normalize_calendario_config(merged_cal)
+                except ValueError as exc:
+                    return {
+                        "status": "error",
+                        "error_code": "invalid_calendar_config",
+                        "message": str(exc),
+                    }
+            else:
+                new_prop["calendario_config"] = base_cal
+
+            cfg = new_prop.get("config") or {}
+            specs = new_prop.get("elementos_spec") or []
+            needs_recalc = bool(regenerar_red)
+            changes_desc: list[str] = [f"clon de {src_pid}"]
+
+            if factor_equipos is not None and abs(float(factor_equipos) - 1.0) > 1e-6:
+                feq = float(factor_equipos)
+                cfg["num_equipos"] = round(max(0.25, float(cfg.get("num_equipos") or 1.0) * feq), 2)
+
+                src_els = (src_prop.get("plan") or {}).get("elementos") or []
+                eff_eq_map: dict[tuple[str, Any, str], float] = {}
+                pure_loe_codes: set[str] = set()
+                for el in src_els:
+                    ec = str(el.get("codigo_elemento") or "").strip().lower()
+                    if _is_pure_loe_element(el):
+                        pure_loe_codes.add(ec)
+                        continue
+                    for det in el.get("partidas_detalle") or []:
+                        if str(det.get("modo_duracion_componente") or "").startswith("loe_hamaca"):
+                            continue
+                        ord_val = det.get("orden_origen")
+                        p_code = str(det.get("codigo") or "").strip().lower()
+                        eff_eq_map[(ec, ord_val, p_code)] = float(det.get("num_equipos") or 1.0)
+
+                for sp in specs:
+                    sc = str(sp.get("codigo_elemento") or "").strip().lower()
+                    if sc in pure_loe_codes:
+                        continue
+                    if sp.get("num_equipos") is not None:
+                        sp["num_equipos"] = round(max(0.25, float(sp["num_equipos"]) * feq), 2)
+                    for asig in sp.get("asignaciones_partidas") or []:
+                        key = (
+                            sc,
+                            asig.get("orden"),
+                            str(asig.get("codigo") or "").strip().lower(),
+                        )
+                        if key in eff_eq_map:
+                            asig["num_equipos"] = round(max(0.25, eff_eq_map[key] * feq), 2)
+                needs_recalc = True
+                changes_desc.append(f"equipos x{feq:g}")
+
+            if turnos_por_dia is not None:
+                cfg["turnos_por_dia"] = float(turnos_por_dia)
+                needs_recalc = True
+                changes_desc.append(f"turnos={cfg['turnos_por_dia']:g}")
+
+            if plazo_objetivo_meses is not None:
+                cfg["plazo_objetivo_meses"] = float(plazo_objetivo_meses)
+                needs_recalc = True
+                changes_desc.append(f"plazo_objetivo={cfg['plazo_objetivo_meses']:g}m")
+
+            if modo_red is not None and str(modo_red).strip():
+                cfg["modo_red"] = str(modo_red).strip().lower()
+                needs_recalc = True
+                changes_desc.append(f"modo_red={cfg['modo_red']}")
+
+            if regenerar_red:
+                for sp_x in specs:
+                    sp_x["predecesoras_internas"] = []
+                changes_desc.append("red regenerada")
+
+            if needs_recalc:
+                try:
+                    new_plan = self._run_condensation(
+                        cfg=cfg,
+                        excel_engine=excel_engine,
+                        elementos_spec=specs,
+                        conservar_alcance_origen=True,
+                    )
+                except Exception as exc:
+                    return {
+                        "status": "error",
+                        "error_code": "cbs_condensation_error",
+                        "message": str(exc),
+                    }
+                if new_plan.get("status") != "ok":
+                    err_out = dict(new_plan)
+                    err_out.setdefault("error_code", "cbs_condensation_error")
+                    err_out.setdefault("message", err_out.get("mensaje", "Error recalculando escenario clonado."))
+                    return err_out
+                _inject_user_notes_into_wbs(new_plan.get("nodos_wbs") or [], specs)
+                new_prop["plan"] = new_plan
+
+            new_prop["config"] = cfg
+            new_prop["elementos_spec"] = specs
+            new_prop["historial_cambios"] = [
+                {
+                    "version": 1,
+                    "timestamp": now_iso,
+                    "resumen": f"Escenario '{new_prop['escenario_etiqueta']}' ({', '.join(changes_desc)}).",
+                }
+            ]
+            self._proposals[new_pid] = new_prop
+            self._undo_stacks[new_pid] = []
+            if activar:
+                self._active_id = new_pid
+            self._persist(new_prop)
+
+            out = self.build_proposal_summary(
+                new_prop,
+                limite_elementos=40,
+                fecha_inicio_referencia=new_prop.get("fecha_inicio_referencia"),
+            )
+            out["clonado_desde"] = src_pid
+            return out
+
+    def _build_scenario_metrics(
+        self,
+        prop: dict[str, Any],
+        fecha_inicio: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, Any]]]:
+        pid = str(prop["propuesta_id"])
+        plan = prop.get("plan") or {}
+        cfg = prop.get("config") or {}
+        els = plan.get("elementos") or []
+        _tasks, cpm_by_code = self._build_audit_tasks_from_proposal(prop)
+        dm = max(1.0, float(cfg.get("dias_laborables_mes") or 22.0))
+        dur_net = float(plan.get("duracion_estimada_red_dias") or 0.0)
+        curva_s = _compute_monthly_s_curve(els, cpm_by_code, dm, net_duration_days=dur_net)
+        cal_win = summarize_calendar_window(
+            prop.get("calendario_config"),
+            fecha_inicio=fecha_inicio,
+            duracion_red_dias=dur_net,
+        )
+        crit_count = sum(
+            1
+            for e in els
+            if (cpm_by_code.get(str(e.get("codigo_elemento") or "")) or {}).get("critica")
+            and not _is_pure_loe_element(e)
+        )
+        dcma_score = 0.0
+        dcma_grade = "—"
+        try:
+            audit_res = self.auditar_propuesta(propuesta_id=pid)
+            if audit_res.get("status") == "ok":
+                dcma_score = float(audit_res.get("indice_calidad_global") or 0.0)
+                dcma_grade = str(audit_res.get("calificacion") or "—")
+        except Exception:
+            pass
+
+        total_horas = 0.0
+        recursos_activos = 0
+        sobreasignados = 0
+        try:
+            bc3_doc = self._load_bc3_cached_if_applicable(prop)
+            r_plan = build_proposal_resource_plan(prop, bc3_doc=bc3_doc, cpm_by_code=cpm_by_code)
+            r_sum = r_plan.get("resumen") or {}
+            total_horas = float(r_sum.get("total_horas_trabajo") or 0.0)
+            recursos_activos = int(r_sum.get("total_recursos_activos") or 0)
+            sobreasignados = int(r_sum.get("sobreasignados_count") or 0)
+        except Exception:
+            pass
+
+        metrics = {
+            "propuesta_id": pid,
+            "version": int(prop.get("version") or 1),
+            "escenario_etiqueta": prop.get("escenario_etiqueta") or f"Escenario {pid}",
+            "clonado_de": prop.get("clonado_de"),
+            "duracion_dias": round(dur_net, 2),
+            "duracion_meses": round(dur_net / dm, 2),
+            "fecha_inicio_laboral": cal_win["fecha_inicio_laboral"],
+            "fecha_fin_estimada": cal_win["fecha_fin_estimada"],
+            "dias_naturales": int(cal_win["dias_naturales"]),
+            "festivos_en_plazo_count": int(cal_win["festivos_en_plazo_count"]),
+            "calendario_perfil": cal_win["config"]["perfil"],
+            "calendario_nombre": cal_win["perfil_nombre"],
+            "bac_total_con_ci": round(float(plan.get("bac_total_con_ci") or 0.0), 2),
+            "total_elementos": len(els),
+            "elementos_criticos": crit_count,
+            "mes_pico": int(curva_s.get("mes_pico") or 0),
+            "coste_pico_mensual": round(float(curva_s.get("coste_pico_mensual") or 0.0), 2),
+            "ratio_pico_promedio": round(float(curva_s.get("ratio_pico_promedio") or 0.0), 2),
+            "dcma_score": round(dcma_score, 1),
+            "dcma_calificacion": dcma_grade,
+            "total_horas_trabajo": round(total_horas, 2),
+            "recursos_activos": recursos_activos,
+            "sobreasignados_count": sobreasignados,
+            "modo_red": cfg.get("modo_red"),
+            "turnos_por_dia": float(cfg.get("turnos_por_dia") or 1.0),
+        }
+        return metrics, curva_s, cpm_by_code
+
+    def comparar_propuestas(
+        self,
+        *,
+        propuesta_base_id: str,
+        propuesta_comparada_id: str | None = None,
+        fecha_inicio: str = "2027-01-11",
+    ) -> dict[str, Any]:
+        """Compara dos escenarios What-If lado a lado (KPIs, Curva S superpuesta y deltas por EE)."""
+        with self._lock:
+            self._ensure_loaded_from_disk()
+            base_prop = self._get_proposal(propuesta_base_id)
+            if base_prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": f"No existe la propuesta base {propuesta_base_id!r}.",
+                }
+            comp_prop = self._get_proposal(propuesta_comparada_id)
+            if comp_prop is None:
+                return {
+                    "status": "error",
+                    "error_code": "proposal_not_found",
+                    "message": (
+                        f"No existe la propuesta comparada {propuesta_comparada_id!r}."
+                        if propuesta_comparada_id
+                        else "No hay propuesta activa para comparar."
+                    ),
+                }
+
+            eff_fi = str(fecha_inicio or base_prop.get("fecha_inicio_referencia") or "2027-01-11").strip()[:10]
+            base_m, base_cs, base_cpm = self._build_scenario_metrics(base_prop, eff_fi)
+            comp_m, comp_cs, comp_cpm = self._build_scenario_metrics(comp_prop, eff_fi)
+
+            dur_b = base_m["duracion_dias"]
+            dur_diff = round(comp_m["duracion_dias"] - dur_b, 2)
+            dur_pct = round((dur_diff / dur_b) * 100.0, 2) if dur_b > 0 else 0.0
+
+            deltas = {
+                "duracion_dias": dur_diff,
+                "duracion_dias_pct": dur_pct,
+                "dias_naturales": int(comp_m["dias_naturales"] - base_m["dias_naturales"]),
+                "bac_total_con_ci": round(comp_m["bac_total_con_ci"] - base_m["bac_total_con_ci"], 2),
+                "elementos_criticos": int(comp_m["elementos_criticos"] - base_m["elementos_criticos"]),
+                "coste_pico_mensual": round(comp_m["coste_pico_mensual"] - base_m["coste_pico_mensual"], 2),
+                "ratio_pico_promedio": round(comp_m["ratio_pico_promedio"] - base_m["ratio_pico_promedio"], 2),
+                "dcma_score": round(comp_m["dcma_score"] - base_m["dcma_score"], 1),
+                "total_horas_trabajo": round(comp_m["total_horas_trabajo"] - base_m["total_horas_trabajo"], 2),
+                "sobreasignados_count": int(comp_m["sobreasignados_count"] - base_m["sobreasignados_count"]),
+            }
+
+            b_serie = {int(x["mes"]): x for x in (base_cs.get("serie_mensual") or [])}
+            c_serie = {int(x["mes"]): x for x in (comp_cs.get("serie_mensual") or [])}
+            max_m = max(max(b_serie.keys(), default=0), max(c_serie.keys(), default=0))
+            curva_comp: list[dict[str, Any]] = []
+            for m_idx in range(1, max_m + 1):
+                bi = b_serie.get(m_idx)
+                ci = c_serie.get(m_idx)
+                curva_comp.append(
+                    {
+                        "mes_indice": m_idx,
+                        "etiqueta": f"M{m_idx:02d}",
+                        "base_mensual": round(float(bi["coste_mensual"]), 2) if bi else 0.0,
+                        "comp_mensual": round(float(ci["coste_mensual"]), 2) if ci else 0.0,
+                        "base_acum_pct": round(float(bi["acumulado_pct"]), 2) if bi else (100.0 if max_m > 0 and b_serie else 0.0),
+                        "comp_acum_pct": round(float(ci["acumulado_pct"]), 2) if ci else (100.0 if max_m > 0 and c_serie else 0.0),
+                    }
+                )
+
+            base_els = {
+                str(e.get("codigo_elemento") or ""): e
+                for e in ((base_prop.get("plan") or {}).get("elementos") or [])
+            }
+            comp_els = {
+                str(e.get("codigo_elemento") or ""): e
+                for e in ((comp_prop.get("plan") or {}).get("elementos") or [])
+            }
+            all_codes = sorted(set(base_els.keys()) | set(comp_els.keys()))
+            diffs: list[dict[str, Any]] = []
+            for code in all_codes:
+                be = base_els.get(code)
+                ce = comp_els.get(code)
+                dur_el_b = round(float(be.get("duracion_dias") or 0.0), 2) if be else 0.0
+                dur_el_c = round(float(ce.get("duracion_dias") or 0.0), 2) if ce else 0.0
+                bac_el_b = round(float(be.get("bac_coste_con_ci") or 0.0), 2) if be else 0.0
+                bac_el_c = round(float(ce.get("bac_coste_con_ci") or 0.0), 2) if ce else 0.0
+                cr_b = bool((base_cpm.get(code) or {}).get("critica", False)) if be else False
+                cr_c = bool((comp_cpm.get(code) or {}).get("critica", False)) if ce else False
+                d_dur = round(dur_el_c - dur_el_b, 2)
+                d_bac = round(bac_el_c - bac_el_b, 2)
+                if abs(d_dur) > 0.01 or abs(d_bac) > 0.01 or cr_b != cr_c or (be is None) != (ce is None):
+                    diffs.append(
+                        {
+                            "codigo_elemento": code,
+                            "nombre_tarea": str((ce or be or {}).get("nombre_tarea") or code),
+                            "dur_base": dur_el_b,
+                            "dur_comp": dur_el_c,
+                            "delta_duracion_dias": d_dur,
+                            "critica_base": cr_b,
+                            "critica_comp": cr_c,
+                            "cambio_critica": cr_b != cr_c,
+                            "bac_base": bac_el_b,
+                            "bac_comp": bac_el_c,
+                            "delta_bac": d_bac,
+                        }
+                    )
+            diffs.sort(key=lambda r: (-abs(r["delta_duracion_dias"]), -abs(r["delta_bac"]), r["codigo_elemento"]))
+
+            return {
+                "status": "ok",
+                "fecha_inicio_referencia": eff_fi,
+                "base": base_m,
+                "comparada": comp_m,
+                "deltas": deltas,
+                "curva_s_comparada": curva_comp,
+                "diferencias_elementos": diffs,
+            }
+
     def editar_propuesta(
         self,
         *,
@@ -1966,8 +2462,35 @@ class ProposalStore:
         factor_climatico_pct: float | None = None,
         turnos_por_dia: float | None = None,
         regenerar_red: bool = False,
+        calendario_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Aplica una o varias ediciones atómicas y recalcula determinísticamente con formualizer."""
+        if not operaciones and accion:
+            acc_l = str(accion).strip().lower()
+            if acc_l == "clonar":
+                return self.clonar_propuesta(
+                    propuesta_id=propuesta_id,
+                    etiqueta_escenario=nuevo_nombre,
+                    activar=True,
+                    excel_engine=excel_engine,
+                    factor_equipos=num_equipos,
+                    turnos_por_dia=turnos_por_dia,
+                    plazo_objetivo_meses=plazo_objetivo_meses,
+                    modo_red=modo_red,
+                    calendario_config=calendario_config,
+                    regenerar_red=regenerar_red,
+                )
+            if acc_l == "configurar_calendario":
+                return self.configurar_calendario(
+                    propuesta_id=propuesta_id,
+                    calendario_config=calendario_config,
+                )
+        if not operaciones and not accion and calendario_config is not None:
+            return self.configurar_calendario(
+                propuesta_id=propuesta_id,
+                calendario_config=calendario_config,
+            )
+
         with self._lock:
             self._ensure_loaded_from_disk()
             prop = self._get_proposal(propuesta_id)

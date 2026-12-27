@@ -1131,11 +1131,13 @@ def consultar_propuesta_elementos(
     incluir_partidas: bool = False,
     offset: int = 0,
     limite: int = 50,
+    comparar_con_propuesta_id: str | None = None,
 ) -> dict[str, Any]:
     """Consulta y cuestiona una propuesta editable de Elementos de Ejecución ($E_k$).
 
-    Devuelve el resumen paginado, alertas cuestionables, partidas sin asignar o el
-    detalle completo de un EE con su justificación ingenieril y contrafactuales ``MAX`` vs ``SUM``.
+    Devuelve el resumen paginado, alertas cuestionables, partidas sin asignar,
+    una comparativa What-If entre dos propuestas o el detalle completo de un EE
+    con su justificación ingenieril y contrafactuales ``MAX`` vs ``SUM``.
 
     Args:
         propuesta_id: Identificador de la propuesta (omite para usar la activa).
@@ -1148,6 +1150,7 @@ def consultar_propuesta_elementos(
         incluir_partidas: Si True adjunta ``partidas_detalle`` en la vista de lista.
         offset: Desplazamiento de paginación.
         limite: Máximo de filas devueltas.
+        comparar_con_propuesta_id: Si se indica, devuelve comparativa What-If frente a esa propuesta.
     """
     try:
         return get_proposal_store().consultar_propuesta(
@@ -1161,6 +1164,7 @@ def consultar_propuesta_elementos(
             incluir_partidas=incluir_partidas,
             offset=offset,
             limite=limite,
+            comparar_con_propuesta_id=comparar_con_propuesta_id,
         )
     except Exception as exc:
         logger.exception("Error inesperado en consultar_propuesta_elementos")
@@ -1202,24 +1206,26 @@ def editar_propuesta_elementos(
     factor_climatico_pct: float | None = None,
     turnos_por_dia: float | None = None,
     regenerar_red: bool = False,
+    calendario_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Edita atómicamente una propuesta de Elementos de Ejecución y recalcula con ``formualizer``.
 
     Soporta renombrar, modificar, mover partidas, fusionar, dividir, crear, eliminar,
-    ajustar rendimientos/equipos/red y deshacer, con rollback automático ante violaciones
-    de Regla 1 o sobreasignación presupuestaria (>100%).
+    ajustar rendimientos/equipos/red, clonar escenarios What-If, configurar calendario
+    laboral y deshacer, con rollback automático ante violaciones de Regla 1 o
+    sobreasignación presupuestaria (>100%).
 
     Args:
         propuesta_id: Identificador de la propuesta (omite para usar la activa).
-        accion: Acción individual (``renombrar``, ``modificar_elemento``, ``mover_partidas``, ``fusionar``, ``dividir``, ``crear_elemento``, ``eliminar_elemento``, ``ajustar_partidas``, ``ajustar_parametros``, ``deshacer``).
+        accion: Acción individual (``renombrar``, ``modificar_elemento``, ``mover_partidas``, ``fusionar``, ``dividir``, ``crear_elemento``, ``eliminar_elemento``, ``ajustar_partidas``, ``ajustar_parametros``, ``clonar``, ``configurar_calendario``, ``deshacer``).
         operaciones: Lista opcional de operaciones por lote.
         codigo_elemento: Código del EE objetivo.
         codigos_elementos: Lista de códigos de EE para fusionar o eliminar.
-        nuevo_nombre: Nuevo nombre del EE.
+        nuevo_nombre: Nuevo nombre del EE (o etiqueta del escenario si ``accion='clonar'``).
         nuevo_codigo: Nuevo código del EE (reescribe referencias en la red).
         relacion_interna: ``paralelo`` (MAX) o ``secuencial`` (SUM).
         predecesoras_internas: Lista de predecesoras (ej. ``['EE-01:FC', 'EE-02:CC+3d']``).
-        num_equipos: Número de cuadrillas del EE.
+        num_equipos: Número de cuadrillas del EE (o factor multiplicador si ``accion='clonar'``).
         produccion_diaria_eur: Producción diaria EUR del EE.
         duracion_fija_dias: Fija manualmente la duración del EE en días.
         limpiar_duracion_fija: Si True elimina la duración fija manual.
@@ -1242,6 +1248,7 @@ def editar_propuesta_elementos(
         factor_climatico_pct: Porcentaje de pérdida climática.
         turnos_por_dia: Turnos diarios de trabajo.
         regenerar_red: Si True recalcula automáticamente todas las precedencias.
+        calendario_config: Configuración de calendario laboral (``perfil``, ``jornada_verano``, ``incluir_puentes_convenio``, ``trasladar_domingos``, ``festivos_extra``).
     """
     try:
         store = get_proposal_store()
@@ -1285,6 +1292,7 @@ def editar_propuesta_elementos(
             factor_climatico_pct=factor_climatico_pct,
             turnos_por_dia=turnos_por_dia,
             regenerar_red=regenerar_red,
+            calendario_config=calendario_config,
         )
     except Exception as exc:
         logger.exception("Error inesperado en editar_propuesta_elementos")

@@ -62,6 +62,9 @@ CRITICAL_RELATIVE_FILES: tuple[str, ...] = (
     "src/msproject_mcp/server.py",
     "src/msproject_mcp/inspector.py",
     "src/msproject_mcp/mspdi_exporter.py",
+    "src/msproject_mcp/mspdi_auditor.py",
+    "src/msproject_mcp/work_calendar.py",
+    "src/msproject_mcp/dashboard_exporter.py",
     "docs/MANUAL_TECNICO_USUARIO.pdf",
 )
 
