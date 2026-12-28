@@ -186,6 +186,12 @@ def summarize_tool_result(
                 highlights.append(f"{k}={res_sum[k]}")
         if parsed.get("propuesta_id"):
             highlights.insert(0, f"propuesta_id={parsed['propuesta_id']}")
+        rcpsp_info = parsed.get("nivelacion_rcpsp")
+        if isinstance(rcpsp_info, dict):
+            if rcpsp_info.get("plazo_despues_dias") is not None:
+                highlights.append(f"plazo_rcpsp={rcpsp_info['plazo_despues_dias']}")
+            if rcpsp_info.get("impacto_plazo_dias") is not None:
+                highlights.append(f"impacto_plazo_dias={rcpsp_info['impacto_plazo_dias']}")
     elif "propuesta" in lowered or "proponer_elementos" in lowered:
         for k in (
             "propuesta_id",

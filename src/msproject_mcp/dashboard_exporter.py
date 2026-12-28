@@ -240,6 +240,12 @@ def export_proposal_dashboard_html(
         "dcma_grade": dcma_grade,
         "dcma_indicadores": dcma_inds,
         "riesgo_mc": riesgo_mc,
+        "rcpsp_info": (
+            prop["ultima_nivelacion_rcpsp"]
+            if isinstance(prop.get("ultima_nivelacion_rcpsp"), dict)
+            and int(prop["ultima_nivelacion_rcpsp"].get("version") or -1) == version
+            else None
+        ),
         "comparativa": comparison_payload,
     }
 
@@ -919,7 +925,12 @@ def export_proposal_dashboard_html(
       }}).join("");
 
       const rSum = DATA.recursos_resumen || {{}};
-      document.getElementById("resSub").textContent = (rSum.total_recursos_activos || 0) + " recursos · " + fmtNum(rSum.total_horas_trabajo || 0, 0) + " h · " + (rSum.sobreasignados_count || 0) + " sobreasignados";
+      const rcpspTxt = DATA.rcpsp_info
+        ? (" · RCPSP (" + DATA.rcpsp_info.regla_seleccionada + "/" + DATA.rcpsp_info.esquema_seleccionado +
+           "): " + fmtNum(DATA.rcpsp_info.plazo_antes_dias, 1) + " → " + fmtNum(DATA.rcpsp_info.plazo_despues_dias, 1) +
+           " d (" + (Number(DATA.rcpsp_info.impacto_plazo_dias || 0) >= 0 ? "+" : "") + fmtNum(DATA.rcpsp_info.impacto_plazo_dias, 1) + " d)")
+        : "";
+      document.getElementById("resSub").textContent = (rSum.total_recursos_activos || 0) + " recursos · " + fmtNum(rSum.total_horas_trabajo || 0, 0) + " h · " + (rSum.sobreasignados_count || 0) + " sobreasignados" + rcpspTxt;
       document.getElementById("resBody").innerHTML = (DATA.recursos || []).map(r =>
         '<tr><td>' + esc(r.nombre) + '</td><td>' + esc(r.grupo || r.tipo) + '</td><td class="num">' + fmtEur(r.tarifa) +
         '</td><td class="num">' + fmtNum(r.max_u, 2) + '</td><td class="num">' + fmtNum(r.pico_u, 2) +

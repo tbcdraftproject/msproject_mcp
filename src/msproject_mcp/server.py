@@ -1560,6 +1560,8 @@ def planificar_recursos_propuesta(
         "configurar",
         "ajustar_capacidad_al_pico",
         "nivelar_sobreasignaciones",
+        "simular_rcpsp",
+        "nivelar_rcpsp",
     ] = "consultar",
     modo_recursos: Literal["auto", "banco_cuadrillas", "apu_bc3"] | None = None,
     modo_coste_recursos: Literal["conciliar_bac", "solo_horas", "coste_recursos"] | None = None,
@@ -1568,15 +1570,27 @@ def planificar_recursos_propuesta(
     incluir_materiales_apu: bool | None = None,
     factor_tarifa: float | None = None,
     overrides_recursos: dict[str, dict[str, Any]] | None = None,
+    regla_prioridad: Literal[
+        "auto_optima",
+        "holgura_minima",
+        "fin_temprano",
+        "mayor_trabajo",
+        "mayor_bac",
+        "orden_edt",
+    ] = "auto_optima",
+    esquema_sgs: Literal["auto", "serial", "paralelo"] = "auto",
+    ajustar_cuadrillas_a_capacidad: bool = True,
+    excluir_recursos_loe: bool = True,
 ) -> dict[str, Any]:
-    """Planifica recursos, tarifas y sobreasignaciones sobre una propuesta antes del volcado.
+    """Planifica recursos, tarifas y sobreasignaciones (incluyendo nivelación RCPSP) antes del volcado.
 
     Extrae mano de obra, maquinaria y materiales opcionales del APU ``.bc3`` o sintetiza
-    cuadrillas del banco ingenieril, detecta picos concurrentes y permite nivelar en 1 clic.
+    cuadrillas del banco ingenieril, detecta picos concurrentes y permite nivelar en 1 clic
+    (ingenuo o RCPSP con tope duro de capacidad multi-cuadrilla y 5 reglas heurísticas).
 
     Args:
         propuesta_id: Identificador de la propuesta (omite para usar la activa).
-        accion: ``consultar``, ``configurar``, ``ajustar_capacidad_al_pico`` o ``nivelar_sobreasignaciones``.
+        accion: ``consultar``, ``configurar``, ``ajustar_capacidad_al_pico``, ``nivelar_sobreasignaciones``, ``simular_rcpsp`` o ``nivelar_rcpsp``.
         modo_recursos: Origen de recursos (``auto``, ``banco_cuadrillas`` o ``apu_bc3``).
         modo_coste_recursos: Conciliación frente al BAC (``conciliar_bac``, ``solo_horas`` o ``coste_recursos``).
         incluir_mano_obra: Si True incluye cuadrillas / mano de obra en la asignación.
@@ -1584,15 +1598,23 @@ def planificar_recursos_propuesta(
         incluir_materiales_apu: Si True añade los principales materiales APU del ``.bc3`` como recursos Material.
         factor_tarifa: Multiplicador global sobre las tarifas base (por defecto 1.0).
         overrides_recursos: Mapa ``res_key -> {tarifa_estandar, tarifa_horas_extra, coste_por_uso, unidades_maximas, activo}``.
+        regla_prioridad: Regla RCPSP (``auto_optima``, ``holgura_minima``, ``fin_temprano``, ``mayor_trabajo``, ``mayor_bac``, ``orden_edt``).
+        esquema_sgs: Esquema de generación de cronograma RCPSP (``auto``, ``serial`` SSGS o ``paralelo`` PSGS).
+        ajustar_cuadrillas_a_capacidad: Si True ajusta elementos individuales cuya demanda supera ``unidades_maximas``.
+        excluir_recursos_loe: Si True evita serializar hamacas transversales ``Soporte LOE``.
 
     Returns:
         Diccionario JSON con ``resumen``, ``catalogo_recursos``, ``sobreasignaciones``,
-        ``asignaciones_por_elemento`` y ``puede_deshacer``.
+        ``asignaciones_por_elemento``, ``nivelacion_rcpsp`` (en acciones RCPSP) y ``puede_deshacer``.
     """
     try:
         store = get_proposal_store()
         excel_eng: ExcelCalculationEngine | None = None
-        if str(accion or "").strip().lower() == "nivelar_sobreasignaciones":
+        if str(accion or "").strip().lower() in (
+            "nivelar_sobreasignaciones",
+            "simular_rcpsp",
+            "nivelar_rcpsp",
+        ):
             snap = store.get_proposal_snapshot(propuesta_id)
             snap_cfg = (snap.get("config") or {}) if snap else {}
             if snap and not snap_cfg.get("ruta_bc3"):
@@ -1607,6 +1629,10 @@ def planificar_recursos_propuesta(
             incluir_materiales_apu=incluir_materiales_apu,
             factor_tarifa=factor_tarifa,
             overrides_recursos=overrides_recursos,
+            regla_prioridad=regla_prioridad,
+            esquema_sgs=esquema_sgs,
+            ajustar_cuadrillas_a_capacidad=ajustar_cuadrillas_a_capacidad,
+            excluir_recursos_loe=excluir_recursos_loe,
             excel_engine=excel_eng,
         )
     except Exception as exc:

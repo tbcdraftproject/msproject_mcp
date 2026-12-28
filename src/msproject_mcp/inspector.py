@@ -1919,6 +1919,39 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         <div id="resOverallocList" style="font-size:0.78rem;color:#fecaca;"></div>
       </div>
 
+      <div id="resRcpspPanel" style="background:var(--panel-alt);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;font-size:0.78rem;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+          <strong style="font-size:0.82rem;color:#7dd3fc;align-self:center;margin-right:4px;">⚡ Nivelación RCPSP (límite duro)</strong>
+          <label style="display:flex;flex-direction:column;gap:2px;color:var(--muted);">Regla prioridad
+            <select id="resRcpspRule" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:4px 6px;">
+              <option value="auto_optima" selected>Auto óptima (5 reglas)</option>
+              <option value="holgura_minima">Holgura mínima (MINSLK)</option>
+              <option value="fin_temprano">Fin temprano (EFT)</option>
+              <option value="mayor_trabajo">Mayor carga/trabajo (GRPW)</option>
+              <option value="mayor_bac">Mayor BAC (MAXBAC)</option>
+              <option value="orden_edt">Orden EDT (FCFS)</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:2px;color:var(--muted);">Esquema
+            <select id="resRcpspScheme" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:4px 6px;">
+              <option value="auto" selected>Auto (SSGS + PSGS)</option>
+              <option value="serial">Serial (SSGS)</option>
+              <option value="paralelo">Paralelo (PSGS)</option>
+            </select>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:4px;padding-bottom:5px;cursor:pointer;" title="Ajusta automáticamente los EEs cuya demanda individual ya supera la capacidad máxima">
+            <input id="resRcpspCapCrews" type="checkbox" checked /> Ajustar EE &gt; Cap. máx.
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:4px;padding-bottom:5px;cursor:pointer;" title="Evita serializar hamacas transversales de Seguridad y Salud / Soporte LOE">
+            <input id="resRcpspExclLoe" type="checkbox" checked /> Excluir hamacas LOE
+          </label>
+          <span style="flex:1;"></span>
+          <button class="secondary" style="padding:5px 9px;font-size:0.76rem;" onclick="runRcpspLeveling('simular_rcpsp')">🔍 Simular impacto RCPSP</button>
+          <button class="primary" style="padding:5px 9px;font-size:0.76rem;background:#0369a1;" onclick="runRcpspLeveling('nivelar_rcpsp')">⚡ Nivelar RCPSP (tope duro)</button>
+        </div>
+      </div>
+      <div id="resRcpspReportBox" style="display:none;margin-bottom:10px;"></div>
+
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
         <strong style="font-size:0.86rem;">Hoja de Recursos editable</strong>
         <button class="approve" style="padding:6px 12px;font-size:0.8rem;" onclick="saveResourceOverrides()">💾 Guardar tarifas y capacidades</button>
@@ -6201,6 +6234,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         return;
       }
       document.getElementById("resStatusBanner").style.display = "none";
+      const rcpspBox = document.getElementById("resRcpspReportBox");
+      if (rcpspBox) { rcpspBox.style.display = "none"; rcpspBox.innerHTML = ""; }
       document.getElementById("resourcesModal").classList.add("open");
       await loadProposalResources();
     }
@@ -6260,6 +6295,10 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         overBox.style.display = "none";
       }
 
+      if (data.nivelacion_rcpsp) {
+        renderRcpspReport(data.nivelacion_rcpsp, Boolean(data.simulacion_sin_aplicar));
+      }
+
       const tbody = document.getElementById("resCatalogBody");
       if (!resState.catalog.length) {
         tbody.innerHTML = "<tr><td colspan='10' style='color:var(--muted);text-align:center;padding:12px;'>No hay recursos generados con los filtros actuales.</td></tr>";
@@ -6309,6 +6348,145 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
       document.getElementById("resEeBreakdown").innerHTML = `<table class="dcma-table"><thead><tr><th>EE</th><th>Nombre</th><th>Horas</th><th>Tarifas</th><th>Fijo Res.</th><th>BAC</th></tr></thead><tbody>${eeRows}</tbody></table>`;
     }
 
+    function _collectResourceOverridesFromTable() {
+      const overrides = {};
+      document.querySelectorAll(".res-act-chk").forEach(chk => {
+        const k = chk.dataset.key;
+        overrides[k] = overrides[k] || {};
+        overrides[k].activo = Boolean(chk.checked);
+      });
+      document.querySelectorAll(".res-rate-inp").forEach(inp => {
+        const k = inp.dataset.key;
+        const v = inp.value.trim();
+        if (v !== "") {
+          const parsed = parseFloat(v);
+          if (Number.isFinite(parsed) && parsed >= 0) {
+            overrides[k] = overrides[k] || {};
+            overrides[k].tarifa_estandar = parsed;
+          }
+        }
+      });
+      document.querySelectorAll(".res-cap-inp").forEach(inp => {
+        const k = inp.dataset.key;
+        const v = inp.value.trim();
+        if (v !== "") {
+          const parsed = parseFloat(v);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            overrides[k] = overrides[k] || {};
+            overrides[k].unidades_maximas = parsed;
+          }
+        }
+      });
+      return overrides;
+    }
+
+    function renderRcpspReport(rcpsp, isSim) {
+      const box = document.getElementById("resRcpspReportBox");
+      if (!box || !rcpsp) return;
+      const fmtN = (v, d = 1) => Number(v || 0).toLocaleString("es-ES", { minimumFractionDigits: 0, maximumFractionDigits: d });
+      const badge = isSim
+        ? `<span class="audit-pill warn">Simulación (sin aplicar)</span>`
+        : `<span class="audit-pill ok">Aplicado</span>`;
+      const impD = Number(rcpsp.impacto_plazo_dias || 0);
+      const impP = Number(rcpsp.impacto_plazo_pct || 0);
+      const links = Array.isArray(rcpsp.vinculos_fc_anadidos) ? rcpsp.vinculos_fc_anadidos : [];
+      const caps = Array.isArray(rcpsp.ajustes_cuadrillas_individuales) ? rcpsp.ajustes_cuadrillas_individuales : [];
+      const comp = Array.isArray(rcpsp.comparativa_reglas) ? rcpsp.comparativa_reglas : [];
+      const bn = Array.isArray(rcpsp.recursos_cuello_botella) ? rcpsp.recursos_cuello_botella : [];
+      const excInd = Array.isArray(rcpsp.elementos_exceden_capacidad_individual) ? rcpsp.elementos_exceden_capacidad_individual : [];
+
+      if (excInd.length && !comp.length) {
+        box.style.display = "block";
+        box.innerHTML = `<div class="diag-card warn">
+          <div class="diag-card-head"><strong>⚠️ Excesos individuales sobre capacidad máxima</strong>${badge}</div>
+          <div style="font-size:0.78rem;">${excInd.map(e => `<div><code>${escapeHtml(e.codigo_elemento)}</code> (${escapeHtml(e.recurso_limitante)}): ${e.unidades_antes} ud &gt; máx. ${e.capacidad_maxima} ud</div>`).join("")}</div>
+        </div>`;
+        return;
+      }
+
+      const compRows = comp.map(r => {
+        const mark = r.seleccionada ? `style="background:rgba(16,185,129,0.14);font-weight:700;"` : "";
+        const dSign = Number(r.impacto_plazo_dias || 0) >= 0 ? "+" : "";
+        return `<tr ${mark}>
+          <td>${escapeHtml(r.regla_etiqueta || r.regla)}${r.seleccionada ? " ⭐" : ""}</td>
+          <td>${escapeHtml(r.esquema)}</td>
+          <td style="text-align:right;">${fmtN(r.plazo_despues_dias, 2)} d</td>
+          <td style="text-align:right;">${dSign}${fmtN(r.impacto_plazo_dias, 2)} d</td>
+          <td style="text-align:right;">${r.tareas_desplazadas_count ?? 0}</td>
+          <td style="text-align:right;">${r.vinculos_fc_anadidos_count ?? 0}</td>
+        </tr>`;
+      }).join("");
+
+      const bnHtml = bn.length
+        ? `<div style="margin-top:6px;font-size:0.76rem;color:var(--muted);"><strong>Cuellos de botella:</strong> ` +
+          bn.map(b => `${escapeHtml(b.nombre_recurso)} (${b.pico_antes} → ${b.pico_despues} / máx. ${b.unidades_maximas} ud · util. ${fmtN(b.utilizacion_media_despues_pct, 0)}%)`).join(" · ") +
+          `</div>`
+        : "";
+      const linkHtml = links.length
+        ? `<div style="margin-top:4px;font-size:0.75rem;color:var(--muted);"><strong>Vínculos FC añadidos (${links.length}):</strong> ${links.slice(0, 12).map(l => `<code>${escapeHtml(l.hacia)} ← ${escapeHtml(l.vinculo)}</code>`).join(", ")}${links.length > 12 ? "…" : ""}</div>`
+        : "";
+
+      box.style.display = "block";
+      box.innerHTML = `<div class="diag-card ok" style="padding:10px;">
+        <div class="diag-card-head">
+          <strong>⚡ Informe RCPSP — ${escapeHtml(rcpsp.regla_etiqueta || rcpsp.regla_seleccionada || "")} (${escapeHtml(rcpsp.esquema_seleccionado || "auto")})</strong>
+          ${badge}
+        </div>
+        <div class="audit-kpis" style="margin:6px 0;">
+          <div class="audit-kpi"><div class="kpi-label">Plazo antes → después</div><div class="kpi-val">${fmtN(rcpsp.plazo_antes_dias, 1)} → ${fmtN(rcpsp.plazo_despues_dias, 1)} d</div><div style="font-size:0.7rem;color:var(--muted);">${impD >= 0 ? "+" : ""}${fmtN(impD, 1)} d (${impP >= 0 ? "+" : ""}${fmtN(impP, 1)}%)</div></div>
+          <div class="audit-kpi"><div class="kpi-label">Fechas fin calendario</div><div class="kpi-val" style="font-size:0.84rem;">${escapeHtml(rcpsp.fecha_fin_antes || "—")} → ${escapeHtml(rcpsp.fecha_fin_despues || "—")}</div></div>
+          <div class="audit-kpi"><div class="kpi-label">Vínculos FC / Ajustes EE</div><div class="kpi-val">${links.length} FC / ${caps.length} EE</div></div>
+          <div class="audit-kpi"><div class="kpi-label">Sobreasignaciones</div><div class="kpi-val">${rcpsp.sobreasignados_antes_count ?? 0} → ${rcpsp.sobreasignados_despues_count ?? 0}</div></div>
+        </div>
+        ${compRows ? `<table class="dcma-table" style="margin-top:4px;font-size:0.75rem;"><thead><tr><th>Regla heurística</th><th>Esquema</th><th style="text-align:right;">Plazo (d)</th><th style="text-align:right;">Δ Plazo</th><th style="text-align:right;">Tareas despl.</th><th style="text-align:right;">Vínc. FC</th></tr></thead><tbody>${compRows}</tbody></table>` : ""}
+        ${bnHtml}
+        ${linkHtml}
+      </div>`;
+    }
+
+    async function runRcpspLeveling(accion) {
+      if (!propState.activeId) return;
+      const overrides = _collectResourceOverridesFromTable();
+      const ruleVal = (document.getElementById("resRcpspRule") || {}).value || "auto_optima";
+      const schemeVal = (document.getElementById("resRcpspScheme") || {}).value || "auto";
+      const capChk = document.getElementById("resRcpspCapCrews");
+      const loeChk = document.getElementById("resRcpspExclLoe");
+      const payload = {
+        propuesta_id: propState.activeId,
+        accion: accion,
+        regla_prioridad: ruleVal,
+        esquema_sgs: schemeVal,
+        ajustar_cuadrillas_a_capacidad: capChk ? Boolean(capChk.checked) : true,
+        excluir_recursos_loe: loeChk ? Boolean(loeChk.checked) : true,
+      };
+      if (Object.keys(overrides).length) {
+        payload.overrides_recursos = overrides;
+      }
+      showResBanner(accion === "simular_rcpsp" ? "Calculando simulación RCPSP multi-heurística..." : "Aplicando nivelación RCPSP con tope duro...", "ok");
+      const out = await callMcpTool("planificar_recursos_propuesta", payload);
+      if (out.status !== "ok") {
+        showResBanner(`Error RCPSP: ${out.message || JSON.stringify(out)}`, "err");
+        return;
+      }
+      if (accion === "simular_rcpsp") {
+        if (out.nivelacion_rcpsp) {
+          renderRcpspReport(out.nivelacion_rcpsp, true);
+        }
+        const msg = out.aviso
+          ? out.aviso
+          : `${out.cambio_aplicado || "Simulación RCPSP lista."} (vista previa sin aplicar cambios).`;
+        showResBanner(msg, out.aviso ? "err" : "ok");
+      } else {
+        renderProposalResources(out);
+        const msg = out.aviso
+          ? out.aviso
+          : (out.cambio_aplicado || `Nivelación RCPSP aplicada (v${out.version}).`);
+        showResBanner(msg, out.aviso ? "err" : "ok");
+        await loadProposalSummary(propState.activeId);
+        if (propState.selectedCode) await inspectElement(propState.selectedCode);
+      }
+    }
+
     async function applyResourceOptions() {
       if (!propState.activeId) return;
       const out = await callMcpTool("planificar_recursos_propuesta", {
@@ -6332,28 +6510,7 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
 
     async function saveResourceOverrides() {
       if (!propState.activeId) return;
-      const overrides = {};
-      document.querySelectorAll(".res-act-chk").forEach(chk => {
-        const k = chk.dataset.key;
-        overrides[k] = overrides[k] || {};
-        overrides[k].activo = Boolean(chk.checked);
-      });
-      document.querySelectorAll(".res-rate-inp").forEach(inp => {
-        const k = inp.dataset.key;
-        const v = inp.value.trim();
-        if (v !== "") {
-          overrides[k] = overrides[k] || {};
-          overrides[k].tarifa_estandar = parseFloat(v);
-        }
-      });
-      document.querySelectorAll(".res-cap-inp").forEach(inp => {
-        const k = inp.dataset.key;
-        const v = inp.value.trim();
-        if (v !== "") {
-          overrides[k] = overrides[k] || {};
-          overrides[k].unidades_maximas = parseFloat(v);
-        }
-      });
+      const overrides = _collectResourceOverridesFromTable();
       const out = await callMcpTool("planificar_recursos_propuesta", {
         propuesta_id: propState.activeId,
         accion: "configurar",
@@ -6400,6 +6557,8 @@ _INSPECTOR_HTML = r"""<!DOCTYPE html>
         showResBanner(`Error al deshacer: ${out.message || out.mensaje}`, "err");
         return;
       }
+      const rcpspBox = document.getElementById("resRcpspReportBox");
+      if (rcpspBox) { rcpspBox.style.display = "none"; rcpspBox.innerHTML = ""; }
       await loadProposalResources();
       await loadProposalSummary(propState.activeId);
       showResBanner(`Cambio deshecho (ahora v${out.version}).`, "ok");

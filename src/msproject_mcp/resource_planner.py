@@ -10,6 +10,7 @@ y conciliación de costes frente al BAC.
 from __future__ import annotations
 
 import copy
+import math
 import re
 import unicodedata
 from typing import Any
@@ -1079,3 +1080,796 @@ def build_resource_leveling_operations(
             }
         )
     return ops
+
+
+RCPSP_PRIORITY_RULES: dict[str, str] = {
+    "auto_optima": "Automática multi-heurística (mínimo impacto en plazo)",
+    "holgura_minima": "Holgura mínima / Inicio tardío (MINSLK)",
+    "fin_temprano": "Fin más temprano (EFT)",
+    "mayor_trabajo": "Mayor carga de recursos / duración (GRPW)",
+    "mayor_bac": "Mayor peso económico BAC (MAXBAC)",
+    "orden_edt": "Orden constructivo EDT / WBS (FCFS)",
+}
+
+_EVAL_PRIORITY_RULES: tuple[str, ...] = (
+    "holgura_minima",
+    "fin_temprano",
+    "mayor_trabajo",
+    "mayor_bac",
+    "orden_edt",
+)
+
+
+def list_rcpsp_priority_rules() -> list[dict[str, str]]:
+    """Devuelve el catálogo serializable de reglas de prioridad RCPSP."""
+    return [{"id": k, "nombre": v} for k, v in RCPSP_PRIORITY_RULES.items()]
+
+
+def _restricted_work_capacities(
+    resource_plan: dict[str, Any],
+    *,
+    excluir_recursos_loe: bool = True,
+) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
+    caps: dict[str, float] = {}
+    cat_by_rk: dict[str, dict[str, Any]] = {}
+    for r in resource_plan.get("catalogo_recursos") or []:
+        rk = str(r.get("res_key") or "")
+        if not rk:
+            continue
+        cat_by_rk[rk] = r
+        if not r.get("activo", True):
+            continue
+        if r.get("tipo_recurso") != "trabajo":
+            continue
+        if r.get("unidades_maximas") is None:
+            continue
+        if excluir_recursos_loe and str(r.get("grupo") or "") == "Soporte LOE":
+            continue
+        caps[rk] = max(0.05, float(r["unidades_maximas"]))
+    return caps, cat_by_rk
+
+
+def build_single_task_capacity_capping_ops(
+    prop: dict[str, Any],
+    resource_plan: dict[str, Any],
+    *,
+    excluir_recursos_loe: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Genera ajustes para elementos cuya demanda individual ya supera la capacidad máxima."""
+    caps, cat_by_rk = _restricted_work_capacities(
+        resource_plan, excluir_recursos_loe=excluir_recursos_loe
+    )
+    if not caps:
+        return [], []
+
+    specs_by_code = {
+        str(sp.get("codigo_elemento") or ""): sp for sp in (prop.get("elementos_spec") or [])
+    }
+    ops: list[dict[str, Any]] = []
+    details: list[dict[str, Any]] = []
+
+    for ae in resource_plan.get("asignaciones_por_elemento") or []:
+        code = str(ae.get("codigo_elemento") or "")
+        if not code:
+            continue
+        recs = list(ae.get("recursos") or [])
+        work_recs = [r for r in recs if r.get("tipo_recurso") == "trabajo"]
+        if not work_recs:
+            continue
+        if excluir_recursos_loe and all(
+            str(r.get("grupo") or "") == "Soporte LOE" for r in work_recs
+        ):
+            continue
+
+        exceeded: list[tuple[dict[str, Any], float, float]] = []
+        for r in work_recs:
+            rk = str(r.get("res_key") or "")
+            if rk not in caps:
+                continue
+            u_val = float(r.get("unidades") or 0.0)
+            c_val = caps[rk]
+            if u_val > c_val + 1e-4:
+                exceeded.append((r, u_val, c_val))
+        if not exceeded:
+            continue
+
+        ratio_max = max(u_val / c_val for _, u_val, c_val in exceeded)
+        lim_rec, lim_u, lim_cap = max(exceeded, key=lambda item: item[1] / item[2])
+        lim_name = str(
+            lim_rec.get("nombre_recurso")
+            or (cat_by_rk.get(str(lim_rec.get("res_key") or "")) or {}).get("nombre_recurso")
+            or lim_rec.get("res_key")
+            or ""
+        )
+        dur_antes = max(0.5, float(ae.get("duracion_dias") or 0.5))
+        has_apu_exceeded = any(str(r.get("origen") or "") == "apu_bc3" for r, _, _ in exceeded)
+        sp = specs_by_code.get(code) or {}
+
+        if has_apu_exceeded:
+            nueva_dur = round(math.ceil(dur_antes * ratio_max * 100.0 + 1.0) / 100.0, 2)
+            ops.append(
+                {
+                    "accion": "modificar_elemento",
+                    "codigo_elemento": code,
+                    "duracion_fija_dias": nueva_dur,
+                }
+            )
+            details.append(
+                {
+                    "codigo_elemento": code,
+                    "tipo_ajuste": "duracion_apu",
+                    "equipos_antes": None,
+                    "equipos_despues": None,
+                    "duracion_antes_dias": round(dur_antes, 2),
+                    "duracion_fija_despues_dias": nueva_dur,
+                    "recurso_limitante": lim_name,
+                    "unidades_antes": round(lim_u, 2),
+                    "capacidad_maxima": round(lim_cap, 2),
+                }
+            )
+        else:
+            bank_exceeded = [(r, u_val, c_val) for r, u_val, c_val in exceeded]
+            u_act = max(u_val for _, u_val, _ in bank_exceeded)
+            cap_min_bank = min(c_val for _, _, c_val in bank_exceeded)
+            nuevo_eq = round(
+                min(cap_min_bank, max(0.1, math.floor((u_act / ratio_max) * 100.0) / 100.0)),
+                2,
+            )
+            op_item: dict[str, Any] = {
+                "accion": "modificar_elemento",
+                "codigo_elemento": code,
+                "num_equipos": nuevo_eq,
+            }
+            new_fix: float | None = None
+            if sp.get("duracion_fija_dias") is not None:
+                new_fix = round(float(sp["duracion_fija_dias"]) * ratio_max, 2)
+                op_item["duracion_fija_dias"] = new_fix
+            ops.append(op_item)
+            details.append(
+                {
+                    "codigo_elemento": code,
+                    "tipo_ajuste": "cuadrillas",
+                    "equipos_antes": round(u_act, 2),
+                    "equipos_despues": nuevo_eq,
+                    "duracion_antes_dias": round(dur_antes, 2),
+                    "duracion_fija_despues_dias": new_fix,
+                    "recurso_limitante": lim_name,
+                    "unidades_antes": round(lim_u, 2),
+                    "capacidad_maxima": round(lim_cap, 2),
+                }
+            )
+
+    return ops, details
+
+
+def _resource_interval_fits(
+    t_start: float,
+    t_end: float,
+    dem_j: dict[str, float],
+    scheduled: list[str],
+    S: dict[str, float],
+    F: dict[str, float],
+    demands: dict[str, dict[str, float]],
+    caps: dict[str, float],
+) -> bool:
+    if not dem_j or t_end <= t_start + 1e-9:
+        return True
+    pts_set: set[float] = {t_start, t_end}
+    active_rel: list[str] = []
+    for m in scheduled:
+        sm = S[m]
+        fm = F[m]
+        if fm <= t_start + 1e-7 or sm >= t_end - 1e-7:
+            continue
+        if any(rk in demands[m] for rk in dem_j):
+            active_rel.append(m)
+            if t_start < sm < t_end:
+                pts_set.add(sm)
+            if t_start < fm < t_end:
+                pts_set.add(fm)
+    if not active_rel:
+        return all(uj <= caps[rk] + 1e-5 for rk, uj in dem_j.items())
+    pts = sorted(pts_set)
+    for a, b in zip(pts, pts[1:]):
+        if b - a <= 1e-7:
+            continue
+        mid = 0.5 * (a + b)
+        for rk, uj in dem_j.items():
+            used = 0.0
+            for m in active_rel:
+                if S[m] <= mid < F[m]:
+                    used += demands[m].get(rk, 0.0)
+            if used + uj > caps[rk] + 1e-5:
+                return False
+    return True
+
+
+def _compute_forward_cpm_codes(
+    codes: list[str],
+    durs: dict[str, float],
+    preds_map: dict[str, list[tuple[str, str, float]]],
+) -> tuple[dict[str, float], dict[str, float], float]:
+    es_out: dict[str, float] = {}
+    ef_out: dict[str, float] = {}
+    remaining = list(codes)
+    guard = len(remaining) * 2 + 5
+    while remaining and guard > 0:
+        guard -= 1
+        progressed = False
+        nxt_rem: list[str] = []
+        for c in remaining:
+            edges = preds_map.get(c) or []
+            if all(pc in ef_out for pc, _, _ in edges):
+                dc = durs[c]
+                if not edges:
+                    es_v = 0.0
+                else:
+                    cands: list[float] = []
+                    for pc, lt, lag in edges:
+                        if lt == "FS":
+                            cands.append(ef_out[pc] + lag)
+                        elif lt == "SS":
+                            cands.append(es_out[pc] + lag)
+                        elif lt == "FF":
+                            cands.append(ef_out[pc] + lag - dc)
+                        else:
+                            cands.append(es_out[pc] + lag - dc)
+                    es_v = max(0.0, max(cands))
+                es_out[c] = es_v
+                ef_out[c] = es_v + dc
+                progressed = True
+            else:
+                nxt_rem.append(c)
+        remaining = nxt_rem
+        if not progressed:
+            break
+    for c in remaining:
+        es_out[c] = 0.0
+        ef_out[c] = durs[c]
+    makespan = max(ef_out.values(), default=0.0)
+    return es_out, ef_out, makespan
+
+
+def _compute_resource_utilization_pct(
+    intervals: list[tuple[float, float, float, str]],
+    cap: float,
+    horizon: float,
+) -> float:
+    if cap <= 1e-6 or horizon <= 1e-6:
+        return 0.0
+    total_unit_days = sum(max(0.0, ef - es) * max(0.0, u) for es, ef, u, _ in intervals)
+    return round(min(999.9, (total_unit_days / (cap * horizon)) * 100.0), 1)
+
+
+def solve_rcpsp_leveling(
+    prop: dict[str, Any],
+    resource_plan: dict[str, Any],
+    cpm_by_code: dict[str, dict[str, Any]],
+    *,
+    regla_prioridad: str = "auto_optima",
+    esquema_sgs: str = "auto",
+    excluir_recursos_loe: bool = True,
+) -> dict[str, Any]:
+    """Resuelve la nivelación RCPSP multi-heurística (SSGS + PSGS) con tope duro de capacidad.
+
+    Evalúa 5 reglas clásicas de prioridad y codifica la mejor planificación factible en
+    vínculos nativos ``FC`` acíclicos compatibles con ``ProposalStore``, MSPDI y MS Project COM.
+    """
+    plan = prop.get("plan") or {}
+    cfg = prop.get("config") or {}
+    elementos = list(plan.get("elementos") or [])
+    codes = [str(el.get("codigo_elemento") or "") for el in elementos if el.get("codigo_elemento")]
+    known_codes = set(codes)
+    if not codes:
+        return {
+            "operaciones_red": [],
+            "overrides_loe_sugeridos": {},
+            "regla_seleccionada": "auto_optima",
+            "regla_etiqueta": RCPSP_PRIORITY_RULES["auto_optima"],
+            "esquema_seleccionado": "serial",
+            "plazo_antes_dias": 0.0,
+            "plazo_despues_dias": 0.0,
+            "impacto_plazo_dias": 0.0,
+            "impacto_plazo_pct": 0.0,
+            "tareas_desplazadas_count": 0,
+            "retraso_maximo_tarea_dias": 0.0,
+            "vinculos_fc_anadidos": [],
+            "comparativa_reglas": [],
+            "recursos_cuello_botella": [],
+            "recursos_loe_ajustados": [],
+        }
+
+    default_type_en = str(cfg.get("tipo_vinculo_en") or "FS").upper()
+    if default_type_en not in ("FS", "SS", "FF", "SF"):
+        default_type_en = "FS"
+    default_lag = float(cfg.get("retardo_dias") or 0.0)
+    seq_link = bool(cfg.get("vincular_elementos_secuencialmente", True)) and (
+        str(cfg.get("modo_red") or "constructiva").lower() != "ninguna"
+    )
+
+    durs = {
+        str(el["codigo_elemento"]): max(0.0, float(el.get("duracion_dias") or 0.0))
+        for el in elementos
+        if el.get("codigo_elemento")
+    }
+    bacs = {
+        str(el["codigo_elemento"]): max(0.0, float(el.get("bac_coste_con_ci") or 0.0))
+        for el in elementos
+        if el.get("codigo_elemento")
+    }
+    orders = {
+        str(el["codigo_elemento"]): int(el.get("orden") or i)
+        for i, el in enumerate(elementos, start=1)
+        if el.get("codigo_elemento")
+    }
+
+    has_explicit_preds = any(bool(el.get("predecesoras_internas")) for el in elementos)
+    tech_preds: dict[str, list[tuple[str, str, float]]] = {c: [] for c in codes}
+    tech_succs: dict[str, list[tuple[str, str, float]]] = {c: [] for c in codes}
+    raw_preds_by_code: dict[str, list[str]] = {c: [] for c in codes}
+
+    for el in elementos:
+        c = str(el.get("codigo_elemento") or "")
+        if not c:
+            continue
+        raw_list = [str(p).strip() for p in (el.get("predecesoras_internas") or []) if str(p).strip()]
+        raw_preds_by_code[c] = list(raw_list)
+        for raw_p in raw_list:
+            p_code, ltype, lag = parse_wbs_predecessor_spec(
+                raw_p,
+                known_codes=known_codes,
+                default_type_en=default_type_en,  # type: ignore[arg-type]
+                default_lag_days=default_lag,
+            )
+            if p_code in known_codes and p_code != c:
+                edge = (p_code, ltype, float(lag))
+                if edge not in tech_preds[c]:
+                    tech_preds[c].append(edge)
+                    tech_succs[p_code].append((c, ltype, float(lag)))
+
+    if not has_explicit_preds and seq_link and len(codes) > 1:
+        suf = default_type_en
+        if abs(default_lag) > 1e-6:
+            suf = f"{default_type_en}{default_lag:+g}d"
+        for prev_c, curr_c in zip(codes, codes[1:]):
+            edge = (prev_c, default_type_en, default_lag)
+            tech_preds[curr_c].append(edge)
+            tech_succs[prev_c].append((curr_c, default_type_en, default_lag))
+            raw_preds_by_code[curr_c].append(f"{prev_c}:{suf}")
+
+    caps, cat_by_rk = _restricted_work_capacities(
+        resource_plan, excluir_recursos_loe=excluir_recursos_loe
+    )
+
+    # Registrar recursos Soporte LOE sobreasignados para ajustar su capacidad sin serializarlos
+    overrides_loe_sugeridos: dict[str, dict[str, Any]] = {}
+    recursos_loe_ajustados: list[dict[str, Any]] = []
+    if excluir_recursos_loe:
+        for over in resource_plan.get("sobreasignaciones") or []:
+            rk = str(over.get("res_key") or "")
+            cat_row = cat_by_rk.get(rk) or {}
+            if str(cat_row.get("grupo") or "") == "Soporte LOE":
+                peak_u = round(float(over.get("pico_unidades") or 1.0), 2)
+                overrides_loe_sugeridos[rk] = {"unidades_maximas": peak_u}
+                recursos_loe_ajustados.append(
+                    {
+                        "res_key": rk,
+                        "nombre_recurso": str(over.get("nombre_recurso") or rk),
+                        "capacidad_antes": round(float(over.get("unidades_maximas") or 1.0), 2),
+                        "capacidad_ajustada_pico": peak_u,
+                    }
+                )
+
+    demands: dict[str, dict[str, float]] = {c: {} for c in codes}
+    for ae in resource_plan.get("asignaciones_por_elemento") or []:
+        c = str(ae.get("codigo_elemento") or "")
+        if c not in demands:
+            continue
+        for r in ae.get("recursos") or []:
+            rk = str(r.get("res_key") or "")
+            u_val = float(r.get("unidades") or 0.0)
+            if rk in caps and u_val > 0.0:
+                demands[c][rk] = demands[c].get(rk, 0.0) + u_val
+
+    es0_map, ef0_map, plazo_antes_cpm = _compute_forward_cpm_codes(codes, durs, tech_preds)
+    plazo_antes = max(
+        plazo_antes_cpm,
+        float(plan.get("duracion_estimada_red_dias") or 0.0),
+    )
+
+    def _prio_key(c: str, rule_key: str) -> tuple[Any, ...]:
+        info = (cpm_by_code or {}).get(c) or {}
+        es_v = float(info.get("es_dias", es0_map.get(c, 0.0)))
+        ef_v = float(info.get("ef_dias", ef0_map.get(c, es_v + durs[c])))
+        slack_v = float(info.get("holgura_total_dias", 0.0))
+        ls_v = es_v + slack_v
+        work_w = sum((u / caps[rk]) * durs[c] for rk, u in demands[c].items())
+        if rule_key == "holgura_minima":
+            return (ls_v, slack_v, es_v, -durs[c], orders[c])
+        if rule_key == "fin_temprano":
+            return (ef_v, slack_v, es_v, orders[c])
+        if rule_key == "mayor_trabajo":
+            return (-work_w, ls_v, -durs[c], orders[c])
+        if rule_key == "mayor_bac":
+            return (-bacs[c], ls_v, orders[c])
+        return (es_v, orders[c])
+
+    def _tech_bound(j: str, S: dict[str, float], F: dict[str, float]) -> float:
+        dj = durs[j]
+        rj = 0.0
+        for pc, lt, lag in tech_preds[j]:
+            if pc not in F:
+                continue
+            if lt == "FS":
+                cand = F[pc] + lag
+            elif lt == "SS":
+                cand = S[pc] + lag
+            elif lt == "FF":
+                cand = F[pc] + lag - dj
+            else:
+                cand = S[pc] + lag - dj
+            if cand > rj:
+                rj = cand
+        return rj
+
+    def _encode_and_verify(
+        rule_key: str,
+        scheme: str,
+        S: dict[str, float],
+        F: dict[str, float],
+        scheduled_order: list[str],
+    ) -> dict[str, Any]:
+        preds_out_str: dict[str, list[str]] = {c: list(raw_preds_by_code[c]) for c in codes}
+        preds_out_edges: dict[str, list[tuple[str, str, float]]] = {
+            c: list(tech_preds[c]) for c in codes
+        }
+        existing_pairs: dict[str, set[str]] = {
+            c: {pc for pc, _, _ in tech_preds[c]} for c in codes
+        }
+        added_links: list[dict[str, Any]] = []
+        modified_codes: set[str] = set()
+
+        def _add_fc(src: str, dst: str, lag: float = 0.0) -> None:
+            if src == dst or src in existing_pairs[dst]:
+                return
+            lag_r = round(max(0.0, lag), 2)
+            tok = f"{src}:FC" if lag_r <= 1e-4 else f"{src}:FC+{lag_r:g}d"
+            preds_out_str[dst].append(tok)
+            preds_out_edges[dst].append((src, "FS", lag_r))
+            existing_pairs[dst].add(src)
+            modified_codes.add(dst)
+            added_links.append({"desde": src, "hacia": dst, "vinculo": tok})
+
+        # Paso A: transferir recursos de tareas previas en pi que terminan en S[j]
+        for pos_j, j in enumerate(scheduled_order):
+            prior_tasks = scheduled_order[:pos_j]
+            if not prior_tasks:
+                continue
+            rj = _tech_bound(j, S, F)
+            if S[j] <= rj + 1e-5:
+                continue
+            dem_j = demands[j]
+            shared_cands = [
+                m
+                for m in prior_tasks
+                if abs(F[m] - S[j]) <= 1e-2 and (set(demands[m]) & set(dem_j))
+            ]
+            if not shared_cands:
+                shared_cands = [m for m in prior_tasks if abs(F[m] - S[j]) <= 1e-2]
+            if shared_cands:
+                p_star = max(
+                    shared_cands,
+                    key=lambda m: max(
+                        (demands[m][rk] / caps[rk] for rk in (set(demands[m]) & set(dem_j))),
+                        default=0.0,
+                    ),
+                )
+                _add_fc(p_star, j, 0.0)
+            else:
+                # Si S[j] quedó ligeramente por encima de todo F[m], anclar con lag mínimo
+                earlier = [m for m in prior_tasks if F[m] <= S[j] + 1e-4]
+                if earlier:
+                    p_anchor = max(earlier, key=lambda m: F[m])
+                    _add_fc(p_anchor, j, S[j] - F[p_anchor])
+
+        # Paso B: verificar pase CPM real y cerrar cualquier desfase residual por SS/FF o liberación parcial
+        es_cpm, ef_cpm, mk_cpm = _compute_forward_cpm_codes(codes, durs, preds_out_edges)
+        for pos_j, j in enumerate(scheduled_order):
+            if S[j] - es_cpm[j] > 1e-2 and pos_j > 0:
+                prior_tasks = scheduled_order[:pos_j]
+                earlier = [m for m in prior_tasks if ef_cpm[m] <= S[j] + 1e-3]
+                if earlier:
+                    p_anc = max(earlier, key=lambda m: ef_cpm[m])
+                    gap = max(0.0, S[j] - ef_cpm[p_anc])
+                    _add_fc(p_anc, j, gap)
+                    es_cpm, ef_cpm, mk_cpm = _compute_forward_cpm_codes(codes, durs, preds_out_edges)
+
+        # Paso C: salvaguarda por barrido sweep-line en caso de liberación fraccionaria o solape residual
+        pos_map = {c: i for i, c in enumerate(scheduled_order)}
+        for _guard in range(max(4, len(codes) * 2)):
+            fixed_any = False
+            for rk, cap in caps.items():
+                ivs = [
+                    (es_cpm[c], ef_cpm[c], demands[c][rk], c)
+                    for c in codes
+                    if rk in demands[c] and durs[c] > 1e-9
+                ]
+                sw = _compute_sweep_peak(ivs, cap)
+                if not sw["sobreasignado"]:
+                    continue
+                win = sw.get("ventana_pico") or {}
+                conc = [c for c in (win.get("elementos_concurrentes") or []) if c in pos_map]
+                if len(conc) < 2:
+                    continue
+                conc.sort(key=lambda c: (pos_map[c], orders[c]))
+                later = conc[-1]
+                # Buscar el antecesor más temprano en conc cuya liberación baje el pico
+                for earlier_c in conc[:-1]:
+                    if earlier_c not in existing_pairs[later]:
+                        _add_fc(earlier_c, later, 0.0)
+                        fixed_any = True
+                        break
+                if fixed_any:
+                    break
+            if not fixed_any:
+                break
+            es_cpm, ef_cpm, mk_cpm = _compute_forward_cpm_codes(codes, durs, preds_out_edges)
+
+        overs_after = 0
+        for rk, cap in caps.items():
+            ivs = [
+                (es_cpm[c], ef_cpm[c], demands[c][rk], c)
+                for c in codes
+                if rk in demands[c] and durs[c] > 1e-9
+            ]
+            if _compute_sweep_peak(ivs, cap)["sobreasignado"]:
+                overs_after += 1
+
+        delays = [max(0.0, es_cpm[c] - es0_map[c]) for c in codes]
+        total_delay = sum(delays)
+        displaced = sum(1 for d in delays if d > 0.01)
+        max_delay = max(delays, default=0.0)
+
+        ops: list[dict[str, Any]] = []
+        for c in sorted(modified_codes, key=lambda x: orders[x]):
+            ops.append(
+                {
+                    "accion": "modificar_elemento",
+                    "codigo_elemento": c,
+                    "predecesoras_internas": list(preds_out_str[c]),
+                }
+            )
+
+        return {
+            "regla": rule_key,
+            "regla_etiqueta": RCPSP_PRIORITY_RULES[rule_key],
+            "esquema": scheme,
+            "plazo_despues_dias": round(mk_cpm, 2),
+            "impacto_plazo_dias": round(mk_cpm - plazo_antes_cpm, 2),
+            "tareas_desplazadas_count": displaced,
+            "retraso_maximo_tarea_dias": round(max_delay, 2),
+            "vinculos_fc_anadidos_count": len(added_links),
+            "vinculos_fc_anadidos": added_links,
+            "sobreasignados_restantes": overs_after,
+            "total_delay": total_delay,
+            "operaciones_red": ops,
+            "es_cpm": es_cpm,
+            "ef_cpm": ef_cpm,
+            "makespan_cpm": mk_cpm,
+        }
+
+    def _run_ssgs(rule_key: str) -> dict[str, Any]:
+        in_deg = {c: len(tech_preds[c]) for c in codes}
+        eligible = [c for c in codes if in_deg[c] == 0]
+        scheduled: list[str] = []
+        S: dict[str, float] = {}
+        F: dict[str, float] = {}
+        seen: set[str] = set()
+        while len(scheduled) < len(codes):
+            if not eligible:
+                rem = [c for c in codes if c not in seen]
+                rem.sort(key=lambda c: _prio_key(c, rule_key))
+                eligible.append(rem[0])
+            eligible.sort(key=lambda c: _prio_key(c, rule_key))
+            j = eligible.pop(0)
+            if j in seen:
+                continue
+            seen.add(j)
+            dj = durs[j]
+            rj = _tech_bound(j, S, F)
+            dem_j = demands[j]
+            if not dem_j or dj <= 1e-9:
+                sj = rj
+            else:
+                cand_times = sorted({rj} | {F[m] for m in scheduled if F[m] > rj + 1e-7})
+                sj = cand_times[-1]
+                for t in cand_times:
+                    if _resource_interval_fits(t, t + dj, dem_j, scheduled, S, F, demands, caps):
+                        sj = t
+                        break
+            S[j] = round(sj, 4)
+            F[j] = round(sj + dj, 4)
+            scheduled.append(j)
+            for v, _, _ in tech_succs[j]:
+                in_deg[v] -= 1
+                if in_deg[v] <= 0 and v not in seen and v not in eligible:
+                    eligible.append(v)
+        return _encode_and_verify(rule_key, "serial", S, F, scheduled)
+
+    def _run_psgs(rule_key: str) -> dict[str, Any]:
+        in_deg = {c: len(tech_preds[c]) for c in codes}
+        unscheduled = set(codes)
+        scheduled: list[str] = []
+        S: dict[str, float] = {}
+        F: dict[str, float] = {}
+        t_clock = 0.0
+        guard = len(codes) * 10 + 50
+        while unscheduled and guard > 0:
+            guard -= 1
+            avail = [c for c in codes if c in unscheduled and in_deg[c] <= 0]
+            if not avail:
+                avail = sorted(unscheduled, key=lambda c: _prio_key(c, rule_key))[:1]
+            # Intentar programar en t_clock mientras se desbloqueen sucesoras con lag 0
+            scheduled_any_at_t = False
+            while True:
+                avail = [c for c in codes if c in unscheduled and in_deg[c] <= 0]
+                if not avail:
+                    break
+                ready = [c for c in avail if _tech_bound(c, S, F) <= t_clock + 1e-6]
+                if not ready:
+                    break
+                ready.sort(key=lambda c: _prio_key(c, rule_key))
+                placed = False
+                for j in ready:
+                    dj = durs[j]
+                    dem_j = demands[j]
+                    if not dem_j or dj <= 1e-9 or _resource_interval_fits(
+                        t_clock, t_clock + dj, dem_j, scheduled, S, F, demands, caps
+                    ):
+                        S[j] = round(t_clock, 4)
+                        F[j] = round(t_clock + dj, 4)
+                        scheduled.append(j)
+                        unscheduled.remove(j)
+                        for v, _, _ in tech_succs[j]:
+                            in_deg[v] -= 1
+                        placed = True
+                        scheduled_any_at_t = True
+                        break
+                if not placed:
+                    break
+            if not unscheduled:
+                break
+            next_times: set[float] = set()
+            for m in scheduled:
+                if F[m] > t_clock + 1e-6:
+                    next_times.add(F[m])
+            avail_after = [c for c in codes if c in unscheduled and in_deg[c] <= 0]
+            for c in avail_after:
+                rc_t = _tech_bound(c, S, F)
+                if rc_t > t_clock + 1e-6:
+                    next_times.add(rc_t)
+            if next_times:
+                t_clock = min(next_times)
+            elif not scheduled_any_at_t:
+                # Salvaguarda: forzar siguiente tarea elegible si todas tienen demanda > cap
+                j_force = min(avail_after, key=lambda c: _prio_key(c, rule_key))
+                rj = _tech_bound(j_force, S, F)
+                t_start = max(t_clock, rj)
+                S[j_force] = round(t_start, 4)
+                F[j_force] = round(t_start + durs[j_force], 4)
+                scheduled.append(j_force)
+                unscheduled.remove(j_force)
+                for v, _, _ in tech_succs[j_force]:
+                    in_deg[v] -= 1
+        return _encode_and_verify(rule_key, "paralelo", S, F, scheduled)
+
+    eff_scheme = str(esquema_sgs or "auto").strip().lower()
+    if eff_scheme not in ("auto", "serial", "paralelo"):
+        eff_scheme = "auto"
+    schemes = ("serial", "paralelo") if eff_scheme == "auto" else (eff_scheme,)
+
+    eff_rule = str(regla_prioridad or "auto_optima").strip().lower()
+    if eff_rule not in RCPSP_PRIORITY_RULES:
+        eff_rule = "auto_optima"
+
+    def _score(cand: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            int(cand["sobreasignados_restantes"]),
+            round(float(cand["makespan_cpm"]), 3),
+            round(float(cand["total_delay"]), 3),
+            int(cand["vinculos_fc_anadidos_count"]),
+        )
+
+    best_by_rule: dict[str, dict[str, Any]] = {}
+    all_candidates: list[dict[str, Any]] = []
+    for rk_rule in _EVAL_PRIORITY_RULES:
+        rule_cands: list[dict[str, Any]] = []
+        for sch in schemes:
+            cand = _run_ssgs(rk_rule) if sch == "serial" else _run_psgs(rk_rule)
+            rule_cands.append(cand)
+            all_candidates.append(cand)
+        best_by_rule[rk_rule] = min(rule_cands, key=_score)
+
+    winner = (
+        min(all_candidates, key=_score)
+        if eff_rule == "auto_optima"
+        else best_by_rule[eff_rule]
+    )
+
+    comparativa_reglas = [
+        {
+            "regla": r_key,
+            "regla_etiqueta": RCPSP_PRIORITY_RULES[r_key],
+            "esquema": cand["esquema"],
+            "plazo_despues_dias": cand["plazo_despues_dias"],
+            "impacto_plazo_dias": cand["impacto_plazo_dias"],
+            "tareas_desplazadas_count": cand["tareas_desplazadas_count"],
+            "vinculos_fc_anadidos_count": cand["vinculos_fc_anadidos_count"],
+            "sobreasignados_restantes": cand["sobreasignados_restantes"],
+            "seleccionada": (
+                r_key == winner["regla"] and cand["esquema"] == winner["esquema"]
+            ),
+        }
+        for r_key in _EVAL_PRIORITY_RULES
+        for cand in (best_by_rule[r_key],)
+    ]
+
+    # Métricas de recursos cuello de botella antes vs después
+    recursos_cuello_botella: list[dict[str, Any]] = []
+    mk_after = max(winner["makespan_cpm"], 0.0)
+    for rk, cap in sorted(caps.items()):
+        ivs_before = [
+            (es0_map[c], ef0_map[c], demands[c][rk], c)
+            for c in codes
+            if rk in demands[c] and durs[c] > 1e-9
+        ]
+        if not ivs_before:
+            continue
+        ivs_after = [
+            (winner["es_cpm"][c], winner["ef_cpm"][c], demands[c][rk], c)
+            for c in codes
+            if rk in demands[c] and durs[c] > 1e-9
+        ]
+        sw_b = _compute_sweep_peak(ivs_before, cap)
+        sw_a = _compute_sweep_peak(ivs_after, cap)
+        if sw_b["sobreasignado"] or sw_a["sobreasignado"] or sw_b["pico_unidades"] >= cap * 0.8:
+            recursos_cuello_botella.append(
+                {
+                    "res_key": rk,
+                    "nombre_recurso": str((cat_by_rk.get(rk) or {}).get("nombre_recurso") or rk),
+                    "unidades_maximas": round(cap, 2),
+                    "pico_antes": sw_b["pico_unidades"],
+                    "pico_despues": sw_a["pico_unidades"],
+                    "dias_sobreasignado_antes": sw_b["dias_sobreasignado"],
+                    "dias_sobreasignado_despues": sw_a["dias_sobreasignado"],
+                    "utilizacion_media_antes_pct": _compute_resource_utilization_pct(
+                        ivs_before, cap, plazo_antes_cpm
+                    ),
+                    "utilizacion_media_despues_pct": _compute_resource_utilization_pct(
+                        ivs_after, cap, mk_after
+                    ),
+                }
+            )
+
+    delta_plazo = round(mk_after - plazo_antes_cpm, 2)
+    pct_plazo = round((delta_plazo / plazo_antes) * 100.0, 2) if plazo_antes > 1e-6 else 0.0
+
+    return {
+        "operaciones_red": winner["operaciones_red"],
+        "overrides_loe_sugeridos": overrides_loe_sugeridos,
+        "regla_seleccionada": winner["regla"],
+        "regla_etiqueta": winner["regla_etiqueta"],
+        "esquema_seleccionado": winner["esquema"],
+        "plazo_antes_dias": round(plazo_antes_cpm, 2),
+        "plazo_despues_dias": round(mk_after, 2),
+        "impacto_plazo_dias": delta_plazo,
+        "impacto_plazo_pct": pct_plazo,
+        "tareas_desplazadas_count": winner["tareas_desplazadas_count"],
+        "retraso_maximo_tarea_dias": winner["retraso_maximo_tarea_dias"],
+        "vinculos_fc_anadidos": winner["vinculos_fc_anadidos"],
+        "sobreasignados_restantes_restricciones": winner["sobreasignados_restantes"],
+        "comparativa_reglas": comparativa_reglas,
+        "recursos_cuello_botella": recursos_cuello_botella,
+        "recursos_loe_ajustados": recursos_loe_ajustados,
+    }
+

@@ -34,9 +34,12 @@ from msproject_mcp.project_adapter import (
     parse_wbs_predecessor_spec,
 )
 from msproject_mcp.resource_planner import (
+    RCPSP_PRIORITY_RULES,
     build_proposal_resource_plan,
     build_resource_leveling_operations,
+    build_single_task_capacity_capping_ops,
     default_recursos_config,
+    solve_rcpsp_leveling,
 )
 from msproject_mcp.corporate_bank import CorporateBankStore, DEFAULT_BANK_ID
 from msproject_mcp.work_calendar import (
@@ -519,6 +522,7 @@ class ProposalStore:
                 data.setdefault("calendario_config", default_calendario_config())
                 data.setdefault("riesgo_config", default_riesgo_config())
                 data.setdefault("ultima_simulacion_riesgo", None)
+                data.setdefault("ultima_nivelacion_rcpsp", None)
                 data.setdefault("fecha_inicio_referencia", "2027-01-11")
                 data.setdefault("escenario_etiqueta", None)
                 data.setdefault("clonado_de", None)
@@ -980,6 +984,19 @@ class ProposalStore:
                 and prop["ultima_simulacion_riesgo"].get("status") == "ok"
                 else None
             ),
+            "rcpsp_resumen": (
+                {
+                    "regla_seleccionada": prop["ultima_nivelacion_rcpsp"].get("regla_seleccionada"),
+                    "esquema_seleccionado": prop["ultima_nivelacion_rcpsp"].get("esquema_seleccionado"),
+                    "plazo_antes_dias": prop["ultima_nivelacion_rcpsp"].get("plazo_antes_dias"),
+                    "plazo_despues_dias": prop["ultima_nivelacion_rcpsp"].get("plazo_despues_dias"),
+                    "impacto_plazo_dias": prop["ultima_nivelacion_rcpsp"].get("impacto_plazo_dias"),
+                    "sobreasignados_despues_count": prop["ultima_nivelacion_rcpsp"].get("sobreasignados_despues_count"),
+                }
+                if isinstance(prop.get("ultima_nivelacion_rcpsp"), dict)
+                and int(prop["ultima_nivelacion_rcpsp"].get("version") or -1) == int(prop.get("version", 1))
+                else None
+            ),
             "curva_s": curva_s,
             "supuestos_ingenieriles": plan.get("supuestos_ingenieriles") or {},
             "observaciones_cuestionables": obs[:40],
@@ -1278,6 +1295,7 @@ class ProposalStore:
                 "recursos_config": default_recursos_config(),
                 "riesgo_config": default_riesgo_config(),
                 "ultima_simulacion_riesgo": None,
+                "ultima_nivelacion_rcpsp": None,
                 "catalogo_partidas_origen": catalog,
                 "elementos_spec": elementos_spec,
                 "plan": plan,
@@ -2113,6 +2131,7 @@ class ProposalStore:
                 prop.setdefault("fecha_inicio_referencia", "2027-01-11")
 
             prop["ultima_simulacion_riesgo"] = None
+            prop["ultima_nivelacion_rcpsp"] = None
             prop["actualizado_en"] = _utc_now_iso()
             hist = list(prop.get("historial_cambios") or [])
             hist.append(
@@ -2345,6 +2364,7 @@ class ProposalStore:
                 normalize_riesgo_config(src_prop.get("riesgo_config"))
             )
             new_prop["ultima_simulacion_riesgo"] = None
+            new_prop["ultima_nivelacion_rcpsp"] = None
 
             base_cal = normalize_calendario_config(src_prop.get("calendario_config"))
             if calendario_config is not None:
@@ -2740,6 +2760,7 @@ class ProposalStore:
             prop["banco_empresa_snapshot"] = bank_snap
             prop["plan"] = new_plan
             prop["ultima_simulacion_riesgo"] = None
+            prop["ultima_nivelacion_rcpsp"] = None
             prop["version"] = int(prop.get("version", 1)) + 1
             prop["actualizado_en"] = _utc_now_iso()
             hist = list(prop.get("historial_cambios") or [])
@@ -3017,6 +3038,7 @@ class ProposalStore:
             prop["elementos_spec"] = new_specs
             prop["plan"] = new_plan
             prop["ultima_simulacion_riesgo"] = None
+            prop["ultima_nivelacion_rcpsp"] = None
             prop["version"] = int(prop.get("version", 1)) + 1
             prop["actualizado_en"] = _utc_now_iso()
             tr_summary = "/".join(f"{t['codigo']}({round(w * 100)}%)" for t, w in zip(cleaned_tramos, weights))
@@ -3264,6 +3286,7 @@ class ProposalStore:
                 if "riesgo_config" in snap:
                     prop["riesgo_config"] = copy.deepcopy(snap["riesgo_config"])
                 prop["ultima_simulacion_riesgo"] = None
+                prop["ultima_nivelacion_rcpsp"] = None
                 prop["plan"] = new_plan
                 prop["version"] = int(prop.get("version", 1)) + 1
                 prop["actualizado_en"] = _utc_now_iso()
@@ -3364,6 +3387,7 @@ class ProposalStore:
             prop["elementos_spec"] = cand_specs
             prop["plan"] = new_plan
             prop["ultima_simulacion_riesgo"] = None
+            prop["ultima_nivelacion_rcpsp"] = None
             prop["version"] = int(prop.get("version", 1)) + 1
             prop["actualizado_en"] = _utc_now_iso()
             hist = list(prop.get("historial_cambios") or [])
@@ -4211,6 +4235,8 @@ class ProposalStore:
             "configurar",
             "ajustar_capacidad_al_pico",
             "nivelar_sobreasignaciones",
+            "simular_rcpsp",
+            "nivelar_rcpsp",
         ] = "consultar",
         modo_recursos: Literal["auto", "banco_cuadrillas", "apu_bc3"] | None = None,
         modo_coste_recursos: Literal["conciliar_bac", "solo_horas", "coste_recursos"] | None = None,
@@ -4219,22 +4245,29 @@ class ProposalStore:
         incluir_materiales_apu: bool | None = None,
         factor_tarifa: float | None = None,
         overrides_recursos: dict[str, dict[str, Any]] | None = None,
+        regla_prioridad: str = "auto_optima",
+        esquema_sgs: str = "auto",
+        ajustar_cuadrillas_a_capacidad: bool = True,
+        excluir_recursos_loe: bool = True,
         excel_engine: ExcelCalculationEngine | None = None,
     ) -> dict[str, Any]:
-        """Consulta, configura tarifas/capacidades y resuelve sobreasignaciones de recursos."""
+        """Consulta, configura tarifas/capacidades y resuelve sobreasignaciones de recursos (incluye RCPSP)."""
         clean_action = str(accion or "consultar").strip().lower()
         if clean_action not in (
             "consultar",
             "configurar",
             "ajustar_capacidad_al_pico",
             "nivelar_sobreasignaciones",
+            "simular_rcpsp",
+            "nivelar_rcpsp",
         ):
             return {
                 "status": "error",
                 "error_code": "invalid_resource_action",
                 "message": (
                     f"Acción inválida: {accion!r}. Usa 'consultar', 'configurar', "
-                    "'ajustar_capacidad_al_pico' o 'nivelar_sobreasignaciones'."
+                    "'ajustar_capacidad_al_pico', 'nivelar_sobreasignaciones', "
+                    "'simular_rcpsp' o 'nivelar_rcpsp'."
                 ),
             }
 
@@ -4261,9 +4294,9 @@ class ProposalStore:
                 plan_out["puede_deshacer"] = bool(self._undo_stacks.get(pid))
                 return plan_out
 
-            if clean_action == "configurar":
+            def _patch_rcfg(base_rcfg: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
                 if factor_tarifa is not None and float(factor_tarifa) <= 0.0:
-                    return {
+                    return None, [], {
                         "status": "error",
                         "error_code": "invalid_rate_factor",
                         "message": "factor_tarifa debe ser > 0.",
@@ -4273,7 +4306,7 @@ class ProposalStore:
                     "banco_cuadrillas",
                     "apu_bc3",
                 ):
-                    return {
+                    return None, [], {
                         "status": "error",
                         "error_code": "invalid_resource_mode",
                         "message": "modo_recursos debe ser 'auto', 'banco_cuadrillas' o 'apu_bc3'.",
@@ -4283,33 +4316,31 @@ class ProposalStore:
                     "solo_horas",
                     "coste_recursos",
                 ):
-                    return {
+                    return None, [], {
                         "status": "error",
                         "error_code": "invalid_cost_mode",
                         "message": "modo_coste_recursos debe ser 'conciliar_bac', 'solo_horas' o 'coste_recursos'.",
                     }
-
-                new_rcfg = copy.deepcopy(prop.get("recursos_config") or default_recursos_config())
-                changes: list[str] = []
+                new_rcfg = copy.deepcopy(base_rcfg or default_recursos_config())
+                changes_l: list[str] = []
                 if modo_recursos is not None:
                     new_rcfg["modo_recursos"] = str(modo_recursos).strip().lower()
-                    changes.append(f"modo={new_rcfg['modo_recursos']}")
+                    changes_l.append(f"modo={new_rcfg['modo_recursos']}")
                 if modo_coste_recursos is not None:
                     new_rcfg["modo_coste_recursos"] = str(modo_coste_recursos).strip().lower()
-                    changes.append(f"coste={new_rcfg['modo_coste_recursos']}")
+                    changes_l.append(f"coste={new_rcfg['modo_coste_recursos']}")
                 if incluir_mano_obra is not None:
                     new_rcfg["incluir_mano_obra"] = bool(incluir_mano_obra)
-                    changes.append(f"MO={new_rcfg['incluir_mano_obra']}")
+                    changes_l.append(f"MO={new_rcfg['incluir_mano_obra']}")
                 if incluir_maquinaria is not None:
                     new_rcfg["incluir_maquinaria"] = bool(incluir_maquinaria)
-                    changes.append(f"MAQ={new_rcfg['incluir_maquinaria']}")
+                    changes_l.append(f"MAQ={new_rcfg['incluir_maquinaria']}")
                 if incluir_materiales_apu is not None:
                     new_rcfg["incluir_materiales_apu"] = bool(incluir_materiales_apu)
-                    changes.append(f"MAT={new_rcfg['incluir_materiales_apu']}")
+                    changes_l.append(f"MAT={new_rcfg['incluir_materiales_apu']}")
                 if factor_tarifa is not None:
                     new_rcfg["factor_tarifa"] = round(float(factor_tarifa), 4)
-                    changes.append(f"factor_tarifa={new_rcfg['factor_tarifa']}")
-
+                    changes_l.append(f"factor_tarifa={new_rcfg['factor_tarifa']}")
                 if overrides_recursos:
                     cur_ov = dict(new_rcfg.get("overrides_recursos") or {})
                     ov_count = 0
@@ -4321,7 +4352,7 @@ class ProposalStore:
                             if field_k in raw_vals and raw_vals[field_k] is not None:
                                 val = float(raw_vals[field_k])
                                 if val < 0.0:
-                                    return {
+                                    return None, [], {
                                         "status": "error",
                                         "error_code": "invalid_rate_or_cost",
                                         "message": f"{field_k} para {rk!r} no puede ser negativo.",
@@ -4330,7 +4361,7 @@ class ProposalStore:
                         if "unidades_maximas" in raw_vals and raw_vals["unidades_maximas"] is not None:
                             val_u = float(raw_vals["unidades_maximas"])
                             if val_u <= 0.0:
-                                return {
+                                return None, [], {
                                     "status": "error",
                                     "error_code": "invalid_max_units",
                                     "message": f"unidades_maximas para {rk!r} debe ser > 0.",
@@ -4342,7 +4373,16 @@ class ProposalStore:
                         ov_count += 1
                     new_rcfg["overrides_recursos"] = cur_ov
                     if ov_count:
-                        changes.append(f"overrides={ov_count}")
+                        changes_l.append(f"overrides={ov_count}")
+                return new_rcfg, changes_l, None
+
+            if clean_action == "configurar":
+                new_rcfg_opt, changes, err_dict = _patch_rcfg(
+                    prop.get("recursos_config") or default_recursos_config()
+                )
+                if err_dict is not None or new_rcfg_opt is None:
+                    return err_dict or {"status": "error", "message": "Configuración inválida."}
+                new_rcfg = new_rcfg_opt
 
                 prev_snapshot = {
                     "config": copy.deepcopy(prop["config"]),
@@ -4350,6 +4390,7 @@ class ProposalStore:
                     "recursos_config": copy.deepcopy(
                         prop.get("recursos_config") or default_recursos_config()
                     ),
+                    "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
                     "riesgo_config": copy.deepcopy(
                         prop.get("riesgo_config") or default_riesgo_config()
                     ),
@@ -4361,6 +4402,7 @@ class ProposalStore:
 
                 prop["recursos_config"] = new_rcfg
                 prop["ultima_simulacion_riesgo"] = None
+                prop["ultima_nivelacion_rcpsp"] = None
                 prop["version"] = int(prop.get("version", 1)) + 1
                 prop["actualizado_en"] = _utc_now_iso()
                 hist = list(prop.get("historial_cambios") or [])
@@ -4397,6 +4439,7 @@ class ProposalStore:
                     "recursos_config": copy.deepcopy(
                         prop.get("recursos_config") or default_recursos_config()
                     ),
+                    "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
                     "riesgo_config": copy.deepcopy(
                         prop.get("riesgo_config") or default_riesgo_config()
                     ),
@@ -4419,6 +4462,7 @@ class ProposalStore:
                 new_rcfg["overrides_recursos"] = cur_ov
                 prop["recursos_config"] = new_rcfg
                 prop["ultima_simulacion_riesgo"] = None
+                prop["ultima_nivelacion_rcpsp"] = None
                 prop["version"] = int(prop.get("version", 1)) + 1
                 prop["actualizado_en"] = _utc_now_iso()
                 hist = list(prop.get("historial_cambios") or [])
@@ -4438,6 +4482,295 @@ class ProposalStore:
                 plan_out["puede_deshacer"] = bool(self._undo_stacks.get(pid))
                 plan_out["cambio_aplicado"] = "Capacidad máxima ajustada al pico: " + "; ".join(adjusted)
                 return plan_out
+
+            if clean_action in ("simular_rcpsp", "nivelar_rcpsp"):
+                is_sim = clean_action == "simular_rcpsp"
+                work_prop = copy.deepcopy(prop)
+                patched_rcfg, rcfg_changes, err_dict = _patch_rcfg(
+                    work_prop.get("recursos_config") or default_recursos_config()
+                )
+                if err_dict is not None or patched_rcfg is None:
+                    return err_dict or {"status": "error", "message": "Configuración de recursos inválida."}
+                work_prop["recursos_config"] = patched_rcfg
+
+                _, cpm_0 = self._build_audit_tasks_from_proposal(work_prop)
+                plan_0 = build_proposal_resource_plan(
+                    work_prop, bc3_doc=bc3_doc, cpm_by_code=cpm_0
+                )
+                plazo_0 = float((work_prop.get("plan") or {}).get("duracion_estimada_red_dias") or 0.0)
+                eff_start = str(work_prop.get("fecha_inicio_referencia") or "2027-01-11").strip()[:10]
+                overs_0 = list(plan_0.get("sobreasignaciones") or [])
+
+                if not overs_0:
+                    if not is_sim and rcfg_changes:
+                        prev_snapshot = {
+                            "config": copy.deepcopy(prop["config"]),
+                            "elementos_spec": copy.deepcopy(prop["elementos_spec"]),
+                            "recursos_config": copy.deepcopy(
+                                prop.get("recursos_config") or default_recursos_config()
+                            ),
+                            "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
+                            "riesgo_config": copy.deepcopy(
+                                prop.get("riesgo_config") or default_riesgo_config()
+                            ),
+                        }
+                        stack = self._undo_stacks.setdefault(pid, [])
+                        stack.append(prev_snapshot)
+                        if len(stack) > _MAX_UNDO_DEPTH:
+                            del stack[0 : len(stack) - _MAX_UNDO_DEPTH]
+                        prop["recursos_config"] = work_prop["recursos_config"]
+                        prop["ultima_simulacion_riesgo"] = None
+                        prop["ultima_nivelacion_rcpsp"] = None
+                        prop["version"] = int(prop.get("version", 1)) + 1
+                        prop["actualizado_en"] = _utc_now_iso()
+                        self._persist(prop)
+                        plan_0["version"] = prop["version"]
+                    cal_0 = summarize_calendar_window(
+                        work_prop.get("calendario_config"),
+                        fecha_inicio=eff_start,
+                        duracion_red_dias=plazo_0,
+                    )
+                    plan_0["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                    plan_0["aviso"] = "No existen recursos sobreasignados que nivelar."
+                    if is_sim:
+                        plan_0["simulacion_sin_aplicar"] = True
+                    plan_0["nivelacion_rcpsp"] = {
+                        "modo_ejecucion": "simulacion" if is_sim else "aplicado",
+                        "regla_seleccionada": str(regla_prioridad or "auto_optima").strip().lower(),
+                        "regla_etiqueta": RCPSP_PRIORITY_RULES.get(
+                            str(regla_prioridad or "auto_optima").strip().lower(),
+                            RCPSP_PRIORITY_RULES["auto_optima"],
+                        ),
+                        "esquema_seleccionado": str(esquema_sgs or "auto").strip().lower(),
+                        "plazo_antes_dias": round(plazo_0, 2),
+                        "plazo_despues_dias": round(plazo_0, 2),
+                        "impacto_plazo_dias": 0.0,
+                        "impacto_plazo_pct": 0.0,
+                        "fecha_inicio_laboral": cal_0["fecha_inicio_laboral"],
+                        "fecha_fin_antes": cal_0["fecha_fin_estimada"],
+                        "fecha_fin_despues": cal_0["fecha_fin_estimada"],
+                        "delta_dias_naturales": 0,
+                        "tareas_desplazadas_count": 0,
+                        "retraso_maximo_tarea_dias": 0.0,
+                        "vinculos_fc_anadidos": [],
+                        "ajustes_cuadrillas_individuales": [],
+                        "recursos_loe_ajustados": [],
+                        "recursos_cuello_botella": [],
+                        "comparativa_reglas": [],
+                        "sobreasignados_antes_count": 0,
+                        "sobreasignados_despues_count": 0,
+                    }
+                    return plan_0
+
+                # Fase 1: elementos cuya demanda individual excede el tope duro
+                cap_ops, cap_details = build_single_task_capacity_capping_ops(
+                    work_prop,
+                    plan_0,
+                    excluir_recursos_loe=excluir_recursos_loe,
+                )
+                if cap_details and not ajustar_cuadrillas_a_capacidad:
+                    bad_codes = ", ".join(d["codigo_elemento"] for d in cap_details[:6])
+                    plan_0["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                    if is_sim:
+                        plan_0["simulacion_sin_aplicar"] = True
+                    plan_0["aviso"] = (
+                        f"{len(cap_details)} elemento(s) superan por sí solos la capacidad máxima "
+                        f"({bad_codes}). Activa ajustar_cuadrillas_a_capacidad=True o eleva su límite."
+                    )
+                    plan_0["nivelacion_rcpsp"] = {
+                        "modo_ejecucion": "simulacion" if is_sim else "aplicado",
+                        "elementos_exceden_capacidad_individual": cap_details,
+                        "sobreasignados_antes_count": len(overs_0),
+                        "sobreasignados_despues_count": len(overs_0),
+                    }
+                    return plan_0
+
+                work_specs = work_prop["elementos_spec"]
+                work_cfg = work_prop["config"]
+                spec_changed = False
+                if cap_ops:
+                    cap_detail_by_code = {d["codigo_elemento"]: d for d in cap_details}
+                    try:
+                        for op in cap_ops:
+                            self._apply_single_op(op, work_specs, work_cfg, work_prop)
+                            cd = cap_detail_by_code.get(str(op.get("codigo_elemento") or ""))
+                            if cd and cd.get("tipo_ajuste") == "cuadrillas" and cd.get("equipos_despues") is not None:
+                                max_eq_cap = float(cd["equipos_despues"])
+                                sp_t = _find_spec(work_specs, cd["codigo_elemento"])
+                                if sp_t is not None:
+                                    for asig in sp_t.get("asignaciones_partidas") or []:
+                                        if asig.get("num_equipos") is not None and float(asig["num_equipos"]) > max_eq_cap:
+                                            asig["num_equipos"] = max_eq_cap
+                        mid_plan = self._run_condensation(
+                            cfg=work_cfg,
+                            excel_engine=excel_engine,
+                            elementos_spec=work_specs,
+                            conservar_alcance_origen=True,
+                            banco_empresa=work_prop.get("banco_empresa_snapshot"),
+                        )
+                    except Exception as exc:
+                        return {"status": "error", "error_code": "cbs_condensation_error", "message": str(exc)}
+                    if mid_plan.get("status") != "ok":
+                        err_out = dict(mid_plan)
+                        err_out.setdefault("error_code", "cbs_condensation_error")
+                        err_out.setdefault("message", err_out.get("mensaje", "Error ajustando capacidad individual."))
+                        return err_out
+                    _inject_user_notes_into_wbs(mid_plan.get("nodos_wbs") or [], work_specs)
+                    work_prop["plan"] = mid_plan
+                    spec_changed = True
+                    _, cpm_mid = self._build_audit_tasks_from_proposal(work_prop)
+                    plan_mid = build_proposal_resource_plan(
+                        work_prop, bc3_doc=bc3_doc, cpm_by_code=cpm_mid
+                    )
+                else:
+                    cpm_mid = cpm_0
+                    plan_mid = plan_0
+
+                # Fase 2: RCPSP multi-heurístico (SSGS + PSGS)
+                rcpsp_res = solve_rcpsp_leveling(
+                    work_prop,
+                    plan_mid,
+                    cpm_mid,
+                    regla_prioridad=regla_prioridad,
+                    esquema_sgs=esquema_sgs,
+                    excluir_recursos_loe=excluir_recursos_loe,
+                )
+
+                if rcpsp_res["operaciones_red"]:
+                    try:
+                        for op in rcpsp_res["operaciones_red"]:
+                            self._apply_single_op(op, work_specs, work_cfg, work_prop)
+                        final_plan = self._run_condensation(
+                            cfg=work_cfg,
+                            excel_engine=excel_engine,
+                            elementos_spec=work_specs,
+                            conservar_alcance_origen=True,
+                            banco_empresa=work_prop.get("banco_empresa_snapshot"),
+                        )
+                    except Exception as exc:
+                        return {"status": "error", "error_code": "cbs_condensation_error", "message": str(exc)}
+                    if final_plan.get("status") != "ok":
+                        err_out = dict(final_plan)
+                        err_out.setdefault("error_code", "cbs_condensation_error")
+                        err_out.setdefault("message", err_out.get("mensaje", "Error aplicando enlaces RCPSP."))
+                        return err_out
+                    _inject_user_notes_into_wbs(final_plan.get("nodos_wbs") or [], work_specs)
+                    work_prop["plan"] = final_plan
+                    spec_changed = True
+                else:
+                    final_plan = work_prop["plan"]
+
+                if rcpsp_res.get("overrides_loe_sugeridos"):
+                    cur_ov_loe = dict((work_prop["recursos_config"]).get("overrides_recursos") or {})
+                    for rk_loe, ov_loe in rcpsp_res["overrides_loe_sugeridos"].items():
+                        ent_l = dict(cur_ov_loe.get(rk_loe) or {})
+                        ent_l.update(ov_loe)
+                        cur_ov_loe[rk_loe] = ent_l
+                    work_prop["recursos_config"]["overrides_recursos"] = cur_ov_loe
+
+                _, cpm_final = self._build_audit_tasks_from_proposal(work_prop)
+                rplan_final = build_proposal_resource_plan(
+                    work_prop, bc3_doc=bc3_doc, cpm_by_code=cpm_final
+                )
+                plazo_final = float(final_plan.get("duracion_estimada_red_dias") or 0.0)
+                cal_antes = summarize_calendar_window(
+                    work_prop.get("calendario_config"),
+                    fecha_inicio=eff_start,
+                    duracion_red_dias=plazo_0,
+                )
+                cal_despues = summarize_calendar_window(
+                    work_prop.get("calendario_config"),
+                    fecha_inicio=eff_start,
+                    duracion_red_dias=plazo_final,
+                )
+                impacto_d = round(plazo_final - plazo_0, 2)
+                impacto_pct = round((impacto_d / plazo_0) * 100.0, 2) if plazo_0 > 1e-6 else 0.0
+
+                rcpsp_report: dict[str, Any] = {
+                    "modo_ejecucion": "simulacion" if is_sim else "aplicado",
+                    "regla_seleccionada": rcpsp_res["regla_seleccionada"],
+                    "regla_etiqueta": rcpsp_res["regla_etiqueta"],
+                    "esquema_seleccionado": rcpsp_res["esquema_seleccionado"],
+                    "plazo_antes_dias": round(plazo_0, 2),
+                    "plazo_despues_dias": round(plazo_final, 2),
+                    "impacto_plazo_dias": impacto_d,
+                    "impacto_plazo_pct": impacto_pct,
+                    "fecha_inicio_laboral": cal_antes["fecha_inicio_laboral"],
+                    "fecha_fin_antes": cal_antes["fecha_fin_estimada"],
+                    "fecha_fin_despues": cal_despues["fecha_fin_estimada"],
+                    "delta_dias_naturales": int(cal_despues["dias_naturales"]) - int(cal_antes["dias_naturales"]),
+                    "tareas_desplazadas_count": rcpsp_res["tareas_desplazadas_count"],
+                    "retraso_maximo_tarea_dias": rcpsp_res["retraso_maximo_tarea_dias"],
+                    "vinculos_fc_anadidos": rcpsp_res["vinculos_fc_anadidos"],
+                    "ajustes_cuadrillas_individuales": cap_details,
+                    "recursos_loe_ajustados": rcpsp_res["recursos_loe_ajustados"],
+                    "recursos_cuello_botella": rcpsp_res["recursos_cuello_botella"],
+                    "comparativa_reglas": rcpsp_res["comparativa_reglas"],
+                    "sobreasignados_antes_count": len(overs_0),
+                    "sobreasignados_despues_count": len(rplan_final.get("sobreasignaciones") or []),
+                }
+
+                if is_sim:
+                    rplan_final["version"] = prop.get("version", 1)
+                    rplan_final["simulacion_sin_aplicar"] = True
+                    rplan_final["nivelacion_rcpsp"] = rcpsp_report
+                    rplan_final["puede_deshacer"] = bool(self._undo_stacks.get(pid))
+                    rplan_final["cambio_aplicado"] = (
+                        f"Simulación RCPSP ({rcpsp_res['regla_seleccionada']}/{rcpsp_res['esquema_seleccionado']}): "
+                        f"plazo {plazo_0:.2f} → {plazo_final:.2f} d ({impacto_d:+.2f} d), "
+                        f"{rcpsp_report['sobreasignados_despues_count']} sobreasignaciones."
+                    )
+                    return rplan_final
+
+                # Aplicar atómicamente con un único snapshot de deshacer
+                prev_snapshot = {
+                    "config": copy.deepcopy(prop["config"]),
+                    "elementos_spec": copy.deepcopy(prop["elementos_spec"]),
+                    "recursos_config": copy.deepcopy(
+                        prop.get("recursos_config") or default_recursos_config()
+                    ),
+                    "banco_empresa_snapshot": copy.deepcopy(prop.get("banco_empresa_snapshot")),
+                    "riesgo_config": copy.deepcopy(
+                        prop.get("riesgo_config") or default_riesgo_config()
+                    ),
+                }
+                stack = self._undo_stacks.setdefault(pid, [])
+                stack.append(prev_snapshot)
+                if len(stack) > _MAX_UNDO_DEPTH:
+                    del stack[0 : len(stack) - _MAX_UNDO_DEPTH]
+
+                if spec_changed:
+                    prop["config"] = work_prop["config"]
+                    prop["elementos_spec"] = work_prop["elementos_spec"]
+                    prop["plan"] = work_prop["plan"]
+                prop["recursos_config"] = work_prop["recursos_config"]
+                prop["ultima_simulacion_riesgo"] = None
+                prop["version"] = int(prop.get("version", 1)) + 1
+                rcpsp_report["version"] = prop["version"]
+                prop["ultima_nivelacion_rcpsp"] = rcpsp_report
+                prop["actualizado_en"] = _utc_now_iso()
+                cambio_msg = (
+                    f"Nivelación RCPSP aplicada (regla={rcpsp_res['regla_seleccionada']}, "
+                    f"esquema={rcpsp_res['esquema_seleccionado']}): "
+                    f"plazo {plazo_0:.2f} → {plazo_final:.2f} d ({impacto_d:+.2f} d), "
+                    f"{rcpsp_report['sobreasignados_despues_count']} sobreasignaciones"
+                )
+                hist = list(prop.get("historial_cambios") or [])
+                hist.append(
+                    {
+                        "version": prop["version"],
+                        "timestamp": prop["actualizado_en"],
+                        "resumen": cambio_msg,
+                    }
+                )
+                prop["historial_cambios"] = hist[-_MAX_HISTORY_ENTRIES:]
+                self._persist(prop)
+
+                rplan_final["version"] = prop["version"]
+                rplan_final["nivelacion_rcpsp"] = rcpsp_report
+                rplan_final["puede_deshacer"] = True
+                rplan_final["cambio_aplicado"] = cambio_msg
+                return rplan_final
 
             # clean_action == "nivelar_sobreasignaciones"
             cur_plan = build_proposal_resource_plan(
